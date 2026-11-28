@@ -396,6 +396,42 @@ const toggleSent = (t, k) => {
   return { ...t, sent: cur.includes(k) ? cur.filter((x) => x !== k) : [...cur, k] };
 };
 
+/* ---- your note on a touch point ----
+   A touch point's `note` is the line the app writes — the call outcome,
+   "Engaged with a post", a cadence step — and other features read it. What
+   YOU write about the touch point (what the conversation was about, what was
+   agreed) lives beside it as `memo`, so editing it can never change what was
+   logged. The CRM assistant reads both. */
+const TP_MEMO_MAX = 2000;
+const tpMemo = (t) => String(t?.memo || "").trim();
+const withTpMemo = (t, text) => {
+  const { memo, ...rest } = t || {};
+  const v = String(text || "").slice(0, TP_MEMO_MAX);
+  return v.trim() ? { ...rest, memo: v } : rest;
+};
+/* your note under a touch point, wherever the touch point is listed */
+function TpMemoLine({ text }) {
+  return (
+    <div data-tp-memo style={{ display: "flex", gap: 6, alignItems: "flex-start", marginTop: 3, fontSize: 12, color: C.ink, lineHeight: 1.45, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+      <span style={{ paddingTop: 2 }}>
+        <TpNoteIcon on size={11} />
+      </span>
+      <span style={{ minWidth: 0 }}>{text}</span>
+    </div>
+  );
+}
+/* a sticky note — amber once something's written — so it never reads as one
+   of the things that went WITH the touch point (🎥 🎙 📄) */
+function TpNoteIcon({ on, size = 13 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+      <path d="M2.75 2.75h10.5v7.5l-3 3h-7.5z" fill={on ? C.amber : "none"} stroke={on ? C.amber : C.muted} strokeWidth="1.4" strokeLinejoin="round" />
+      <path d="M13.25 10.25h-3v3" fill="none" stroke={on ? C.bg : C.muted} strokeWidth="1.3" strokeLinejoin="round" />
+      <path d="M5.25 6h5.5M5.25 8.6h3" stroke={on ? C.bg : C.muted} strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 /* ---- lead temperature ----
    How interested they are, set from a conversation. Separate from the
    cold/warm OUTREACH kind (was it a cold approach or a warm intro?), which is
@@ -521,6 +557,14 @@ const isContactBlankStatus = (c) => !c.status;
 /* whole days between a date and today (negative if the date is in the future).
    Declared up here because nurtureState below needs it and `const` doesn't
    hoist — calling it earlier would throw at runtime, not at build. */
+/* the day a stamp falls on: a date as is; a timestamp counted in the app's
+   day zone, the same way today() is */
+const stampDay = (s) => {
+  const t = String(s || "");
+  if (!t.includes("T")) return t.slice(0, 10);
+  const ms = Date.parse(t);
+  return Number.isFinite(ms) ? new Date(ms + DAY_TZ_OFFSET_HOURS * 3600000).toISOString().slice(0, 10) : t.slice(0, 10);
+};
 const daysSince = (isoDate) => {
   if (!isoDate) return null;
   return Math.floor((new Date(today() + "T00:00:00") - new Date(isoDate + "T00:00:00")) / 86400000);
@@ -811,6 +855,7 @@ function contactTimeline(c) {
       lane: laneOf(t.channel),
       channel: t.channel || "",
       text: `${t.channel || "Touch point"}${sentOf(t).length ? ` · sent ${sentOf(t).map((k) => `${sentKind(k).icon} ${sentKind(k).label.toLowerCase()}`).join(", ")}` : ""}${t.note ? ` — ${t.note}` : ""}`,
+      memo: tpMemo(t),
     })),
   ];
   if (c?.contacted) events.push({ id: "first", at: c.contacted, kind: "first", lane: "first", text: "First contacted" });
@@ -3317,7 +3362,7 @@ function applyTombstones(state) {
    HERE, before any stripping ever happens, and only ever cleared when the
    person explicitly deletes the backup themselves. */
 const CSV_COLUMNS = ["archivedDate", "type", "company", "role", "contact", "email", "contactPhone", "contactLinkedin", "status", "contacted", "outreachKind", "salary", "source", "touchpoints", "notes"];
-const summarizeTouchpoints = (tps) => (tps || []).map((t) => `${t.channel || "?"} (${t.date}${t.note ? `: ${t.note}` : ""})`).join("; ");
+const summarizeTouchpoints = (tps) => (tps || []).map((t) => `${t.channel || "?"} (${t.date}${t.note ? `: ${t.note}` : ""}${tpMemo(t) ? ` [my note: ${tpMemo(t)}]` : ""})`).join("; ");
 function csvRowFromApplication(a) {
   return { archivedDate: today(), type: "application", company: a.company || "", role: a.role || "", contact: a.contact || "", email: a.email || "", contactPhone: a.contactPhone || "", contactLinkedin: a.contactLinkedin || "", status: a.status || "", contacted: a.contacted || "", outreachKind: a.outreachKind || "", salary: a.salary || "", source: a.source || "", touchpoints: summarizeTouchpoints(a.touchpoints), notes: a.notes || "" };
 }
@@ -8689,6 +8734,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
     } else if (kind === "checkinDay") {
       /* the key is deliberately kept OUT of the synced state object */
       if (typeof data.aiKey === "string") writeAiKey(data.aiKey.trim());
+      if (typeof data.loKey === "string") writeLoKey(data.loKey.trim());
       mutate(
         (s) => ({
           ...s,
@@ -14918,6 +14964,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
         aiPitch: modal.aiPitch || "",
         aiSenderName: modal.aiSenderName || "",
         aiKey: readAiKey(),
+        loKey: readLoKey(),
         aiWebSearch: modal.aiWebSearch !== false,
         aiMaxTokens: String(modal.aiMaxTokens ?? AI_MAX_TOKENS_DEFAULT),
         defaultTouchChannel: modal.defaultTouchChannel || DEFAULT_TOUCH_CHANNEL,
@@ -15113,6 +15160,8 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
      blank records. */
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState("");
+  /* the touch point whose note is open in the account editor ("contact:touch") */
+  const [tpNote, setTpNote] = useState(null);
   const [appNurtureOpen, setAppNurtureOpen] = useState(false);
   /* settings sidebar: which section is highlighted, and the scroll container
      it jumps within */
@@ -16499,6 +16548,8 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
 
               <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>Your name (for [Me])</div>
               <input value={f.aiSenderName} onChange={(e) => set("aiSenderName")(e.target.value)} placeholder="Justine Javines" style={{ ...inputStyle, marginBottom: 16 }} />
+
+              <LeadOceanKeyField value={f.loKey} onChange={set("loKey")} />
             </div>
 
             <Label>Default follow-up channel</Label>
@@ -17652,8 +17703,11 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                       <span style={{ fontSize: 10, color: C.muted }}>Touch points:</span>
                       {(c.touchpoints || []).map((tp, ti) => {
                         const tps = c.touchpoints || [];
+                        const noteKey = `${c.id || i}:${tp.id || ti}`;
+                        const noteOpen = tpNote === noteKey;
+                        const memo = tpMemo(tp);
                         return (
-                          <div key={tp.id || ti} style={{ display: "flex", alignItems: "center", gap: 3, background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "2px 4px 2px 6px" }}>
+                          <div key={tp.id || ti} data-tp-chip style={{ display: "flex", alignItems: "center", gap: 3, background: C.bg, border: `1px solid ${noteOpen ? C.amber : C.panelEdge}`, borderRadius: 10, padding: "2px 4px 2px 6px" }}>
                             <select
                               value={tp.channel}
                               onChange={(e) => setContact({ touchpoints: tps.map((x, xi) => (xi === ti ? { ...x, channel: e.target.value } : x)) })}
@@ -17665,6 +17719,19 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                               ))}
                             </select>
                             <span style={{ fontFamily: mono, fontSize: 9, color: C.muted }}>{tp.date}</span>
+                            {/* your note on it — what it was about */}
+                            <button
+                              type="button"
+                              data-tp-note={memo ? "on" : "off"}
+                              onClick={() => setTpNote(noteOpen ? null : noteKey)}
+                              title={memo ? `Your note: ${clip(memo, 200)}` : "Add a note — what was this touch point about?"}
+                              aria-label={memo ? `Your note on this ${tp.channel || "touch point"}: ${clip(memo, 80)}` : `Add a note to this ${tp.channel || "touch point"}`}
+                              aria-expanded={noteOpen}
+                              style={{ display: "inline-flex", alignItems: "center", background: noteOpen ? "rgba(245,185,66,0.16)" : "transparent", border: "none", borderRadius: 6, cursor: "pointer", padding: "2px 3px", lineHeight: 1 }}
+                            >
+                              <TpNoteIcon on={!!memo} />
+                            </button>
+                            <span aria-hidden="true" style={{ width: 1, height: 12, background: C.panelEdge, margin: "0 1px" }} />
                             {/* what went with it — lit when sent */}
                             {SENT_KINDS.map((k) => {
                               const on = sentOf(tp).includes(k.key);
@@ -17695,6 +17762,39 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                         + touch point
                       </button>
                     </div>
+                    {(() => {
+                      /* the note being written, under the row it belongs to */
+                      const tps = c.touchpoints || [];
+                      const ti = tps.findIndex((tp, k) => `${c.id || i}:${tp.id || k}` === tpNote);
+                      if (ti === -1) return null;
+                      const tp = tps[ti];
+                      const logged = String(tp.note || "").trim();
+                      return (
+                        <div data-tp-note-editor style={{ marginTop: 6, background: "rgba(245,185,66,0.06)", border: "1px solid rgba(245,185,66,0.35)", borderRadius: 10, padding: "8px 10px" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
+                            <TpNoteIcon on size={12} />
+                            <span style={{ fontSize: 11, fontWeight: 700, color: C.amber, minWidth: 0 }}>
+                              Your note · {tp.channel || "Touch point"}
+                              {tp.date ? ` · ${tp.date}` : ""}
+                            </span>
+                            <button type="button" onClick={() => setTpNote(null)} style={{ marginLeft: "auto", background: "transparent", border: "none", color: C.muted, fontSize: 11, fontWeight: 700, cursor: "pointer", padding: 0 }}>
+                              Done
+                            </button>
+                          </div>
+                          {logged && <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginBottom: 6 }}>Logged: {logged}</div>}
+                          <textarea
+                            value={tp.memo || ""}
+                            onChange={(e) => setContact({ touchpoints: tps.map((x, xi) => (xi === ti ? withTpMemo(x, e.target.value) : x)) })}
+                            placeholder="What was this about? e.g. Spoke to her — wants a proposal by Friday; budget signed off for Q1"
+                            rows={3}
+                            autoFocus
+                            aria-label="Your note on this touch point"
+                            style={{ ...inputStyle, resize: "vertical", minHeight: 64, lineHeight: 1.45 }}
+                          />
+                          <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>Saved with the account. The CRM assistant reads it too.</div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <input
@@ -18503,6 +18603,14 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
             {past.slice(-3).reverse().map((t) => (
               <div key={t.id} style={{ fontSize: 11, color: C.muted, lineHeight: 1.5 }}>
                 {t.date} — {t.note || "call"}
+                {tpMemo(t) && (
+                  <div style={{ display: "flex", gap: 5, alignItems: "flex-start", color: C.ink }}>
+                    <span style={{ paddingTop: 2 }}>
+                      <TpNoteIcon on size={10} />
+                    </span>
+                    <span>{tpMemo(t)}</span>
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -18902,7 +19010,7 @@ const SETTINGS_SECTIONS = [
   { key: "followups", label: "Follow-ups", icon: "⚑", hint: "Schedule, cap, channel" },
   { key: "goal", label: "Goal model", icon: "◎", hint: "Standard or pool pacing" },
   { key: "content", label: "Content", icon: "✎", hint: "Targets and schedule" },
-  { key: "ai", label: "AI drafting", icon: "✉", hint: "Provider, key, sections" },
+  { key: "ai", label: "AI drafting", icon: "✉", hint: "Provider, keys, LeadOcean" },
   { key: "data", label: "Backups & data", icon: "↺", hint: "Snapshots, export, archive" },
 ];
 
@@ -19269,6 +19377,69 @@ function personActionApply(a, x, kind) {
       return x;
   }
 }
+/* ---- deleting call notes (the assistant, when you ask) ----
+   A logged call's note is the app's line — the outcome, a couple of flags and
+   how far the call got, which call counts and stages are read back from —
+   then " — " and what you typed. Deleting call notes takes away only what you
+   typed, and/or your own sticky note on the call. The call itself stays, so
+   call counts, stats and cadences don't move. */
+const CALL_NOTE_LABELS = () => [...CALL_OUTCOMES.map((o) => o.label), "Call"].sort((a, b) => b.length - a.length);
+const CALL_NOTE_TAGS = () => [" · connected", " · didn't connect", " · asked for an email", ...CALL_STAGES.map((x) => ` · ${x.label}`)];
+/* a label only counts as one when a word doesn't run on from it ("Call" ≠ "Called") */
+const labelAt = (s, i, l) => s.startsWith(l, i) && !/[A-Za-z0-9]/.test(s.charAt(i + l.length));
+function splitCallNote(t) {
+  const s = String(t?.note || "");
+  if (!s.trim()) return { label: "", typed: "" };
+  /* a ticked follow-up's own label — the untick looks for it word for word */
+  if (t?.fromFollowUp && /^Follow-up #\d+$/.test(s)) return { label: s, typed: "" };
+  const inb = s.match(/^↩ They called back(?: \(your [^)]*\))? · /);
+  let i = inb ? inb[0].length : 0;
+  const lab = CALL_NOTE_LABELS().find((l) => labelAt(s, i, l));
+  /* no outcome label: a call typed in by hand, every word of it yours */
+  if (!lab) return inb ? { label: s.slice(0, i - 3), typed: s.slice(i).trim() } : { label: "", typed: s.trim() };
+  i += lab.length;
+  for (let tag = true; tag; ) {
+    tag = CALL_NOTE_TAGS().find((g) => labelAt(s, i, g));
+    if (tag) i += tag.length;
+  }
+  return { label: s.slice(0, i), typed: s.slice(i).replace(/^\s*(?:—|-|:|·)?\s*/, "").trim() };
+}
+const callNoteWhich = (a) => (a?.which === "logged" || a?.which === "mine" ? a.which : "all");
+/* the calls an action points at, and what would go from each */
+function callNoteTargets(x, a) {
+  const ids = Array.isArray(a?.touchIds) && a.touchIds.length ? new Set(a.touchIds.map(String)) : null;
+  let rows = (x?.touchpoints || []).map((t, i) => ({ t, i })).filter(({ t }) => (ids ? ids.has(String(t.id)) : isCallTouch(t)));
+  if (!ids && /^\d{4}-\d{2}-\d{2}$/.test(a?.date || "")) rows = rows.filter(({ t }) => t.date === a.date);
+  if (!ids && (a?.last === true || a?.last === "true")) rows = rows.sort((p, q) => (p.t.at || p.t.date || "").localeCompare(q.t.at || q.t.date || "") || p.i - q.i).slice(-1);
+  const which = callNoteWhich(a);
+  const needle = String(a?.contains || "").trim().toLowerCase();
+  const fits = (txt) => !!txt && (!needle || txt.toLowerCase().includes(needle));
+  return rows
+    .map(({ t, i }) => {
+      /* on other kinds of touch point the line is the app's own; only your note can go */
+      const { label, typed } = isCallTouch(t) ? splitCallNote(t) : { label: t.note || "", typed: "" };
+      const memo = tpMemo(t);
+      const dropTyped = which !== "mine" && fits(typed);
+      const dropMemo = which !== "logged" && fits(memo);
+      return dropTyped || dropMemo ? { i, t, label, typed: dropTyped ? typed : "", memo: dropMemo ? memo : "" } : null;
+    })
+    .filter(Boolean);
+}
+function deleteCallNotes(x, a) {
+  const hits = new Map(callNoteTargets(x, a).map((h) => [h.i, h]));
+  if (!hits.size) return x;
+  return {
+    ...x,
+    touchpoints: (x.touchpoints || []).map((t, i) => {
+      const h = hits.get(i);
+      if (!h) return t;
+      const n = h.typed ? { ...t, note: h.label } : t;
+      return h.memo ? withTpMemo(n, "") : n;
+    }),
+  };
+}
+const callNoteScope = (a) => [a?.last === true || a?.last === "true" ? "their latest call" : "", /^\d{4}-\d{2}-\d{2}$/.test(a?.date || "") ? `calls on ${a.date}` : "", a?.contains ? `notes containing “${a.contains}”` : ""].filter(Boolean).join(", ");
+const callDay = (d) => (/^\d{4}-\d{2}-\d{2}$/.test(d || "") ? fmtShort(new Date(`${d}T12:00:00`)) : d || "?");
 const findAccount = (st, ref) => {
   const r = String(ref || "").trim().toLowerCase();
   return (st.accounts || []).find((a) => a.id === ref || (a.company || "").trim().toLowerCase() === r) || null;
@@ -19318,7 +19489,7 @@ function summarizeCallRun(st, session, endedAt = new Date().toISOString()) {
         stage: info.stage,
         wantsEmail: !!t.wantsEmail,
         temperature: t.temperature || "",
-        note: (t.note || "").split(" — ").slice(1).join(" — "),
+        note: [(t.note || "").split(" — ").slice(1).join(" — "), tpMemo(t)].filter(Boolean).join(" · "),
         callback: next && !next.done ? next.date : "",
         email: rec.email || "",
         inbound: isInboundCall(t),
@@ -19555,6 +19726,8 @@ PEOPLE — each takes "id", or "ids":[…], or "criteria":{ same as find } for e
 - {"type":"set_linkedin","id":"…","status":"requested"|"connected"|"declined"|"withdrawn"|"na"|"blocked"|""}
 - {"type":"log_touchpoint","id":"…","channel":"Cold email","note":"…","date":"YYYY-MM-DD (default today)","sent":["video"|"voicenote"|"content"]}   (something the user already did)
 - {"type":"tick_followup","id":"…","track":"email"|"call"}   (marks the next pending follow-up done today — only when the user says they did it)
+- {"type":"delete_call_notes","id":"…","which":"all"|"logged"|"mine","last":true,"date":"YYYY-MM-DD","contains":"text","touchIds":["<call id from get>"]}
+  Deletes notes from LOGGED CALLS — only when the user asks you to delete, remove or clear call notes. "logged" = what they typed when they logged the call; "mine" = their own sticky note on it; "all" (default) = both. Narrow it to exactly what they asked: last (their latest call with that person), date, contains (only notes containing that text) or touchIds (call ids from get). The calls themselves stay — date, outcome, how far it got — so call counts and stats don't change. Say in reply which notes will go; the user approves before anything is deleted.
 - {"type":"set_cadence","id":"…","cadence":"standard"|"highvalue"|"quick"|"stop"}   (puts someone not yet reached on a call cadence — calls on set days at the other half of their day, a voicemail, LinkedIn and emails — or stops it. Ends by itself on a connected call or reply)
 - {"type":"temperature","criteria":{…},"value":"hot"} also works in bulk
 ACCOUNTS & CONTACTS:
@@ -19799,6 +19972,18 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       const skipped = targets.length - okT.length;
       return { ok: true, text: `${okT.length === 1 ? recordLabel(okT[0]) : `${okT.length} people`}: ${personActionWords(a)}${okT.length > 1 ? ` — ${okT.slice(0, 6).map(recordLabel).join(", ")}${okT.length > 6 ? ` +${okT.length - 6} more` : ""}` : ""}${skipped ? ` (${skipped} skipped: ${personActionProblem(a, targets.find((r) => personActionProblem(a, r)))})` : ""}` };
     }
+    case "delete_call_notes": {
+      const targets = actionTargets(st, a);
+      if (!targets.length) return bad(`Delete call notes: ${a.criteria ? `nobody matches ${findSummary(a.criteria, st)}` : `no contact or lead with id ${a.id || (a.ids || []).join(", ")}`}`);
+      const per = targets.map((r) => ({ r, hits: callNoteTargets(r.kind === "contact" ? r.c : r.app, a) })).filter((x) => x.hits.length);
+      const scope = callNoteScope(a);
+      if (!per.length) return bad(`Delete call notes: nothing to delete${scope ? ` (${scope})` : ""} for ${targets.length === 1 ? recordLabel(targets[0]) : `those ${targets.length} people`}`);
+      const n = per.reduce((k, x) => k + x.hits.length, 0);
+      /* exactly what goes, word for word, so nothing is deleted unseen */
+      const what = (h) => [h.typed && `“${clip(h.typed, 80)}”`, h.memo && `your note “${clip(h.memo, 80)}”`].filter(Boolean).join(" + ");
+      const lines = per.slice(0, 4).map(({ r, hits }) => `${recordLabel(r)} — ${hits.slice(0, 3).map((h) => `${callDay(h.t.date)}: ${what(h)}`).join("; ")}${hits.length > 3 ? `; +${hits.length - 3} more` : ""}`);
+      return { ok: true, text: `🗑 Delete the notes on ${n} ${n === 1 ? "call" : "calls"}${per.length > 1 ? ` for ${per.length} people` : ""}: ${lines.join(" · ")}${per.length > 4 ? ` · +${per.length - 4} more people` : ""}. The calls themselves stay.` };
+    }
     case "remove_from_run": {
       const run = runOrder(st);
       const pos = parsePositions(a);
@@ -19865,6 +20050,24 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       const changes = [a.status !== undefined && ["active", "closed", "bad fit"].includes(a.status) && (acc.status || "") !== st2 ? `status → ${a.status}` : "", typeof a.highConfidence === "boolean" && !!acc.highConfidence !== a.highConfidence ? (a.highConfidence ? "⭐ high confidence" : "not high confidence") : ""].filter(Boolean);
       if (!changes.length) return bad(`${acc.company}: nothing to change`);
       return { ok: true, text: `${acc.company}: ${changes.join(", ")}` };
+    }
+    case "import_leads": {
+      const leads = loImportable(a.leads);
+      if (!leads.length) return bad("Add from LeadOcean: no people to add");
+      const idx = crmPeopleIndexCached(st);
+      const fresh = leads.filter((l) => {
+        const m = crmMatch(idx, l);
+        return !m.person && !loBlocked(m.company);
+      });
+      if (!fresh.length) return bad(`Add from LeadOcean: ${leads.length === 1 ? `${leads[0].name} is` : `all ${leads.length} are`} already in Flight Deck`);
+      const atKnown = fresh.filter((l) => crmMatch(idx, l).company).length;
+      const ref = String(a.list || "").trim();
+      const l0 = ref ? listRef(ref) : null;
+      const names = fresh.map((l) => `${l.name} (${l.company})`);
+      return {
+        ok: true,
+        text: `Add ${fresh.length} ${fresh.length === 1 ? "person" : "people"} from LeadOcean${ref ? ` to ${l0 ? listName(l0) : `a new list “${ref}”`}` : ""}: ${names.slice(0, 6).join(", ")}${names.length > 6 ? ` +${names.length - 6} more` : ""}${atKnown ? ` — ${atKnown} at ${atKnown === 1 ? "a company" : "companies"} already in Flight Deck` : ""}${leads.length > fresh.length ? ` · ${leads.length - fresh.length} already in Flight Deck, skipped` : ""}`,
+      };
     }
     case "note": {
       const r = locateRecord(st, a.id);
@@ -19946,6 +20149,9 @@ function runAgentActions(st0, reviewed) {
         actionTargets(st, a)
           .filter((t) => !personActionProblem(a, t))
           .forEach((t) => patchRecord(locateRecord(st, (t.kind === "contact" ? t.c : t.app).id), (x) => personActionApply(a, x, t.kind)));
+        break;
+      case "delete_call_notes":
+        actionTargets(st, a).forEach((t) => patchRecord(locateRecord(st, (t.kind === "contact" ? t.c : t.app).id), (x) => deleteCallNotes(x, a)));
         break;
       case "remove_from_run": {
         const run = runOrder(st);
@@ -20099,6 +20305,15 @@ function runAgentActions(st0, reviewed) {
         patchRecord(r, () => out.rec);
         break;
       }
+      case "import_leads": {
+        const out = importLeads(st, a);
+        if (!out.added) return;
+        st = out.st;
+        out.touched.forEach((id) => touchedAccounts.add(id));
+        /* one action, counted as the people it added */
+        applied += out.added - 1;
+        break;
+      }
       case "note":
         if (r.kind === "account") st = { ...st, accounts: (st.accounts || []).map((x) => (x.id === r.acc.id ? { ...x, notes: stampNote(x.notes, a.text) } : x)) };
         else patchRecord(r, (x) => ({ ...x, notes: stampNote(x.notes, a.text) }));
@@ -20110,6 +20325,973 @@ function runAgentActions(st0, reviewed) {
   });
   return { st, touchedAccounts: Array.from(touchedAccounts), applied };
 }
+
+/* ============================================================
+   LEADOCEAN — new people, found from the CRM assistant
+
+   Switched on in the assistant with the 🌊 switch above the message box, and
+   off every time the app opens, so a question about your own CRM can never
+   spend LeadOcean records by accident.
+
+   KEY: like the AI key, kept only in this browser (`fd-leadocean-key`) and
+   never put in the synced state.
+
+   CALLS go through Flight Deck's own relay, /api/leadocean — a Netlify
+   function that holds no key, passes on only the endpoints used here, and
+   means the browser never depends on LeadOcean allowing cross-site calls.
+   Where the relay isn't deployed (a local copy), calls go straight to
+   api.leadocean.io.
+
+   COST: LeadOcean meters records. A count is free; every person a search
+   returns is one; every reveal (email + phone) is one. So a search is sized
+   with a free count first, people already in Flight Deck are dropped before
+   anything is revealed, reveals stop the moment the number asked for is
+   reached, and one run never spends more than a set budget — past that it
+   stops and says how far it got, with Load more to carry on.
+   ============================================================ */
+const LO_KEY_LS = "fd-leadocean-key";
+const readLoKey = () => {
+  try {
+    return localStorage.getItem(LO_KEY_LS) || "";
+  } catch (e) {
+    return "";
+  }
+};
+const writeLoKey = (v) => {
+  try {
+    if (v) localStorage.setItem(LO_KEY_LS, v);
+    else localStorage.removeItem(LO_KEY_LS);
+  } catch (e) {}
+};
+const LO_API = "https://api.leadocean.io";
+const LO_RELAY = "/api/leadocean";
+const LO_MAX = 100; /* people per search */
+const LO_PARALLEL = 4; /* reveals in flight at once — never more than are still needed */
+/* which route worked: "" until the first call, then "relay" or "direct" */
+let loRoute = "";
+const loErr = (status, message, code = "") => Object.assign(new Error(message), { status, code, lo: true });
+const loFriendly = (status, msg) =>
+  status === 401
+    ? "LeadOcean didn't accept the API key — check it in Settings → AI drafting → LeadOcean."
+    : status === 403
+    ? `LeadOcean refused that for this key${msg ? ` (${msg})` : ""} — it needs the search and enrich permissions.`
+    : status === 402
+    ? "Your LeadOcean records for this period are used up."
+    : status === 429
+    ? "LeadOcean is rate-limiting — wait a few seconds and try again."
+    : status >= 500
+    ? `LeadOcean had a problem (${status}) — try again in a minute.`
+    : msg || `LeadOcean answered ${status}.`;
+const loSleep = (ms, signal) =>
+  new Promise((res) => {
+    const t = setTimeout(res, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(t);
+        res();
+      },
+      { once: true }
+    );
+  });
+const loAbortError = () => Object.assign(new Error("aborted"), { name: "AbortError" });
+async function loCall(path, body, { key = readLoKey(), signal, method = "POST", tries = 3 } = {}) {
+  if (!key) throw loErr(0, "Add your LeadOcean API key in Settings → AI drafting → LeadOcean first.", "no_key");
+  const qs =
+    method === "GET" && body
+      ? Object.entries(body)
+          .filter(([, v]) => v != null && v !== "")
+          .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+          .join("&")
+      : "";
+  for (let attempt = 1; ; attempt++) {
+    let res = null;
+    if (loRoute !== "direct") {
+      let r = null;
+      try {
+        r = await fetch(LO_RELAY, { method: "POST", headers: { "content-type": "application/json", "x-leadocean-key": key }, body: JSON.stringify({ path, method, body: body ?? null }), signal });
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        throw loErr(0, "Couldn't reach LeadOcean — check your connection and try again.", "network");
+      }
+      if (r.headers.get("x-fd-relay")) {
+        res = r;
+        loRoute = "relay";
+      } else if (loRoute === "relay" || (r.status !== 404 && r.status !== 405)) {
+        /* the relay is there but didn't answer (a timeout or an error page) */
+        if (r.status >= 500 && attempt < tries) {
+          await loSleep(1500, signal);
+          if (signal?.aborted) throw loAbortError();
+          continue;
+        }
+        throw loErr(r.status, "LeadOcean took too long or Flight Deck's relay had a hiccup — try again in a moment.", "relay");
+      } else loRoute = "direct"; /* not deployed where this copy runs */
+    }
+    if (!res) {
+      try {
+        res = await fetch(`${LO_API}${path}${qs ? `?${qs}` : ""}`, {
+          method,
+          headers: method === "GET" ? { "x-api-key": key } : { "x-api-key": key, "content-type": "application/json" },
+          body: method === "GET" ? undefined : JSON.stringify(body || {}),
+          signal,
+        });
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        throw loErr(0, "Couldn't reach LeadOcean. Deploy the latest Flight Deck so its LeadOcean relay is live, then try again.", "network");
+      }
+    }
+    let j = null;
+    try {
+      j = await res.json();
+    } catch (e) {
+      j = null;
+    }
+    if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < tries) {
+      await loSleep(res.status === 429 ? Math.min(5, Math.max(1, +res.headers.get("retry-after") || 1)) * 1000 : 1500, signal);
+      if (signal?.aborted) throw loAbortError();
+      continue;
+    }
+    if (!res.ok || j?.success === false) {
+      const msg = String(j?.message || j?.error?.message || (typeof j?.error === "string" ? j.error : "") || "").slice(0, 300);
+      throw loErr(res.status, loFriendly(res.status, msg), j?.error?.code || "");
+    }
+    return j || {};
+  }
+}
+/* REST answers {success, data, meta}; the shapes below also read the
+   variants LeadOcean's other clients use */
+const loRows = (j) => (Array.isArray(j?.data) ? j.data : Array.isArray(j?.data?.items) ? j.data.items : Array.isArray(j?.items) ? j.items : []);
+const loMetaOf = (j) => j?.meta || j?.data?.meta || {};
+const loPersonOf = (j) => {
+  const d = j?.data ?? j?.person ?? null;
+  return Array.isArray(d) ? d[0] || null : d?.person || d;
+};
+const loDay = (s) => {
+  const t = String(s || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return "";
+  const d = new Date(`${t}T12:00:00`);
+  return `${fmtShort(d)}${t.slice(0, 4) !== today().slice(0, 4) ? `, ${t.slice(0, 4)}` : ""}`;
+};
+/* plan and records, for the Test button in Settings (free) */
+async function loAccount(key) {
+  loRoute = ""; /* the Test button checks the route afresh, e.g. after the relay is deployed */
+  const j = await loCall("/v1/account", null, { key, method: "GET" });
+  const d = j?.data || j || {};
+  const r = d.records || {};
+  const num0 = (v) => (v != null && Number.isFinite(+v) ? +v : null);
+  return { plan: String(d.account?.plan || d.plan || ""), fairUse: !!d.account?.fairUse, used: num0(r.used), remaining: num0(r.remaining), ceiling: num0(r.ceiling), resetsAt: String(r.resetsAt || ""), scopes: Array.isArray(d.key?.scopes) ? d.key.scopes : null };
+}
+const loAccountLine = (a) =>
+  [
+    a.plan ? `plan ${a.plan}` : "",
+    a.ceiling == null ? "fair use" : a.remaining != null ? `${a.remaining.toLocaleString()} records left` : "",
+    a.used != null ? `${a.used.toLocaleString()} used this period` : "",
+    a.resetsAt ? `resets ${loDay(a.resetsAt)}` : "",
+    a.scopes && !(a.scopes.includes("search") && a.scopes.includes("enrich")) ? `⚠ this key can only ${a.scopes.join(" + ") || "—"} — it needs search + enrich` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+/* ---- the exact values LeadOcean's closed lists take ---- */
+const LO_ENUMS = {
+  seniority: ["owner", "founder", "c_suite", "partner", "vp", "head", "director", "manager", "senior", "entry", "intern", "unknown"],
+  jobLevel: ["C-Team", "Director", "Manager", "Other", "Staff", "VP"],
+  jobFunction: ["Advertising & Marketing", "Art, Culture and Creative Professionals", "Construction", "Customer/Client Service", "Education", "Engineering", "Finance & Accounting", "General Business & Management", "Healthcare & Human Services", "Human Resources", "Information Technology", "Legal", "Manufacturing & Production", "Operations", "Other", "Public Administration & Safety", "Purchasing", "Research & Development", "Sales & Business Development", "Science", "Supply Chain & Logistics", "Writing/Editing"],
+  employeeRange: ["1-10", "11-50", "51-200", "201-500", "501-1000", "1001-5000", "5001-10000", "10001+"],
+  companyType: ["Educational", "Educational Institution", "Government Agency", "Nonprofit", "Partnership", "Privately Held", "Public Company", "Self-Employed", "Self-Owned", "Sole Proprietorship"],
+  continent: ["Africa", "Antarctica", "Asia", "Europe", "North America", "Oceania", "South America"],
+};
+const LO_ENUM_KEYS = { seniority: "seniority", excludeSeniority: "seniority", jobLevel: "jobLevel", excludeJobLevel: "jobLevel", jobFunction: "jobFunction", excludeJobFunction: "jobFunction", employeeRange: "employeeRange", companyType: "companyType", excludeCompanyType: "companyType", continent: "continent", hqContinent: "continent" };
+const LO_ALIASES = {
+  seniority: { c_level: "c_suite", clevel: "c_suite", csuite: "c_suite", c: "c_suite", executive: "c_suite", exec: "c_suite", ceo: "c_suite", cxo: "c_suite", co_founder: "founder", cofounder: "founder", vice_president: "vp", head_of: "head", junior: "entry", entry_level: "entry" },
+  jobFunction: { marketing: "Advertising & Marketing", advertising: "Advertising & Marketing", sales: "Sales & Business Development", "business development": "Sales & Business Development", it: "Information Technology", tech: "Information Technology", technology: "Information Technology", finance: "Finance & Accounting", accounting: "Finance & Accounting", hr: "Human Resources", "human resources": "Human Resources", management: "General Business & Management", operations: "Operations", ops: "Operations", engineering: "Engineering", legal: "Legal", support: "Customer/Client Service", "customer service": "Customer/Client Service", procurement: "Purchasing", logistics: "Supply Chain & Logistics" },
+};
+const LO_LIST_KEYS = ["title", "excludeTitle", "keywords", "excludeKeywords", "companyKeywords", "city", "excludeCity", "state", "excludeState", "hqState", "excludeHqState", "hqCity", "domain", "excludeDomain", "companyName", "excludeCompanyName", "skills", "technologies", "industry", "excludeIndustry"];
+const LO_COUNTRY_KEYS = ["country", "excludeCountry", "hqCountry", "excludeHqCountry"];
+const LO_INT_KEYS = { minEmployees: [1, 10000000], maxEmployees: [1, 10000000], minMonthsInRole: [0, 600], maxMonthsInRole: [0, 600], minFounded: [1800, 2100], maxFounded: [1800, 2100] };
+/* a search needs at least one of these, or it's the whole database */
+const LO_SUBSTANTIVE = ["title", "keywords", "companyKeywords", "industry", "seniority", "jobLevel", "jobFunction", "domain", "companyName", "q", "country", "hqCountry", "state", "hqState", "city", "hqCity", "employeeRange", "minEmployees", "maxEmployees", "skills", "technologies"];
+const LO_COUNTRY_NAMES = { australia: "AU", "united states": "US", "united states of america": "US", usa: "US", us: "US", america: "US", "united kingdom": "GB", uk: "GB", "great britain": "GB", britain: "GB", england: "GB", scotland: "GB", wales: "GB", "new zealand": "NZ", canada: "CA", philippines: "PH", singapore: "SG", ireland: "IE", india: "IN", "south africa": "ZA", germany: "DE", france: "FR", netherlands: "NL", holland: "NL", spain: "ES", italy: "IT", "united arab emirates": "AE", uae: "AE", dubai: "AE", "hong kong": "HK", japan: "JP", malaysia: "MY", indonesia: "ID", mexico: "MX", brazil: "BR", sweden: "SE", norway: "NO", denmark: "DK", finland: "FI", switzerland: "CH", austria: "AT", belgium: "BE", portugal: "PT", poland: "PL", israel: "IL", "saudi arabia": "SA", qatar: "QA", thailand: "TH", vietnam: "VN", "south korea": "KR", korea: "KR", china: "CN", taiwan: "TW" };
+const loCountry = (v) => {
+  const t = String(v || "").trim();
+  const n = LO_COUNTRY_NAMES[t.toLowerCase()];
+  if (n) return n;
+  return /^[A-Za-z]{2}$/.test(t) ? (t.toUpperCase() === "UK" ? "GB" : t.toUpperCase()) : "";
+};
+const loCanon = (kind, v) => {
+  const vals = LO_ENUMS[kind];
+  const raw = String(v ?? "").trim();
+  if (!raw) return "";
+  const lower = raw.toLowerCase();
+  const exact = vals.find((x) => x.toLowerCase() === lower);
+  if (exact) return exact;
+  if (kind === "seniority") {
+    const k = lower.replace(/[\s-]+/g, "_").replace(/s$/, "");
+    return vals.includes(k) ? k : LO_ALIASES.seniority[k] || LO_ALIASES.seniority[k.replace(/_/g, "")] || "";
+  }
+  if (kind === "employeeRange") {
+    const k = lower.replace(/[–—]/g, "-").replace(/[^0-9+-]/g, "");
+    return k === "10000+" ? "10001+" : vals.includes(k) ? k : "";
+  }
+  if (kind === "jobFunction") {
+    const al = LO_ALIASES.jobFunction[lower];
+    if (al) return al;
+    const part = vals.filter((x) => x.toLowerCase().includes(lower));
+    return part.length === 1 ? part[0] : "";
+  }
+  return "";
+};
+/* The model's filters, cleaned: only the keys this app sends, values of the
+   right type, closed lists checked. What's dropped is reported, not hidden. */
+function loSanitize(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const out = {};
+  const dropped = [];
+  const list = (v) => (Array.isArray(v) ? v : v == null || v === "" ? [] : [v]).map((x) => String(x ?? "").trim().slice(0, 80)).filter(Boolean);
+  for (const [k, v] of Object.entries(src)) {
+    if (LO_ENUM_KEYS[k]) {
+      const vals = list(v);
+      const ok = Array.from(new Set(vals.map((x) => loCanon(LO_ENUM_KEYS[k], x)).filter(Boolean)));
+      vals.filter((x) => !loCanon(LO_ENUM_KEYS[k], x)).forEach((x) => dropped.push(`${k} “${x}”`));
+      if (ok.length) out[k] = ok;
+    } else if (LO_COUNTRY_KEYS.includes(k)) {
+      const vals = list(v);
+      const ok = Array.from(new Set(vals.map(loCountry).filter(Boolean)));
+      vals.filter((x) => !loCountry(x)).forEach((x) => dropped.push(`${k} “${x}”`));
+      if (ok.length) out[k] = ok;
+    } else if (LO_LIST_KEYS.includes(k)) {
+      let vals = list(v);
+      if (k === "domain" || k === "excludeDomain") vals = vals.map((x) => rootDomain(hostOf(x))).filter(Boolean);
+      vals = Array.from(new Set(vals)).slice(0, k === "excludeDomain" ? 500 : 25);
+      if (vals.length) out[k] = vals;
+    } else if (LO_INT_KEYS[k]) {
+      const n = Math.round(+v);
+      if (Number.isFinite(n) && v !== "" && v != null) out[k] = Math.max(LO_INT_KEYS[k][0], Math.min(LO_INT_KEYS[k][1], n));
+    } else if (k === "decisionMaker") {
+      if (v === true || v === "true") out[k] = true;
+      else if (v === false || v === "false") out[k] = false;
+    } else if (k === "q") {
+      const t = String(v ?? "").trim().slice(0, 120);
+      if (t) out.q = t;
+    } else if (k === "emailVerifiedSince") {
+      const t = String(v ?? "").trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(t)) out[k] = t;
+    } else dropped.push(k);
+  }
+  return { filters: out, dropped };
+}
+/* what every lead must have; a verified email when nothing is said */
+const loYes = (v) => v === true || v === "true";
+function loRequire(r) {
+  const x = r && typeof r === "object" ? r : {};
+  const out = { verifiedEmail: loYes(x.verifiedEmail), email: loYes(x.email), mobile: loYes(x.mobile), phone: loYes(x.phone) };
+  if (!out.verifiedEmail && !out.email && !out.mobile && !out.phone) out.verifiedEmail = true;
+  if (out.verifiedEmail) out.email = false;
+  if (out.mobile) out.phone = false;
+  return out;
+}
+const loRequireText = (q = {}) => [q.verifiedEmail ? "a verified email" : q.email ? "an email" : "", q.mobile ? "a mobile" : q.phone ? "a phone number" : ""].filter(Boolean).join(" and ");
+/* checked against LeadOcean's own industry names (free) */
+const LO_ENUM_CACHE = new Map();
+async function loEnumMatch(name, value, { call = loCall, signal } = {}) {
+  const v = String(value || "").trim();
+  if (!v) return "";
+  const ck = `${name}|${v.toLowerCase()}`;
+  if (LO_ENUM_CACHE.has(ck)) return LO_ENUM_CACHE.get(ck);
+  const j = await call(`/v1/enums/${name}`, { q: v, limit: 100 }, { signal, method: "GET" });
+  const d = j?.data ?? j;
+  const vals = (Array.isArray(d?.values) ? d.values : Array.isArray(d) ? d : []).map((x) => String(x?.value ?? x));
+  const hit = vals.find((x) => x.toLowerCase() === v.toLowerCase()) || "";
+  LO_ENUM_CACHE.set(ck, hit);
+  return hit;
+}
+
+/* ---- one person, from a search row or a revealed record ---- */
+const loStr = (v, n = 200) => String(v ?? "").trim().slice(0, n);
+/* a link from outside data is kept only if it's a web address */
+const loHttp = (u) => (/^https?:\/\/[^\s]+$/i.test(String(u ?? "").trim()) ? String(u).trim().slice(0, 300) : "");
+const cmpRank = (a, b) => {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return 0;
+};
+const loPrio = (x) => [Number.isFinite(+x?.priority) && x?.priority !== null && x?.priority !== "" ? +x.priority : 99, -(+x?.score || 0)];
+function loBestEmail(list) {
+  /* verified first, a current work address before a personal one, an
+     address at a former employer last */
+  const rank = (e) => [e.status === "verified" ? 0 : e.status === "catch_all_valid" ? 1 : e.status === "catch_all" ? 2 : 3, e.type === "work_other" ? 3 : e.type === "work" || e.type === "work_any" ? 0 : e.type === "personal" ? 2 : 1, ...loPrio(e)];
+  return [...list].sort((a, b) => cmpRank(rank(a), rank(b)))[0] || null;
+}
+function loPickPhones(list) {
+  const sorted = [...list].sort((a, b) => cmpRank(loPrio(a), loPrio(b)));
+  const isMob = (x) => String(x.type || "").toLowerCase() === "mobile";
+  const mobiles = sorted.filter(isMob);
+  /* a number flagged do-not-call is never used */
+  const mobile = mobiles.find((x) => x.dnc !== true) || null;
+  const other = sorted.find((x) => !isMob(x) && x.dnc !== true) || null;
+  return { mobile, other, dncOnly: !mobile && mobiles.some((x) => x.dnc === true) };
+}
+function loLead(p) {
+  const pd = p?.profile_data || {};
+  const cd = p?.contact_data || {};
+  const exps = Array.isArray(cd.contact_current_experiences) ? cd.contact_current_experiences : Array.isArray(p?.contact_current_experiences) ? p.contact_current_experiences : [];
+  const ex = exps.find((x) => x && x.current !== false) || exps[0] || {};
+  const addr = pd.profile_address || {};
+  const ids = p?.meta?.source_ids || {};
+  const pick = (k) => [...(Array.isArray(cd[k]) ? cd[k] : []), ...(Array.isArray(p?.[k]) ? p[k] : [])];
+  const em = loBestEmail(pick("contact_emails").filter((e) => e && e.email));
+  const ph = loPickPhones(pick("contact_phones").filter((x) => x && x.phone));
+  const emp = ex.company_employees || {};
+  const employees = Number.isFinite(+emp.number_of_employees) && +emp.number_of_employees > 0 ? Math.round(+emp.number_of_employees) : 0;
+  return {
+    personId: loStr(ids.person_id || p?.person_id, 80),
+    groupId: loStr(ids.person_group_id, 80),
+    name: loStr(pd.profile_full_name || [pd.profile_first_name, pd.profile_last_name].filter(Boolean).join(" "), 120),
+    title: loStr(ex.job_title || pd.profile_headline, 160),
+    linkedin: loHttp(pd.profile_url),
+    company: loStr(ex.company_name, 160),
+    domain: rootDomain(hostOf(ex.company_domain)),
+    companyLinkedin: loHttp(ex.company_social_links?.linkedin?.url),
+    industry: loStr(ex.company_industry, 120),
+    employees,
+    city: loStr(addr.city, 80),
+    state: loStr(addr.state, 80),
+    country: loStr(addr.country_code, 2).toUpperCase(),
+    decisionMaker: pd.profile_is_decision_maker === true,
+    /* what the search row says is held, before anything is revealed */
+    hasEmail: typeof cd.has_email === "boolean" ? cd.has_email : undefined,
+    emailFlag: loStr(cd.email_status, 30),
+    hasPhone: typeof cd.has_phone === "boolean" ? cd.has_phone : undefined,
+    /* what a reveal returned */
+    email: loStr(em?.email, 200).toLowerCase(),
+    emailStatus: loStr(em?.status, 30),
+    emailType: loStr(em?.type, 30),
+    emailVerifiedAt: loStr(em?.verified_batch_date, 10),
+    mobile: loStr(ph.mobile?.phone, 40),
+    mobileDnc: ph.dncOnly,
+    phone: loStr(ph.other?.phone, 40),
+    phoneType: loStr(ph.other?.type, 30),
+  };
+}
+/* a revealed record over what the search row said */
+const loMerge = (base, rich) => ({ ...base, ...Object.fromEntries(Object.entries(rich || {}).filter(([, v]) => v !== "" && v != null && v !== 0)) });
+const LO_KEEP = ["personId", "groupId", "name", "title", "linkedin", "company", "domain", "companyLinkedin", "industry", "employees", "city", "state", "country", "decisionMaker", "email", "emailStatus", "emailType", "emailVerifiedAt", "mobile", "phone", "phoneType"];
+const loKeep = (l) => Object.fromEntries(LO_KEEP.filter((k) => l[k] !== undefined && l[k] !== "" && l[k] !== null && l[k] !== 0 && l[k] !== false).map((k) => [k, l[k]]));
+
+/* ---- is this person already in Flight Deck? ----
+   The same LinkedIn profile, the same personal email, the same mobile, or
+   the same name at the same company (by name or domain). A role address
+   (info@, sales@) or a shared office number says nothing about the person,
+   so neither counts. */
+const loFold = (s) =>
+  String(s || "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase();
+const CO_SUFFIX_RE = /\b(pty|ltd|limited|inc|incorporated|llc|plc|corp|corporation|co|company|gmbh|pte|bv)\b/g;
+const coKey = (s) => {
+  let t = loFold(s).replace(/&/g, " and ").trim().replace(/^the\s+/, "");
+  if (/^[a-z0-9-]+(\.[a-z]{2,})+$/.test(t)) t = t.split(".")[0]; /* "acme.com.au" → "acme" */
+  return t.replace(/[^a-z0-9 ]+/g, " ").replace(CO_SUFFIX_RE, " ").replace(/\s+/g, " ").trim();
+};
+const loNameKey = (s) =>
+  loFold(String(s || "").split(/[,(|]| - /)[0])
+    .replace(/\b(dr|mr|mrs|ms|miss|prof)\.?\s+/g, "")
+    .replace(/[^a-z ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+const liKey = (u) => {
+  const m = String(u || "").trim().toLowerCase().match(/linkedin\.com\/(?:in|pub)\/([^/?#\s]+)/);
+  if (!m) return "";
+  let slug = m[1];
+  try {
+    slug = decodeURIComponent(slug);
+  } catch (e) {}
+  return `in/${slug}`;
+};
+const LO_ROLE_EMAIL = /^(info|sales|hello|hi|contact|admin|office|support|enquiries|enquiry|team|mail|accounts|reception|marketing|help|service|bookings|orders|careers|jobs)@/;
+const loEmailKey = (e) => {
+  const t = String(e || "").trim().toLowerCase();
+  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(t) && !LO_ROLE_EMAIL.test(t) ? t : "";
+};
+const loPhoneKey = (p) => {
+  const d = String(p || "").replace(/\D/g, "");
+  return d.length >= 8 ? d.slice(-9) : "";
+};
+const loMailDomain = (e) => {
+  const d = String(e || "").split("@")[1] || "";
+  return d && !FREE_MAIL_RE.test(d) ? rootDomain(d.toLowerCase()) : "";
+};
+const loCoKey = (l) => l.domain || coKey(l.company);
+function loIndexPerson(idx, p, ref, coKeys) {
+  const put = (m, k) => k && !m.has(k) && m.set(k, ref);
+  put(idx.li, liKey(p.linkedin));
+  put(idx.email, loEmailKey(p.email));
+  put(idx.phone, loPhoneKey(p.phone));
+  const nk = loNameKey(p.name);
+  if (nk) coKeys.forEach((k) => k && put(idx.name, `${nk}|${k}`));
+}
+function loIndexAccount(idx, acc) {
+  if (!acc?.id || acc.tombstoned) return;
+  idx.accs.set(acc.id, acc);
+  const ck = coKey(acc.company);
+  const doms = knownDomains(acc);
+  if (ck && !idx.company.has(ck)) idx.company.set(ck, acc.id);
+  doms.forEach((d) => !idx.domain.has(d) && idx.domain.set(d, acc.id));
+  (acc.contacts || []).forEach((c) => {
+    if (!c || c.tombstoned) return;
+    loIndexPerson(idx, c, { kind: "contact", id: c.id, accId: acc.id, label: `${c.name || "Unnamed"} (${acc.company || "?"})` }, [ck, ...doms]);
+  });
+}
+function crmPeopleIndex(st) {
+  const idx = { li: new Map(), email: new Map(), phone: new Map(), name: new Map(), domain: new Map(), company: new Map(), accs: new Map() };
+  (st?.accounts || []).forEach((acc) => loIndexAccount(idx, acc));
+  (st?.applications || []).forEach((a) => {
+    if (!a || a.tombstoned || a.fromAccountContact) return;
+    loIndexPerson(idx, { name: a.contact, email: a.email, phone: a.contactPhone, linkedin: a.contactLinkedin }, { kind: "lead", id: a.id, label: `${a.contact || "A lead"} (${a.company || "?"})` }, [coKey(a.company), loMailDomain(a.email)]);
+  });
+  return idx;
+}
+/* kept per version of the CRM, like the record lookup above */
+const LO_INDEX_CACHE = new WeakMap();
+function crmPeopleIndexCached(st) {
+  const accs = st?.accounts;
+  if (!accs) return crmPeopleIndex(st);
+  const hit = LO_INDEX_CACHE.get(accs);
+  if (hit && hit.apps === st.applications) return hit.idx;
+  const idx = crmPeopleIndex(st);
+  LO_INDEX_CACHE.set(accs, { apps: st.applications, idx });
+  return idx;
+}
+function crmMatch(idx, l) {
+  const nk = loNameKey(l.name);
+  const ck = coKey(l.company);
+  const dom = l.domain ? rootDomain(l.domain) : "";
+  const md = loMailDomain(l.email);
+  const by = (m, k) => (k ? m.get(k) : undefined);
+  const person =
+    by(idx.li, liKey(l.linkedin)) ||
+    by(idx.email, loEmailKey(l.email)) ||
+    by(idx.phone, loPhoneKey(l.mobile)) ||
+    (nk && (by(idx.name, ck && `${nk}|${ck}`) || by(idx.name, dom && `${nk}|${dom}`) || by(idx.name, md && `${nk}|${md}`))) ||
+    null;
+  const accId = by(idx.domain, dom) || by(idx.domain, md) || by(idx.company, ck) || null;
+  return { person, company: accId ? idx.accs.get(accId) || null : null };
+}
+/* a company you've ruled out is never searched into again */
+const loBlocked = (acc) => (!acc ? "" : tagsOf(acc).some(isDncTag) ? "DNC" : acc.status === "bad fit" ? "bad fit" : acc.status === "closed" ? "closed" : "");
+
+/* ---- the time zone to call them in, from where they are ----
+   A state pins the zone in a country that has several; a country with one
+   zone pins it outright. Anything vaguer is left to their number. */
+const loZoneSpec = (spec) => Object.fromEntries(Object.entries(spec).flatMap(([tz, keys]) => keys.split(" ").map((k) => [k.replace(/-/g, " "), tz])));
+const LO_AU_TZ = loZoneSpec({ "Australia/Sydney": "nsw new-south-wales act australian-capital-territory", "Australia/Melbourne": "vic victoria", "Australia/Brisbane": "qld queensland", "Australia/Adelaide": "sa south-australia", "Australia/Perth": "wa western-australia", "Australia/Hobart": "tas tasmania", "Australia/Darwin": "nt northern-territory" });
+const LO_US_TZ = loZoneSpec({
+  "America/New_York": "ct connecticut de delaware dc district-of-columbia washington-dc fl florida ga georgia in indiana ky kentucky me maine md maryland ma massachusetts mi michigan nh new-hampshire nj new-jersey ny new-york nc north-carolina oh ohio pa pennsylvania ri rhode-island sc south-carolina vt vermont va virginia wv west-virginia",
+  "America/Chicago": "al alabama ar arkansas il illinois ia iowa ks kansas la louisiana mn minnesota ms mississippi mo missouri ne nebraska nd north-dakota ok oklahoma sd south-dakota tn tennessee tx texas wi wisconsin",
+  "America/Denver": "co colorado id idaho mt montana nm new-mexico ut utah wy wyoming",
+  "America/Phoenix": "az arizona",
+  "America/Los_Angeles": "ca california nv nevada or oregon wa washington",
+  "America/Anchorage": "ak alaska",
+  "Pacific/Honolulu": "hi hawaii",
+});
+const LO_CA_TZ = loZoneSpec({ "America/Toronto": "on ontario qc quebec québec", "America/Vancouver": "bc british-columbia", "America/Edmonton": "ab alberta", "America/Winnipeg": "mb manitoba", "America/Regina": "sk saskatchewan", "America/Halifax": "ns nova-scotia nb new-brunswick pe prince-edward-island", "America/St_Johns": "nl newfoundland newfoundland-and-labrador", "America/Whitehorse": "yt yukon", "America/Yellowknife": "nt northwest-territories", "America/Iqaluit": "nu nunavut" });
+const LO_ISO_TZ = { GB: "Europe/London", IE: "Europe/Dublin", NZ: "Pacific/Auckland", PH: "Asia/Manila", SG: "Asia/Singapore", HK: "Asia/Hong_Kong", JP: "Asia/Tokyo", KR: "Asia/Seoul", TW: "Asia/Taipei", IN: "Asia/Kolkata", AE: "Asia/Dubai", SA: "Asia/Riyadh", QA: "Asia/Qatar", ZA: "Africa/Johannesburg", FR: "Europe/Paris", DE: "Europe/Berlin", NL: "Europe/Amsterdam", BE: "Europe/Brussels", ES: "Europe/Madrid", IT: "Europe/Rome", CH: "Europe/Zurich", AT: "Europe/Vienna", DK: "Europe/Copenhagen", SE: "Europe/Stockholm", NO: "Europe/Oslo", FI: "Europe/Helsinki", PL: "Europe/Warsaw", PT: "Europe/Lisbon", GR: "Europe/Athens", CZ: "Europe/Prague", HU: "Europe/Budapest", RO: "Europe/Bucharest", IL: "Asia/Jerusalem", MY: "Asia/Kuala_Lumpur", TH: "Asia/Bangkok", VN: "Asia/Ho_Chi_Minh", CN: "Asia/Shanghai", PK: "Asia/Karachi", BD: "Asia/Dhaka", LK: "Asia/Colombo", NG: "Africa/Lagos", KE: "Africa/Nairobi", EG: "Africa/Cairo", AR: "America/Argentina/Buenos_Aires", CO: "America/Bogota", PE: "America/Lima", CL: "America/Santiago" };
+function loTzFor(l) {
+  const cc = String(l?.country || "").toUpperCase();
+  const s = loFold(l?.state).replace(/\./g, "").trim();
+  const tz = cc === "AU" ? LO_AU_TZ[s] : cc === "US" ? LO_US_TZ[s] : cc === "CA" ? LO_CA_TZ[s] : LO_ISO_TZ[cc];
+  return tz && validTz(tz) ? tz : "";
+}
+/* the reverse, for look-alikes: which country an account is in */
+const LO_ZONE_COUNTRY = new Map([...Object.entries(LO_ISO_TZ).map(([cc, tz]) => [tz, cc]), ...Object.values(LO_AU_TZ).map((tz) => [tz, "AU"]), ...Object.values(LO_US_TZ).map((tz) => [tz, "US"]), ...Object.values(LO_CA_TZ).map((tz) => [tz, "CA"])]);
+const LO_TLD_COUNTRY = [[".au", "AU"], [".nz", "NZ"], [".uk", "GB"], [".ie", "IE"], [".ph", "PH"], [".sg", "SG"], [".ca", "CA"], [".de", "DE"], [".nl", "NL"], [".fr", "FR"], [".in", "IN"], [".ae", "AE"], [".za", "ZA"], [".hk", "HK"], [".jp", "JP"], [".my", "MY"]];
+function loAccountCountry(acc) {
+  if (validTz(acc?.timezone) && LO_ZONE_COUNTRY.has(acc.timezone)) return LO_ZONE_COUNTRY.get(acc.timezone);
+  const host = hostOf(acc?.website);
+  const tld = host && LO_TLD_COUNTRY.find(([t]) => host.endsWith(t));
+  if (tld) return tld[1];
+  for (const c of liveContacts(acc)) {
+    const ph = tzFromPhone(c.phone);
+    if (ph && LO_ZONE_COUNTRY.has(ph.tz)) return LO_ZONE_COUNTRY.get(ph.tz);
+  }
+  return "";
+}
+
+/* ---- look-alikes: more companies like ones already in the CRM ---- */
+const LO_TITLE_SENIORITY = [
+  [/managing director|\bmd\b/i, "c_suite"],
+  [/co-?founder|\bfounder/i, "founder"],
+  [/\bowner\b|\bproprietor\b|\bprincipal\b/i, "owner"],
+  [/\b(ceo|cto|coo|cfo|cmo|cio|cro|chief)\b/i, "c_suite"],
+  [/\bpartner\b/i, "partner"],
+  [/\b(vp|vice president)\b/i, "vp"],
+  [/\bhead of\b/i, "head"],
+  [/\bdirector\b/i, "director"],
+  [/\bmanager\b/i, "manager"],
+];
+const loTitleSeniority = (t) => (LO_TITLE_SENIORITY.find(([re]) => re.test(String(t || ""))) || [])[1] || "";
+const LO_SENIORITY_LABEL = { owner: "owners", founder: "founders", c_suite: "C-suite", partner: "partners", vp: "VPs", head: "heads of", director: "directors", manager: "managers", senior: "senior staff", entry: "entry level" };
+const LO_RANGES = [[1, 10, "1-10"], [11, 50, "11-50"], [51, 200, "51-200"], [201, 500, "201-500"], [501, 1000, "501-1000"], [1001, 5000, "1001-5000"], [5001, 10000, "5001-10000"], [10001, Infinity, "10001+"]];
+const loRangeOf = (n) => (LO_RANGES.find(([a, b]) => n >= a && n <= b) || [])[2] || "";
+/* the most common values, each held by a fair share of the seeds */
+const loTop = (vals, n, minShare = 0.15) => {
+  const m = new Map();
+  vals.filter(Boolean).forEach((v) => m.set(v, (m.get(v) || 0) + 1));
+  const total = [...m.values()].reduce((s, x) => s + x, 0);
+  return [...m.entries()]
+    .filter(([, c]) => c >= Math.max(1, minShare * total))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, n)
+    .map(([v]) => v);
+};
+function loSeeds(st, ref) {
+  const r = ref && typeof ref === "object" ? ref : {};
+  const out = new Map();
+  const add = (a) => a && !a.tombstoned && out.set(a.id, a);
+  let label = "";
+  if (r.list) {
+    const l = findList(st, r.list);
+    if (l) {
+      accountsInList(st, l.id).forEach(add);
+      label = listName(l);
+    }
+  }
+  (Array.isArray(r.accountIds) ? r.accountIds : []).forEach((id) => {
+    const x = locateRecord(st, id);
+    if (x?.kind === "account") add(x.acc);
+  });
+  (Array.isArray(r.companies) ? r.companies : r.company ? [r.company] : []).forEach((n) => add(findAccount(st, n)));
+  if (r.tag) {
+    const k = tagKey(r.tag);
+    (st.accounts || []).forEach((a) => (tagsOf(a).some((t) => tagKey(t) === k) || liveContacts(a).some((c) => tagsOf(c).some((t) => tagKey(t) === k))) && add(a));
+  }
+  if (r.industry) {
+    const k = String(r.industry).trim().toLowerCase();
+    (st.accounts || []).forEach((a) => (a.industry || "").trim().toLowerCase() === k && add(a));
+  }
+  const accs = [...out.values()];
+  return { accs, label: label || (r.tag ? `#${normTag(r.tag)}` : r.industry ? String(r.industry).trim() : accs.length === 1 ? accs[0].company || "that company" : `${accs.length} companies`) };
+}
+function loLookalike(st, ref) {
+  const { accs, label } = loSeeds(st, ref);
+  if (!accs.length) return { error: ref?.list ? `There's no list called “${ref.list}” with companies in it to base a look-alike on.` : "None of those companies are in Flight Deck, so there's nothing to base a look-alike on." };
+  const industries = loTop(accs.map((a) => String(a.industry || "").trim()), 5, 0.1);
+  const countries = loTop(accs.map(loAccountCountry), 3, 0.15);
+  const seniority = loTop(accs.flatMap((a) => liveContacts(a).map((c) => loTitleSeniority(c.position))), 3, 0.15);
+  const sized = accs.map((a) => +a.employees).filter((n) => n > 0);
+  const ranges = sized.length >= Math.max(2, accs.length / 2) ? loTop(sized.map(loRangeOf), 3, 0.15) : [];
+  const domains = Array.from(new Set(accs.flatMap(knownDomains))).slice(0, 400);
+  const filters = {
+    ...(countries.length ? { hqCountry: countries } : {}),
+    ...(seniority.length ? { seniority } : {}),
+    ...(ranges.length ? { employeeRange: ranges } : {}),
+    ...(domains.length ? { excludeDomain: domains } : {}),
+  };
+  const parts = [industries.join(" / "), countries.length ? `HQ ${countries.join(", ")}` : "", seniority.map((s) => LO_SENIORITY_LABEL[s] || s).join(", "), ranges.length ? `${ranges.join(", ")} staff` : ""].filter(Boolean);
+  return { filters, industries, label, seeds: accs.length, summary: `Like ${label} (${accs.length} ${accs.length === 1 ? "company" : "companies"})${parts.length ? `: ${parts.join(" · ")}` : ""}` };
+}
+
+/* ---- turning the request into LeadOcean filters (free calls only) ---- */
+async function loPrepare(spec, st, { call = loCall, signal } = {}) {
+  const s = spec && typeof spec === "object" ? spec : {};
+  const notes = [];
+  let derived = {};
+  if (s.lookalike && typeof s.lookalike === "object") {
+    const la = loLookalike(st, s.lookalike);
+    if (la.error) return { error: la.error };
+    derived = { ...la.filters, ...(la.industries.length ? { industry: la.industries } : {}) };
+    notes.push(la.summary);
+  }
+  const { filters: given, dropped } = loSanitize(s.filters);
+  const f = { ...derived, ...given };
+  if (derived.excludeDomain || given.excludeDomain) f.excludeDomain = Array.from(new Set([...(derived.excludeDomain || []), ...(given.excludeDomain || [])])).slice(0, 500);
+  /* industry names must be LeadOcean's own. Anything else is matched on what
+     the companies say they do — and then all of them are, so "Retail or
+     eCommerce" stays an OR instead of becoming retail AND ecommerce */
+  for (const [k, kw] of [
+    ["industry", "companyKeywords"],
+    ["excludeIndustry", ""],
+  ]) {
+    if (!f[k]?.length) continue;
+    const hits = await Promise.all(f[k].map((v) => loEnumMatch("industry", v, { call, signal }).catch((e) => (isAbort(e) ? Promise.reject(e) : ""))));
+    if (hits.every(Boolean)) f[k] = Array.from(new Set(hits));
+    else if (kw) {
+      notes.push(`${f[k].filter((v, i) => !hits[i]).map((v) => `“${v}”`).join(", ")} matched on what companies say they do`);
+      f[kw] = Array.from(new Set([...(f[kw] || []), ...f[k]]));
+      delete f[k];
+    } else {
+      f[k] = hits.filter(Boolean);
+      if (!f[k].length) delete f[k];
+    }
+  }
+  /* LeadOcean applies company keywords only when 50,000 companies or fewer
+     match the employer side. Where a person lives doesn't narrow that; where
+     the company is based does. */
+  const employerNarrowed = ["hqCountry", "hqState", "industry", "employeeRange", "companyType", "domain", "companyName"].some((k) => f[k]?.length);
+  if (f.companyKeywords?.length && !employerNarrowed && f.country?.length) {
+    f.hqCountry = [...f.country];
+    notes.push(`companies based in ${f.country.join(", ")}`);
+  }
+  if (!LO_SUBSTANTIVE.some((k) => (Array.isArray(f[k]) ? f[k].length > 0 : f[k] != null && f[k] !== ""))) return { error: "Tell me who to look for — a role, a kind of business or industry, or a place — and I'll search LeadOcean." };
+  const req = loRequire(s.require);
+  if (req.verifiedEmail) f.emailStatus = ["verified"];
+  if (req.mobile || req.phone) f.hasPhone = true;
+  /* without an email condition LeadOcean keeps only mailable people by
+     default; "any" asks for anyone reachable */
+  if (!req.verifiedEmail && !req.email) f.reachable = "any";
+  const mpc = Math.round(+s.maxPerCompany);
+  if (mpc >= 1 && mpc <= 10) f.maxPerCompany = mpc;
+  return { filters: f, notes, dropped, req };
+}
+/* how many LeadOcean has (free). A mobile filter is tried and dropped if
+   LeadOcean can't apply it yet — the reveal checks the line type anyway. */
+async function loSize(job, { call = loCall, signal } = {}) {
+  const ask = async (f) => {
+    const j = await call("/v1/people/search", { ...f, count: true, limit: 1, facets: false }, { signal });
+    const m = loMetaOf(j);
+    return { total: m.total != null && Number.isFinite(+m.total) ? +m.total : null, unsupported: Array.isArray(m.unsupportedFilters) ? m.unsupportedFilters : [], withheld: m.totalWithheld || null };
+  };
+  let c;
+  if (job.require.mobile) {
+    c = await ask({ ...job.filters, hasMobile: true });
+    if (c.unsupported.includes("hasMobile")) c = await ask(job.filters);
+    else job.filters = { ...job.filters, hasMobile: true };
+  } else c = await ask(job.filters);
+  const bad = c.unsupported.filter((k) => k !== "hasMobile");
+  if (bad.length) throw loErr(0, `LeadOcean couldn't apply ${bad.join(", ")} — ${c.withheld?.message || "narrow the search (add a country, an industry or a company size) and ask again"}`, "unsupported");
+  job.total = c.total;
+}
+
+/* ---- one search, filled to exactly the number asked for ---- */
+const LO_SKIP_WORDS = { crm: "already in Flight Deck", company: "at companies you've ruled out", perCompany: "over the per-company limit", dupe: "duplicates", email: "without a verified email", anyEmail: "without an email", mobile: "without a mobile", dnc: "whose mobile is flagged do-not-call", phone: "without a phone number", error: "that couldn't be revealed" };
+const loSkipText = (s) =>
+  Object.entries(s || {})
+    .filter(([, n]) => n > 0)
+    .map(([k, n]) => `${n} ${LO_SKIP_WORDS[k] || k}`)
+    .join(", ");
+const loGuessRate = (q) => (q.mobile ? 0.45 : 0.8) * (q.verifiedEmail ? 0.95 : 1);
+function loNewJob(spec) {
+  const s = spec && typeof spec === "object" ? spec : {};
+  const asked = Math.round(+s.count);
+  const count = Math.max(1, Math.min(LO_MAX, asked || 25));
+  const mpc = Math.round(+s.maxPerCompany);
+  return {
+    id: uid(),
+    label: clip(String(s.label || "").trim(), 80),
+    count,
+    list: String(s.list || s.lookalike?.list || "").trim().slice(0, 80),
+    spec: { filters: s.filters || {}, require: s.require || null, lookalike: s.lookalike || null, maxPerCompany: s.maxPerCompany ?? null },
+    require: loRequire(s.require),
+    maxPerCompany: mpc >= 1 && mpc <= 10 ? mpc : 0,
+    filters: null,
+    notes: asked > LO_MAX ? [`${LO_MAX} is the most one search pulls — ask again for more`] : [],
+    dropped: [],
+    leads: [],
+    seen: [],
+    buffer: [],
+    walk: null,
+    exhausted: false,
+    skipped: {},
+    skippedWho: { crm: [], company: [] },
+    checked: 0,
+    revealed: 0,
+    records: 0,
+    status: "new",
+    error: "",
+    errorCode: "",
+    runs: 0,
+    startedAt: Date.now(),
+  };
+}
+const loSnapshot = (j) => ({ ...j, leads: [...j.leads], seen: [...j.seen], buffer: [...j.buffer], skipped: { ...j.skipped }, skippedWho: { crm: [...(j.skippedWho?.crm || [])], company: [...(j.skippedWho?.company || [])] }, notes: [...(j.notes || [])], walk: j.walk ? { ...j.walk } : null });
+function loSkip(job, s) {
+  const k = s.why;
+  job.skipped[k] = (job.skipped[k] || 0) + 1;
+  if (s.who && job.skippedWho[k] && job.skippedWho[k].length < 12) job.skippedWho[k].push(s.who);
+}
+function loPrecheck(l, idx, req) {
+  const m = crmMatch(idx, l);
+  if (m.person) return { why: "crm", who: m.person.label };
+  const b = loBlocked(m.company);
+  if (b) return { why: "company", who: `${m.company.company} (${b})` };
+  /* what the search row already says — no record spent finding out */
+  if (req.verifiedEmail && (l.hasEmail === false || (l.emailFlag && l.emailFlag !== "verified"))) return { why: "email" };
+  if (req.email && l.hasEmail === false) return { why: "anyEmail" };
+  if ((req.mobile || req.phone) && l.hasPhone === false) return { why: req.mobile ? "mobile" : "phone" };
+  return null;
+}
+function loPostcheck(l, idx, req) {
+  /* the revealed email and mobile can show someone already in Flight Deck
+     under another name or company */
+  const m = crmMatch(idx, l);
+  if (m.person) return { why: "crm", who: m.person.label };
+  if (req.verifiedEmail && !(l.email && l.emailStatus === "verified" && l.emailType !== "work_other")) return { why: "email" };
+  if (req.email && !l.email) return { why: "anyEmail" };
+  if (req.mobile && !l.mobile) return { why: l.mobileDnc ? "dnc" : "mobile" };
+  if (req.phone && !l.mobile && !l.phone) return { why: "phone" };
+  return null;
+}
+async function loRunJob(job, { state, call = loCall, signal, onProgress = () => {}, budget } = {}) {
+  const aborted = () => !!signal?.aborted;
+  const tell = () => onProgress(job);
+  job.status = "running";
+  job.error = "";
+  job.errorCode = "";
+  job.runs = (job.runs || 0) + 1;
+  try {
+    if (!job.filters) {
+      const prep = await loPrepare(job.spec || {}, state, { call, signal });
+      if (prep.error) throw loErr(0, prep.error, "spec");
+      job.filters = prep.filters;
+      job.require = prep.req;
+      job.notes = [...(job.notes || []), ...prep.notes];
+      job.dropped = prep.dropped;
+      tell();
+    }
+    if (job.total === undefined) {
+      await loSize(job, { call, signal });
+      if (job.total === 0) job.exhausted = true;
+      tell();
+    }
+    const req = job.require;
+    const idx = crmPeopleIndexCached(state);
+    const seen = new Set(job.seen);
+    /* within one list: each company's count, and every way of naming a person already taken */
+    const perCo = new Map();
+    const taken = new Set();
+    const keysOf = (l) => [l.groupId && `g:${l.groupId}`, liKey(l.linkedin), loEmailKey(l.email), loPhoneKey(l.mobile)].filter(Boolean);
+    const keep = (l) => {
+      perCo.set(loCoKey(l), (perCo.get(loCoKey(l)) || 0) + 1);
+      keysOf(l).forEach((k) => taken.add(k));
+    };
+    job.leads.forEach(keep);
+    const need = () => job.count - job.leads.length;
+    const cap = budget ?? Math.max(60, need() * 5);
+    let spent = 0;
+    while (need() > 0 && !aborted()) {
+      if (!job.buffer.length) {
+        if (job.exhausted || spent >= cap) break;
+        if (!job.walk) {
+          const rate = job.checked >= 10 ? Math.max(0.15, job.leads.length / job.checked) : loGuessRate(req);
+          /* sized to what's still needed, and never more than half of what's
+             left of the budget — the other half pays for the reveals */
+          const limit = Math.max(5, Math.min(100, Math.floor((cap - spent) / 2), Math.ceil(need() / rate) + 3));
+          job.walk = { body: { ...job.filters, limit, slim: true, ...(job.seen.length ? { excludeIds: job.seen.slice(-1000) } : {}) }, cursor: null };
+        }
+        let j;
+        try {
+          j = await call("/v1/people/search", job.walk.cursor ? { ...job.walk.body, cursor: job.walk.cursor } : job.walk.body, { signal });
+        } catch (e) {
+          /* an expired page token: start again, leaving out everyone seen */
+          if (e.status === 400 && job.walk.cursor) {
+            job.walk = null;
+            continue;
+          }
+          throw e;
+        }
+        const rows = loRows(j);
+        const meta = loMetaOf(j);
+        const used = meta.credits != null && Number.isFinite(+meta.credits) ? +meta.credits : rows.length;
+        spent += used;
+        job.records += used;
+        job.buffer.push(...rows.map(loLead).filter((l) => l.personId && !seen.has(l.personId)));
+        job.walk.cursor = meta.nextCursor || null;
+        if (!job.walk.cursor || !rows.length) {
+          job.walk = null;
+          job.exhausted = true;
+        }
+        tell();
+        continue;
+      }
+      /* a few at a time, and never more reveals in flight than are still needed */
+      const batch = [];
+      while (job.buffer.length && batch.length < Math.min(need(), LO_PARALLEL) && spent + batch.length < cap) {
+        const l = job.buffer.shift();
+        if (seen.has(l.personId)) continue;
+        seen.add(l.personId);
+        job.seen.push(l.personId);
+        job.checked += 1;
+        let why = loPrecheck(l, idx, req);
+        if (!why && job.maxPerCompany && (perCo.get(loCoKey(l)) || 0) + batch.filter((b) => loCoKey(b) === loCoKey(l)).length >= job.maxPerCompany) why = { why: "perCompany" };
+        if (!why && keysOf(l).some((k) => taken.has(k))) why = { why: "dupe" };
+        if (why) loSkip(job, why);
+        else batch.push(l);
+      }
+      if (!batch.length) {
+        if (spent >= cap) break;
+        continue;
+      }
+      const got = await Promise.all(batch.map((l) => call("/v1/people/enrich", { person_id: l.personId, reveal_email: true }, { signal }).then((r) => ({ l, p: loPersonOf(r) }), (e) => ({ l, e }))));
+      let fatal = null;
+      for (const { l, p, e } of got) {
+        if (e) {
+          if (isAbort(e) || [401, 402, 403].includes(e.status)) fatal = fatal || e;
+          else loSkip(job, { why: "error" });
+          continue;
+        }
+        spent += 1;
+        job.revealed += 1;
+        job.records += 1;
+        const full = loMerge(l, loLead(p || {}));
+        let why = loPostcheck(full, idx, req);
+        if (!why && keysOf(full).some((k) => taken.has(k))) why = { why: "dupe" };
+        if (why) loSkip(job, why);
+        else if (need() > 0) {
+          job.leads.push(loKeep(full));
+          keep(full);
+        }
+      }
+      tell();
+      if (fatal) throw fatal;
+    }
+    job.status = need() <= 0 ? "done" : aborted() ? "stopped" : job.exhausted && !job.buffer.length ? "exhausted" : "short";
+  } catch (e) {
+    if (isAbort(e) || aborted()) job.status = "stopped";
+    else {
+      job.status = "error";
+      job.error = e.message || "The LeadOcean search failed.";
+      job.errorCode = e.code || (e.status ? String(e.status) : "");
+    }
+  }
+  job.finishedAt = Date.now();
+  tell();
+  return job;
+}
+/* the line the chat shows — and what the assistant reads back later */
+function loJobText(job) {
+  const n = (job.leads || []).length;
+  const what = job.label || "leads";
+  const need = loRequireText(job.require);
+  const skip = loSkipText(job.skipped);
+  switch (job.status) {
+    case "new":
+    case "running":
+      return `🌊 Searching LeadOcean for ${what} — ${n} of ${job.count} so far…`;
+    case "done":
+      return `🌊 ${n} of ${job.count} — ${what}${need ? `, each with ${need}` : ""}.${skip ? ` Left out ${skip}.` : ""}`;
+    case "short":
+      return `🌊 Only ${n} of the ${job.count} you asked for so far — ${what}${need ? ` with ${need}` : ""}. I checked ${job.checked} ${job.checked === 1 ? "person" : "people"}, the most one run looks at${skip ? ` (left out ${skip})` : ""}. Load more to keep looking for the other ${job.count - n}.`;
+    case "exhausted":
+      return job.total === 0
+        ? `🌊 LeadOcean has nobody matching ${what}${need ? ` with ${need}` : ""}. Loosen the criteria — a wider area, more job titles, or fewer must-haves — and ask again.`
+        : `🌊 Only ${n} of the ${job.count} you asked for — LeadOcean has no more ${what}${need ? ` with ${need}` : ""}${skip ? ` (left out ${skip})` : ""}. Loosen the criteria to find more.`;
+    case "stopped":
+      return `■ Stopped — ${n} of ${job.count} found so far. Load more picks up where it stopped.`;
+    case "off":
+      return `🌊 LeadOcean is switched off, so I didn't search it. Switch it on to run this search for ${job.count} ${what}.`;
+    case "error":
+      return `⚠ ${job.error}${n ? ` — ${n} of ${job.count} found before it stopped.` : ""}`;
+    default:
+      return `🌊 ${n} of ${job.count} — ${what}`;
+  }
+}
+/* "add them" from the chat: the people from the latest results, as one change to approve */
+function loAddAction(msgs, list) {
+  const m = [...(msgs || [])].reverse().find((x) => x.kind === "leadocean" && x.lo?.leads?.length);
+  if (!m) return null;
+  return { type: "import_leads", leads: m.lo.leads.map((l) => ({ ...l, contactId: uid(), accountId: uid() })), list: String(list || m.lo.list || "").trim(), source: m.lo.label || "" };
+}
+
+/* ---- adding them to the CRM ----
+   New people go into the company's existing account when there is one (by
+   domain or name), or a new account; the list is created if it's missing.
+   Ids can come with the action, so the count pass and the real pass make
+   the same records — and the results card can link to them. */
+function loAccountFrom(l, id) {
+  const bits = [l.employees ? `${l.employees.toLocaleString()} staff` : "", l.companyLinkedin || ""].filter(Boolean);
+  return { id, company: l.company, website: l.domain || "", industry: l.industry || "", status: "", notes: bits.length ? `${today()}: From LeadOcean — ${bits.join(" · ")}` : "", contacts: [], listIds: [], ...(l.employees ? { employees: l.employees } : {}) };
+}
+function loContactFrom(l, id) {
+  const tz = loTzFor(l);
+  const bits = [
+    l.email ? `email ${l.emailStatus === "verified" ? `verified${l.emailVerifiedAt ? ` by LeadOcean ${l.emailVerifiedAt}` : ""}` : l.emailStatus || "not verified"}` : "",
+    l.mobile ? "mobile number" : l.phone ? `${l.phoneType || "phone"} number` : "",
+    [l.city, l.state, l.country].filter(Boolean).join(", "),
+  ].filter(Boolean);
+  return {
+    id,
+    name: l.name,
+    position: l.title || "",
+    email: l.email || "",
+    phone: l.mobile || l.phone || "",
+    linkedin: loHttp(l.linkedin),
+    notes: `${today()}: From LeadOcean — ${bits.join(" · ") || "no contact details revealed"}`,
+    status: "",
+    outreachKind: "",
+    contacted: "",
+    followUps: [],
+    touchpoints: [],
+    linkedApplicationId: null,
+    tags: ["leadocean"],
+    ...(tz ? { timezone: tz } : {}),
+    leadOcean: { personId: l.personId || "", emailStatus: l.emailStatus || "", emailVerifiedAt: l.emailVerifiedAt || "", phoneType: l.mobile ? "mobile" : l.phoneType || "", addedAt: today() },
+  };
+}
+const loImportable = (leads) => (Array.isArray(leads) ? leads : []).filter((l) => l && String(l.name || "").trim() && String(l.company || "").trim());
+function importLeads(st0, a) {
+  const leads = loImportable(a?.leads);
+  if (!leads.length) return { st: st0, added: 0, touched: [] };
+  let st = st0;
+  const idx = crmPeopleIndex(st);
+  const order = (st.accounts || []).map((x) => x.id);
+  const byId = new Map((st.accounts || []).map((x) => [x.id, x]));
+  const created = [];
+  const touched = new Set();
+  let added = 0;
+  for (const l of leads) {
+    const m = crmMatch(idx, l);
+    if (m.person) continue;
+    let acc = m.company ? byId.get(m.company.id) || m.company : null;
+    if (acc && loBlocked(acc)) continue;
+    if (!acc) {
+      acc = loAccountFrom(l, l.accountId || uid());
+      created.push(acc.id);
+    }
+    acc = { ...acc, contacts: [...(acc.contacts || []), loContactFrom(l, l.contactId || uid())] };
+    byId.set(acc.id, acc);
+    loIndexAccount(idx, acc);
+    touched.add(acc.id);
+    added += 1;
+  }
+  if (!added) return { st: st0, added: 0, touched: [] };
+  st = { ...st, accounts: [...created.map((id) => byId.get(id)), ...order.map((id) => byId.get(id))] };
+  const ref = String(a.list || "").trim();
+  if (ref) {
+    let list = findList(st, ref);
+    if (!list) {
+      const r = createAccountList(st, ref, "");
+      st = r.st;
+      list = r.list;
+    }
+    st = addAccountsToList(st, list.id, [...touched]);
+  }
+  return { st, added, touched: [...touched] };
+}
+/* the people from a results card, as a spreadsheet */
+const LO_CSV_COLUMNS = ["Name", "Title", "Company", "Website", "Email", "Email status", "Email verified", "Mobile", "Other phone", "LinkedIn", "City", "State", "Country", "Industry", "Employees"];
+const loCsvRow = (l) => ({ Name: l.name, Title: l.title, Company: l.company, Website: l.domain, Email: l.email, "Email status": l.emailStatus, "Email verified": l.emailVerifiedAt, Mobile: l.mobile, "Other phone": l.phone, LinkedIn: l.linkedin, City: l.city, State: l.state, Country: l.country, Industry: l.industry, Employees: l.employees || "" });
+/* what the assistant is told — the full how-to only while LeadOcean is on */
+const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CRM yet:
+{"type":"leadocean_search","count":30,"label":"short heading, e.g. eCommerce founders in Melbourne","filters":{…},"require":{"verifiedEmail":true,"mobile":true},"lookalike":{"list":"<list name>"},"list":"<list to add them to>","maxPerCompany":1}
+- Use it for "find/get me N <type> leads", "new leads", "more leads like my <list / company / tag>", "search LeadOcean" — while LeadOcean is on, these mean NEW people, not segment_search. For people already in the CRM ("my …", "in my CRM", "who do I have…") use find / segment_search as usual. If you can't tell which the user means, ask one short question and propose nothing.
+- count: EXACTLY the number the user asked for (default 25, at most ${LO_MAX}). The app keeps going until exactly that many pass every check, or tells the user how many it found and offers to load more. Don't promise numbers — say you're searching.
+- require — what every lead must have, from the user's words: verifiedEmail (an email LeadOcean marks verified), mobile (a number LeadOcean labels mobile), email (any email), phone (any number). If the user doesn't say, {"verifiedEmail":true}.
+- filters (all optional; every one given must match; lists of strings):
+  title ["founder","marketing manager"] (title words; "[Exact Title]" in brackets for an exact match) · excludeTitle
+  seniority: owner, founder, c_suite, partner, vp, head, director, manager, senior, entry
+  jobFunction: "Advertising & Marketing", "Sales & Business Development", "Information Technology", "Finance & Accounting", "Operations", "Human Resources", "Engineering", "General Business & Management", "Customer/Client Service"
+  industry — LeadOcean's own names only, e.g. "Retail", "Online and Mail Order Retail", "Software Development", "IT Services and IT Consulting", "Marketing Services", "Advertising Services", "Business Consulting and Services", "Professional Training and Coaching", "Wellness and Fitness Services", "Real Estate", "Construction", "Accounting", "Law Practice", "Financial Services", "Hospitals and Health Care", "Dentists", "Restaurants", "Staffing and Recruiting", "Retail Apparel and Fashion"
+  companyKeywords ["ecommerce","shopify","online store"] — what the company does, in its own words: the way to ask for any TYPE of business that isn't one of those industry names. Several values OR together.
+  country (where the person is) / hqCountry (where the company is based): ISO codes ["AU","US","GB","NZ","CA","PH","SG"]
+  state / hqState ["VIC","NSW","California"] · city / hqCity ["Melbourne"]
+  employeeRange: "1-10","11-50","51-200","201-500","501-1000","1001-5000","5001-10000","10001+"
+  decisionMaker: true · keywords (words in their own profile) · companyName · domain / excludeDomain ["acme.com"] · minMonthsInRole / maxMonthsInRole
+- lookalike — more companies like ones in the CRM: {"list":"<list name>"} | {"accountIds":["<account id>"]} | {"tag":"<tag>"} | {"industry":"<CRM industry>"}. The app reads their industries, countries, sizes and the roles of their contacts, searches for similar companies and leaves the originals out. Filters you give override what it reads.
+- list: where the leads go when the user adds them (created if it doesn't exist) — the list the user named; for a look-alike of a list, that same list; otherwise leave it out.
+- maxPerCompany: 1 when the user wants one person per company.
+- The app leaves out anyone already in Flight Deck (same LinkedIn, email, mobile, or name at the same company) and companies marked bad fit, closed or DNC, and checks each person's email verification and phone type in LeadOcean before counting them. The results show as a list with an Add button — nothing is added until the user presses it.
+- {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list".`;
+const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. If the user asks for NEW leads from outside the CRM (LeadOcean), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
 
 /* Pulls the JSON object out of a reply. Models wrap it in prose or fences
    now and then; anything unparseable comes back as plain text with no
@@ -20128,13 +21310,16 @@ function parseAgentReply(raw) {
         const segment = all.find((x) => x?.type === "segment_search" && String(x.segment || "").trim()) || null;
         const finds = all.filter((x) => x?.type === "find");
         const drafts = all.find((x) => x?.type === "draft_emails") || null;
+        /* LeadOcean: a search runs only while it's switched on; "add them" becomes a change to approve */
+        const leadocean = all.find((x) => x?.type === "leadocean_search") || null;
+        const loAdd = all.find((x) => x?.type === "leadocean_add") || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_add", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : finds.length ? "Here's what I found:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}) };
+        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? "Searching LeadOcean…" : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}) };
       }
     } catch (e) {
       /* fall through to plain text */
@@ -20171,6 +21356,9 @@ Rules:
 - "Their local time" is worked out from THIS device's clock converted into each person's time zone. The tz column in the data gives each contact's zone, their local time now and the window (business / after / closed / unknown). For "who can I call now", use criteria callWindow:"callable". For companies whose zone is unknown or a guess, use start_research — it finds HQ location, time zone and opening hours.
 - You can change statuses, nurture plans, LinkedIn status, contact details, call-run order, log what the user did, and create accounts and contacts. Only log or tick something the user says actually happened.
 - You cannot delete or archive accounts, contacts or leads, or change Settings. If asked, say the user needs to do that themselves.
+- When the user names a number ("30 leads", "my top 10"), give exactly that many: "limit" on find, "count" on leadocean_search. If fewer exist, say so plainly with the real number — never pad the list or round up.
+- In a person's touches, "MY NOTE:" is what the user wrote about that touch point — what was said, what was agreed. Treat it as their own first-hand account, and weigh it at least as heavily as the logged line before it.
+- The LEADOCEAN line says whether you may search LeadOcean for new people; follow it exactly.
 - Keep replies tight. For lists of people, one line each: name (company) — the specific thing from their notes. If more than 25, give the count and the most relevant 25.`;
 
 /* ---- finding people ----
@@ -20194,7 +21382,7 @@ function matchesAnyOf(p, any) {
   if (kinds.length && tps.some((t) => sentOf(t).some((x) => kinds.includes(x)))) return true;
   const words = arr(any.noteText).map((x) => String(x).toLowerCase().trim()).filter(Boolean);
   if (words.length) {
-    const hay = [p.rec.notes, ...tps.map((t) => t.note)].filter(Boolean).join(" ").toLowerCase();
+    const hay = [p.rec.notes, ...tps.flatMap((t) => [t.note, t.memo])].filter(Boolean).join(" ").toLowerCase();
     if (words.some((w) => hay.includes(w))) return true;
   }
   return false;
@@ -20248,7 +21436,7 @@ function findPeople(st, crit = {}) {
     }
     if (k.noteText) {
       const nt = String(k.noteText).toLowerCase();
-      if (![p.rec.notes, ...(p.rec.touchpoints || []).map((t) => t.note)].filter(Boolean).join(" ").toLowerCase().includes(nt)) return false;
+      if (![p.rec.notes, ...(p.rec.touchpoints || []).flatMap((t) => [t.note, t.memo])].filter(Boolean).join(" ").toLowerCase().includes(nt)) return false;
     }
     if (num(k.touchedWithinDays) != null || num(k.notTouchedForDays) != null) {
       const last = (p.rec.touchpoints || []).map((t) => t.date).filter(Boolean).sort().pop();
@@ -20267,7 +21455,7 @@ function findPeople(st, crit = {}) {
     if (no(k.hasLinkedIn) && (p.linkedin || "").trim()) return false;
     if (needCall && (p.kind !== "contact" || !callOk.has(p.id))) return false;
     if (text) {
-      const hay = [p.name, p.rec.position, p.company, p.email, p.phone, p.rec.notes, p.industry, p.extra, ...tagsOf(p.rec), ...(p.rec.touchpoints || []).map((t) => t.note)].filter(Boolean).join(" ").toLowerCase();
+      const hay = [p.name, p.rec.position, p.company, p.email, p.phone, p.rec.notes, p.industry, p.extra, ...tagsOf(p.rec), ...(p.rec.touchpoints || []).flatMap((t) => [t.note, t.memo])].filter(Boolean).join(" ").toLowerCase();
       if (!hay.includes(text) && !phoneMatches(p.phone, k.text)) return false;
     }
     return true;
@@ -20744,7 +21932,7 @@ function reviewPool(st, scope = {}) {
     .filter((r) => !statuses.length || statuses.includes(r.rec.status || "not contacted"))
     .filter((r) => !arr(k.lists).length || (r.acc && (r.acc.listIds || []).some((id) => listIds.includes(id))))
     .filter((r) => !search || `${r.name || ""} ${r.rec.position || r.rec.role || ""} ${r.company || ""}`.toLowerCase().includes(search))
-    .filter((r) => !k.hasNotes || r.notes.trim() || (r.rec.touchpoints || []).some((t) => (t.note || "").trim()))
+    .filter((r) => !k.hasNotes || r.notes.trim() || (r.rec.touchpoints || []).some((t) => (t.note || "").trim() || tpMemo(t)))
     .sort((a, b) => (b.due ? 1 : 0) - (a.due ? 1 : 0) || (b.notes.trim() ? 1 : 0) - (a.notes.trim() ? 1 : 0) || (lastActivityDate(b.rec) || "").localeCompare(lastActivityDate(a.rec) || ""))
     .map((r) => r.id);
 }
@@ -20771,7 +21959,7 @@ function prospectDetail(st, id) {
   if (tps.length)
     lines.push(
       `touches (oldest→newest): ${tps
-        .map((t) => `${t.date} ${t.channel || "?"}${isCallTouch(t) ? ` [${callConnected(t) ? "connected" : "not reached"}]` : ""}${t.wantsEmail ? " [ASKED FOR AN EMAIL on this call]" : ""}${sentOf(t).length ? ` [sent ${sentOf(t).join("+")}]` : ""}${t.engage ? " [engaged a post]" : ""}${(t.note || "").trim() ? `: ${clip(t.note, 160)}` : ""}`)
+        .map((t) => `${t.date} ${t.channel || "?"}${isCallTouch(t) ? ` [${callConnected(t) ? "connected" : "not reached"}${t.id ? ` · call id ${t.id}` : ""}]` : ""}${t.wantsEmail ? " [ASKED FOR AN EMAIL on this call]" : ""}${sentOf(t).length ? ` [sent ${sentOf(t).join("+")}]` : ""}${t.engage ? " [engaged a post]" : ""}${(t.note || "").trim() ? `: ${clip(t.note, 160)}` : ""}${tpMemo(t) ? ` — MY NOTE: ${clip(tpMemo(t), 300)}` : ""}`)
         .join(" || ")}`
     );
   if (x.emailRequested) lines.push(`email request: asked ${x.emailRequested} — ${emailRequestOpen(x) ? "NOT sent yet" : "emailed since"}`);
@@ -20906,7 +22094,7 @@ const askNotifyPermission = () => {
    current version. */
 const AGENT_SMALL_BTN = { background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 8, fontSize: 11, padding: "4px 9px", cursor: "pointer" };
 const AGENT_RECENT = 12; /* messages drawn when the panel opens; earlier ones on request */
-const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, busy, lastReviewIdx, canUndo, h, start = 0 }) {
+const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, busy, lastReviewIdx, canUndo, h, loOn = false, start = 0 }) {
   const smallBtn = AGENT_SMALL_BTN;
   const fn = (k) => (...args) => h[k](...args);
   const retry = fn("retry");
@@ -20949,7 +22137,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
         <div key={i} style={{ display: "flex", justifyContent: mine ? "flex-end" : "flex-start", marginBottom: 10 }}>
           <div
             style={{
-              maxWidth: m.kind === "review" ? "100%" : "88%",
+              maxWidth: m.kind === "review" || m.kind === "leadocean" ? "100%" : "88%",
               background: mine ? "rgba(125,176,247,0.12)" : C.panel,
               border: `1px solid ${mine ? C.blue : m.error ? C.red : C.panelEdge}`,
               borderRadius: 12,
@@ -20975,6 +22163,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
               </div>
             )}
             {m.kind === "found" && <FoundList ids={m.ids} state={state} onApply={onApply} onOpen={onOpenRecord} onDraft={(ids) => draftEmailsFor(ids, `✍ Draft emails for these ${ids.length}`)} />}
+            {m.kind === "leadocean" && m.lo && <LeadOceanCard m={m} state={state} busy={busy} h={h} loOn={loOn} />}
             {m.kind === "draftSetup" && (
               <DraftSetupCard
                 msg={m}
@@ -21239,13 +22428,15 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
 });
 /* The message box keeps what you're typing to itself, so a keystroke redraws
    just the box — not the whole conversation above it. */
-function AgentComposer({ busy, onSend }) {
+function AgentComposer({ busy, onSend, placeholder, top }) {
   const [draft, setDraft] = useState("");
   const go = () => {
     if (onSend(draft)) setDraft("");
   };
   return (
-    <div style={{ display: "flex", gap: 8, padding: "10px 12px calc(env(safe-area-inset-bottom, 0px) + 10px)", borderTop: `1px solid ${C.panelEdge}`, flexShrink: 0 }}>
+    <div style={{ padding: "8px 12px calc(env(safe-area-inset-bottom, 0px) + 10px)", borderTop: `1px solid ${C.panelEdge}`, flexShrink: 0 }}>
+      {top}
+      <div style={{ display: "flex", gap: 8 }}>
       <textarea
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
@@ -21256,12 +22447,13 @@ function AgentComposer({ busy, onSend }) {
           }
         }}
         rows={2}
-        placeholder="e.g. Review my hot leads' notes — who should I call this week?"
+        placeholder={placeholder || "e.g. Review my hot leads' notes — who should I call this week?"}
         style={{ ...inputStyle, flex: 1, resize: "none", fontSize: 14 }}
       />
       <Btn disabled={!!busy || !draft.trim()} onClick={go} style={{ padding: "0 16px" }}>
         Send
       </Btn>
+      </div>
     </div>
   );
 }
@@ -21327,6 +22519,93 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     return commit(at === -1 ? [...cur, m] : [...cur.slice(0, at), m, ...cur.slice(at)]);
   };
   const attemptNote = (label) => (n, tries) => setBusy(`${n === 1 ? label : `${label} (retry ${n - 1} of ${tries - 1})`}${stopRef.current ? " — stopping…" : ""}`);
+
+  /* ---- LeadOcean ----
+     Off every time the app opens. Only a search started while it's on, or a
+     button you press on a results card, ever calls LeadOcean. */
+  const [loOn, setLoOnState] = useState(false);
+  const loOnRef = useRef(false);
+  const setLoOn = (v) => {
+    loOnRef.current = v;
+    setLoOnState(v);
+  };
+  const loJobRef = useRef(null);
+  const loKeyMissing = () => push(null, { role: "assistant", text: "🌊 To search LeadOcean, add your LeadOcean API key first: Settings → AI drafting → LeadOcean. It stays in this browser only, like the AI key." });
+  const toggleLo = () => {
+    if (loOnRef.current) {
+      setLoOn(false);
+      /* switching off mid-search stops it */
+      if (loJobRef.current) stop();
+      return;
+    }
+    if (!readLoKey()) return loKeyMissing();
+    setLoOn(true);
+  };
+  /* a search's card is updated in place as it fills */
+  const loCommit = (job) => {
+    const snap = loSnapshot(job);
+    const msg = { role: "assistant", kind: "leadocean", text: loJobText(snap), lo: snap, at: Date.now() };
+    const cur = msgsRef.current;
+    const i = cur.findIndex((x) => x.kind === "leadocean" && x.lo?.id === job.id);
+    commit(i === -1 ? [...cur, msg] : cur.map((x, k) => (k === i ? msg : x)));
+  };
+  const runLeadOcean = async (job) => {
+    if (!loOnRef.current) {
+      job.status = "off";
+      loCommit(job);
+      return;
+    }
+    if (!readLoKey()) {
+      job.status = "error";
+      job.error = "Add your LeadOcean API key in Settings → AI drafting → LeadOcean first";
+      job.errorCode = "no_key";
+      loCommit(job);
+      return;
+    }
+    const label = () => `🌊 LeadOcean — ${job.leads.length} of ${job.count} found${job.checked ? `, ${job.checked} checked` : ""}…${stopRef.current ? " — stopping…" : ""}`;
+    loJobRef.current = job.id;
+    setBusy(label());
+    loCommit(job);
+    let last = 0;
+    try {
+      await loRunJob(job, {
+        state: stateRef.current,
+        signal: abortRef.current?.signal,
+        onProgress: () => {
+          setBusy(label());
+          const now = Date.now();
+          if (now - last > 250) {
+            last = now;
+            loCommit(job);
+          }
+        },
+      });
+    } finally {
+      loJobRef.current = null;
+    }
+    loCommit(job);
+    notify(job.status === "error" ? "error" : "done", loJobText(job).replace(/^🌊 /, "LeadOcean: "));
+  };
+  /* Load more / Retry / Find more on a results card */
+  const loMore = (jobId, extra = 0) =>
+    guard(async () => {
+      const m = msgsRef.current.find((x) => x.kind === "leadocean" && x.lo?.id === jobId);
+      if (!m) return;
+      const job = loSnapshot(m.lo);
+      if (extra > 0) job.count = Math.min(job.count + extra, job.leads.length + LO_MAX);
+      await runLeadOcean(job);
+    });
+  /* a card's button while the switch is off: its label says it switches it on */
+  const loEnableAndRun = (jobId, extra = 0) => {
+    if (!readLoKey()) return loKeyMissing();
+    setLoOn(true);
+    loMore(jobId, extra);
+  };
+  /* a search that was running when the app closed can't still be running */
+  useEffect(() => {
+    if (msgsRef.current.some((m) => m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")))
+      commit(msgsRef.current.map((m) => (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new") ? { ...m, lo: { ...m.lo, status: "stopped" }, text: loJobText({ ...m.lo, status: "stopped" }) } : m)));
+  }, []);
 
   const runReview = async (review, base) => {
     const state = stateRef.current;
@@ -21760,10 +23039,10 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             ...ai,
             signal: abortRef.current?.signal,
             system: AGENT_SYSTEM,
-            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
+            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
-          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length) throw new Error("Empty reply.");
+          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
@@ -21797,6 +23076,11 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       const lastFresh = (out.matches || []).filter((id) => !shownIds.has(id) && locateRecord(stateRef.current, id));
       lastFresh.forEach((id) => shownIds.add(id));
       if (out.tools.length && !out.reply && !out.actions.length) out = { ...out, reply: shownIds.size ? `That's what I could confirm — ${shownIds.size} so far.` : "I looked through the records but couldn't settle on an answer — try asking more specifically." };
+      /* "add them": the people from the latest LeadOcean results, as one change to approve */
+      if (out.loAdd) {
+        const add = loAddAction(msgsRef.current, out.loAdd.list);
+        out = add ? { ...out, actions: [...out.actions, add] } : { ...out, reply: `${out.reply ? `${out.reply}\n\n` : ""}There are no LeadOcean results in this chat to add yet.` };
+      }
       const next = push(history, { role: "assistant", text: out.reply || "(no reply)", actions: out.actions, at: Date.now() });
       if (lastFresh.length && !out.finds.length) {
         interimLists++;
@@ -21807,14 +23091,18 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       /* searches run here, against the live CRM, and show their matches */
       out.finds.forEach((fd) => {
         const found = findPeople(stateRef.current, fd.criteria);
-        push(null, { role: "assistant", kind: "found", criteria: fd.criteria || {}, ids: found.map((p) => p.id), text: `${found.length} ${found.length === 1 ? "match" : "matches"} — ${findSummary(fd.criteria, stateRef.current)}` });
+        /* a number asked for is a number delivered — or the shortfall, said plainly */
+        const lim = num(fd.criteria?.limit);
+        const short = lim != null && lim > 0 && found.length < lim;
+        push(null, { role: "assistant", kind: "found", criteria: fd.criteria || {}, ids: found.map((p) => p.id), text: short ? `Only ${found.length} of the ${Math.round(lim)} you asked for match — ${findSummary(fd.criteria, stateRef.current)}` : `${found.length} ${found.length === 1 ? "match" : "matches"} — ${findSummary(fd.criteria, stateRef.current)}` });
       });
-      if (!out.review && !out.research && !out.segment && !out.drafts) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
+      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
       /* the model asked to read the detail — run the first batch straight away */
       if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label }, next);
       if (out.segment) await runSegment(out.segment);
       if (out.research) await runResearch({ focus: out.research.focus || history[history.length - 1]?.text, mode: out.research.mode, question: out.research.question, then: out.research.then, scope: out.research.scope || {} });
       if (out.drafts) await setupDrafts(out.drafts);
+      if (out.leadocean) await runLeadOcean(loNewJob(out.leadocean));
     } catch (e) {
       if (isAbort(e)) {
         push(history, { role: "assistant", stopped: true, text: "■ Stopped.", retry: { kind: "chat" } });
@@ -21860,7 +23148,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
   const startReview = () => guard(() => runReview({ focus: "Which of these are worth following up, and what should I do next with each?", scope: {} }, push(msgsRef.current, { role: "user", text: "🔍 Review my prospects — who's worth following up?" })));
 
   const showOlder = () => setOlderShown((n) => n + AGENT_RECENT);
-  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, researchNext, onUndo, setPicks, msgsRef, showOlder });
+  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun });
   /* Closing only hides the panel: it stays mounted, so a review or research
      run keeps going in the background and reports back when it's done. */
   if (!open) return null;
@@ -21907,7 +23195,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             ))}
           </div>
         )}
-        <AgentMessageList msgs={msgs} state={state} picks={picks} busy={busy} lastReviewIdx={lastReviewIdx} canUndo={canUndo} h={h} start={Math.max(0, msgs.length - AGENT_RECENT - olderShown)} />
+        <AgentMessageList msgs={msgs} state={state} picks={picks} busy={busy} lastReviewIdx={lastReviewIdx} canUndo={canUndo} h={h} loOn={loOn} start={Math.max(0, msgs.length - AGENT_RECENT - olderShown)} />
         {busy && (
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: C.muted, padding: "4px 2px" }}>
             <span>{busy}</span>
@@ -21918,7 +23206,30 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         )}
         <div ref={endRef} />
       </div>
-      <AgentComposer busy={busy} onSend={send} />
+      <AgentComposer
+        busy={busy}
+        onSend={send}
+        placeholder={loOn ? "e.g. Find 30 eCommerce founders in Melbourne with a mobile" : undefined}
+        top={
+          <div data-lo-switch style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 7, minWidth: 0 }}>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={loOn}
+              aria-label="LeadOcean search"
+              onClick={toggleLo}
+              title={loOn ? "Switch LeadOcean off" : "Let the assistant search LeadOcean for new leads"}
+              style={{ display: "inline-flex", alignItems: "center", gap: 7, flexShrink: 0, background: loOn ? "rgba(125,176,247,0.12)" : "transparent", border: `1px solid ${loOn ? C.blue : C.panelEdge}`, color: loOn ? C.blue : C.muted, borderRadius: 999, padding: "4px 10px 4px 5px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}
+            >
+              <span aria-hidden="true" style={{ width: 26, height: 14, borderRadius: 7, background: loOn ? C.blue : C.panelEdge, position: "relative", flexShrink: 0 }}>
+                <span style={{ position: "absolute", top: 2, left: loOn ? 14 : 2, width: 10, height: 10, borderRadius: "50%", background: loOn ? C.bg : C.muted }} />
+              </span>
+              🌊 LeadOcean {loOn ? "on" : "off"}
+            </button>
+            <span style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.35, minWidth: 0 }}>{loOn ? "Can search LeadOcean for new leads — searches use records." : "Off — the assistant only works with your CRM."}</span>
+          </div>
+        }
+      />
     </div>
   );
 }
@@ -22303,6 +23614,197 @@ function FoundList({ ids, state, onApply, onOpen, onDraft }) {
   );
 }
 
+/* LeadOcean results in the chat: who was found, what was checked, and the
+   buttons that add them. People already in Flight Deck — including the ones
+   you've just added — are worked out from the live CRM, so the card always
+   shows where each person stands now. */
+function LeadOceanCard({ m, state, busy, h, loOn }) {
+  const job = m.lo || {};
+  const leads = job.leads || [];
+  const [off, setOff] = useState(() => new Set());
+  const [list, setList] = useState(job.list || "");
+  const [all, setAll] = useState(false);
+  const [done, setDone] = useState("");
+  const idx = useMemo(() => crmPeopleIndexCached(state), [state]);
+  const rows = useMemo(() => leads.map((l) => ({ l, hit: crmMatch(idx, l) })), [leads, idx]);
+  const fresh = rows.filter((r) => !r.hit.person);
+  const picked = fresh.filter((r) => !off.has(r.l.personId));
+  const inRun = new Set(state.callSession || []);
+  const callable = rows
+    .filter((r) => r.hit.person?.kind === "contact")
+    .map((r) => locateRecord(state, r.hit.person.id))
+    .filter((x) => x?.kind === "contact" && hasPhone(x.c) && x.c.status !== "closed" && !isDnc(x.c, x.acc) && !inRun.has(x.c.id));
+  const running = job.status === "running" || job.status === "new";
+  const short = Math.max(0, (job.count || 0) - leads.length);
+  const canMore = !running && short > 0 && ["short", "stopped", "error"].includes(job.status) && !["spec", "unsupported"].includes(job.errorCode);
+  const canFindMore = !running && job.status === "done" && !(job.exhausted && !(job.buffer || []).length);
+  const small = AGENT_SMALL_BTN;
+  const need = loRequireText(job.require);
+  const terms = [need ? `each with ${need}` : "", job.maxPerCompany ? `at most ${job.maxPerCompany} per company` : "", ...(job.notes || [])].filter(Boolean);
+  const facts = [job.total != null ? `${job.total.toLocaleString()} match in LeadOcean` : "", job.checked ? `${job.checked} checked` : "", job.records ? `${job.records} ${job.records === 1 ? "record" : "records"} used` : ""].filter(Boolean);
+  const who = [...(job.skippedWho?.crm || []).map((x) => `already in Flight Deck: ${x}`), ...(job.skippedWho?.company || []).map((x) => `ruled-out company: ${x}`)];
+  const toggle = (id) =>
+    setOff((s0) => {
+      const s1 = new Set(s0);
+      if (s1.has(id)) s1.delete(id);
+      else s1.add(id);
+      return s1;
+    });
+  const add = () => {
+    if (!picked.length) return;
+    const to = list.trim();
+    const n = h.onApply([{ type: "import_leads", leads: picked.map((r) => ({ ...r.l, contactId: uid(), accountId: uid() })), list: to, source: job.label || "" }]);
+    setDone(n ? `✓ Added ${n} ${n === 1 ? "person" : "people"}${to ? ` to ${to}` : ""}` : "Nothing new to add — they're already in Flight Deck");
+  };
+  const shown = all ? rows : rows.slice(0, 25);
+  return (
+    <div data-lo-card={job.id} style={{ marginTop: 8, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 8, whiteSpace: "normal" }}>
+      <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        LEADOCEAN · {leads.length} OF {job.count}
+        {job.label ? ` · ${job.label.toUpperCase()}` : ""}
+      </div>
+      {terms.length > 0 && <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>{terms.join(" · ")}</div>}
+      {facts.length > 0 && (
+        <div title={who.join("\n") || undefined} style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>
+          {facts.join(" · ")}
+        </div>
+      )}
+      {job.dropped?.length > 0 && <div style={{ fontSize: 10.5, color: C.amber, lineHeight: 1.45 }}>Not understood, so left out: {job.dropped.join(", ")}</div>}
+      {shown.map(({ l, hit }) => {
+        const id = l.personId || l.name;
+        const place = [l.city, l.state, l.country].filter(Boolean).join(", ");
+        const li = loHttp(l.linkedin);
+        return (
+          <div key={id} data-lo-lead style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "6px 0", borderTop: `1px solid ${C.panelEdge}`, marginTop: 6 }}>
+            {hit.person ? (
+              <span title="In Flight Deck" style={{ color: C.green, fontSize: 12, width: 14, flexShrink: 0, textAlign: "center" }}>
+                ✓
+              </span>
+            ) : (
+              <input type="checkbox" checked={!off.has(l.personId)} onChange={() => toggle(l.personId)} aria-label={`Include ${l.name}`} disabled={running} style={{ marginTop: 3, flexShrink: 0, accentColor: C.blue }} />
+            )}
+            <div style={{ minWidth: 0, flex: 1, fontSize: 12, lineHeight: 1.45 }}>
+              <div>
+                {hit.person ? <RecordLink id={hit.person.id} onOpen={(x) => h.onOpenRecord(x)}>{l.name}</RecordLink> : <span style={{ fontWeight: 700 }}>{l.name}</span>}
+                {l.title && <span style={{ color: C.muted }}> — {l.title}</span>}
+              </div>
+              <div style={{ color: C.muted, fontSize: 11 }}>{[l.company, l.domain, place, l.employees ? `${l.employees.toLocaleString()} staff` : ""].filter(Boolean).join(" · ")}</div>
+              <div style={{ fontSize: 11, display: "flex", flexWrap: "wrap", gap: "2px 10px" }}>
+                {l.email && (
+                  <span>
+                    ✉ {l.email}{" "}
+                    <span style={{ color: l.emailStatus === "verified" ? C.green : C.amber, fontWeight: 700 }}>{l.emailStatus === "verified" ? `✓ verified${l.emailVerifiedAt ? ` ${loDay(l.emailVerifiedAt)}` : ""}` : l.emailStatus || "not verified"}</span>
+                  </span>
+                )}
+                {l.mobile && <span style={{ fontFamily: mono, color: C.blue }}>📱 {l.mobile}</span>}
+                {!l.mobile && l.phone && (
+                  <span style={{ fontFamily: mono, color: C.muted }}>
+                    ☎ {l.phone}
+                    {l.phoneType ? ` (${l.phoneType})` : ""}
+                  </span>
+                )}
+                {li && (
+                  <a href={li} target="_blank" rel="noopener noreferrer" style={{ color: C.blue }}>
+                    LinkedIn ↗
+                  </a>
+                )}
+              </div>
+              {hit.person ? (
+                <div style={{ fontSize: 10.5, color: C.green }}>✓ In Flight Deck</div>
+              ) : hit.company ? (
+                <div style={{ fontSize: 10.5, color: C.amber }}>🏢 {hit.company.company} is already in Flight Deck — they&apos;ll be added to it</div>
+              ) : null}
+            </div>
+          </div>
+        );
+      })}
+      {rows.length > 25 && (
+        <button onClick={() => setAll(!all)} style={{ ...small, marginTop: 4 }}>
+          {all ? "Show fewer" : `Show all ${rows.length}`}
+        </button>
+      )}
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+        {job.status === "off" && (
+          <button data-lo-enable onClick={() => h.loEnableAndRun(job.id)} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            🌊 Switch LeadOcean on and search
+          </button>
+        )}
+        {fresh.length > 0 && !running && (
+          <>
+            {fresh.length > 1 && (
+              <button onClick={() => setOff(picked.length ? new Set(fresh.map((r) => r.l.personId)) : new Set())} style={small}>
+                {picked.length ? "Select none" : "Select all"}
+              </button>
+            )}
+            <input value={list} onChange={(e) => setList(e.target.value)} placeholder="list (optional)" aria-label="List to add them to" style={{ width: 150, padding: "3px 8px", borderRadius: 8, border: `1px dashed ${C.panelEdge}`, background: "transparent", color: C.ink, outline: "none" }} />
+            <button data-lo-add onClick={add} disabled={!picked.length} style={{ ...small, color: C.green, borderColor: C.green, opacity: picked.length ? 1 : 0.5 }}>
+              ＋ Add {picked.length} to {list.trim() || "Flight Deck"}
+            </button>
+          </>
+        )}
+        {callable.length > 0 && (
+          <button
+            onClick={() => {
+              const n = h.onApply([{ type: "add_to_run", contactIds: callable.map((x) => x.c.id) }]);
+              setDone(n ? "☎ Added to the call run" : "Already in the run");
+            }}
+            style={{ ...small, color: C.green, borderColor: C.green }}
+          >
+            ☎ Add {callable.length} to run
+          </button>
+        )}
+        {canMore && (
+          <button data-lo-more onClick={() => (loOn ? h.loMore(job.id, 0) : h.loEnableAndRun(job.id, 0))} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            {loOn ? (job.status === "error" ? "↻ Retry" : "▶ Load more") : "🌊 Switch on & load more"} — {short} to go
+          </button>
+        )}
+        {canFindMore && (
+          <button data-lo-findmore onClick={() => (loOn ? h.loMore(job.id, Math.min(25, job.count)) : h.loEnableAndRun(job.id, Math.min(25, job.count)))} disabled={!!busy} style={{ ...small, opacity: busy ? 0.5 : 1 }}>
+            {loOn ? "＋ Find" : "🌊 Switch on & find"} {Math.min(25, job.count)} more
+          </button>
+        )}
+        {leads.length > 0 && (
+          <button onClick={() => triggerCsvDownload(leads.map(loCsvRow), `leadocean-${today()}.csv`, LO_CSV_COLUMNS)} style={small}>
+            ⬇ CSV ({leads.length})
+          </button>
+        )}
+        {done && <span style={{ fontSize: 11, color: C.green, fontWeight: 700 }}>{done}</span>}
+      </div>
+    </div>
+  );
+}
+/* Settings: the LeadOcean key, kept in this browser only, with a free check */
+function LeadOceanKeyField({ value, onChange }) {
+  const [test, setTest] = useState({ busy: false, ok: false, text: "" });
+  const run = async () => {
+    const key = String(value || "").trim();
+    if (!key) return setTest({ busy: false, ok: false, text: "Paste your key first." });
+    setTest({ busy: true, ok: false, text: "Checking…" });
+    try {
+      const a = await loAccount(key);
+      setTest({ busy: false, ok: true, text: `✓ Connected${loAccountLine(a) ? ` — ${loAccountLine(a)}` : ""}` });
+    } catch (e) {
+      setTest({ busy: false, ok: false, text: `⚠ ${e.message || "Couldn't check the key."}` });
+    }
+  };
+  return (
+    <div data-lo-settings style={{ marginTop: 4, paddingTop: 14, borderTop: `1px dashed ${C.panelEdge}`, marginBottom: 16 }}>
+      <div style={{ fontSize: 13, fontWeight: 800, color: C.ink, marginBottom: 4 }}>🌊 LeadOcean</div>
+      <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
+        Lets the CRM assistant find new leads in LeadOcean — with their email verification and phone type checked, and anyone already in Flight Deck left out. You switch it on in the
+        assistant each time you want it. The key stays in this browser only, like the AI key.
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <input type="password" value={value} onChange={(e) => onChange(e.target.value)} placeholder="lo_live_…" autoComplete="off" aria-label="LeadOcean API key" style={{ ...inputStyle, fontFamily: mono, fontSize: 12, flex: 1 }} />
+        <button type="button" onClick={run} disabled={test.busy} style={{ background: "transparent", border: `1px solid ${C.blue}`, color: C.blue, borderRadius: 10, padding: "0 14px", fontSize: 12, fontWeight: 700, cursor: "pointer", opacity: test.busy ? 0.6 : 1, flexShrink: 0 }}>
+          Test
+        </button>
+      </div>
+      {test.text && <div style={{ fontSize: 11, color: test.ok ? C.green : test.busy ? C.muted : C.amber, marginTop: 6, lineHeight: 1.5 }}>{test.text}</div>}
+    </div>
+  );
+}
+
 /* Temperature, the email request and free tags, editable by hand on the
    contact itself — the call log and the assistant set them too, and anything
    they set has to be correctable here. */
@@ -22675,7 +24177,10 @@ function ContactCardModal({ contact, company, accountId, onClose, onOpenAccount,
                 recent.slice(0, 5).map((e) => (
                   <div key={e.id} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "4px 0" }}>
                     <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0, width: 16, textAlign: "center", paddingTop: 2 }}>{LANE_ICON[e.lane] || "·"}</span>
-                    <span style={{ fontSize: 12, color: C.ink, lineHeight: 1.4, flex: 1, minWidth: 0 }}>{e.text}</span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 12, color: C.ink, lineHeight: 1.4 }}>{e.text}</div>
+                      {e.memo && <TpMemoLine text={e.memo} />}
+                    </div>
                     <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0 }}>{daysSince(e.at)}d</span>
                   </div>
                 ))
@@ -22828,8 +24333,10 @@ function ContactHistoryModal({ contact, company, onClose }) {
               <span style={{ fontFamily: mono, fontSize: 10, color: COLOR[e.lane] || C.muted, flexShrink: 0, width: 18, textAlign: "center", paddingTop: 2 }}>{LANE_ICON[e.lane] || "·"}</span>
               <div style={{ minWidth: 0, flex: 1 }}>
                 <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.45 }}>{e.text}</div>
+                {e.memo && <TpMemoLine text={e.memo} />}
                 <div style={{ fontFamily: mono, fontSize: 10, color: C.muted, marginTop: 2 }}>
-                  {e.at} · {daysSince(e.at)}d ago
+                  {/* status and LinkedIn entries carry a full timestamp — shown as its day */}
+                  {stampDay(e.at)} · {daysSince(stampDay(e.at))}d ago
                 </div>
               </div>
             </div>
