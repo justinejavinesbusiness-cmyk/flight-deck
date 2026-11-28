@@ -4786,6 +4786,143 @@ async function callChatCompletions({ url, key, model, system, user, cap, signal,
   return text;
 }
 
+/* ---- streaming ----
+   The same call, with the answer handed over as it's written — so a long
+   reply (a review of a dozen prospects) can be used piece by piece instead
+   of all at the end. MiniMax and Anthropic send Anthropic-style events,
+   OpenAI and compatible hosts send chat-completion chunks; only the answer's
+   text is passed on, never the thinking. Anything that can't stream (the
+   built-in coach, a proxy that answers all at once, a blocked endpoint) gets
+   the normal call, with onText called once at the end. */
+function sseLines(onData) {
+  let buf = "";
+  return (chunk, end = false) => {
+    buf += chunk;
+    const lines = buf.split(/\r?\n/);
+    buf = end ? "" : lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const d = line.slice(5).trim();
+      if (d) onData(d);
+    }
+  };
+}
+async function streamOnce({ kind, provider, baseUrl, key, model, system, user, cap, signal, onText, tokenField = "max_tokens" }) {
+  const anth = kind !== "chat";
+  const who = kind === "minimax" ? "MiniMax" : kind === "anthropic" ? "Anthropic" : "Provider";
+  const url = kind === "minimax" ? minimaxMessagesUrl(baseUrl) : kind === "anthropic" ? "https://api.anthropic.com/v1/messages" : `${provider === "custom" ? (baseUrl || "").replace(/\/$/, "") : "https://api.openai.com/v1"}/chat/completions`;
+  const headers =
+    kind === "minimax"
+      ? { "content-type": "application/json", "x-api-key": key, authorization: `Bearer ${key}`, "anthropic-version": "2023-06-01" }
+      : kind === "anthropic"
+        ? { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }
+        : { "content-type": "application/json", authorization: `Bearer ${key}` };
+  const body = anth
+    ? { model: model || (kind === "minimax" ? AI_PROVIDERS.minimax.defaultModel : AI_PROVIDERS.anthropic.defaultModel), max_tokens: cap, system, messages: [{ role: "user", content: user }], stream: true }
+    : {
+        model: model || AI_PROVIDERS.openai.defaultModel,
+        [tokenField]: cap,
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user },
+        ],
+        stream: true,
+      };
+  const res = await fetch(url, { method: "POST", signal, headers, body: JSON.stringify(body) });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const e = new Error(data?.error?.message || data?.base_resp?.status_msg || `${who} error ${res.status}`);
+    e.status = res.status;
+    if (res.status === 400 && /\bstream/i.test(e.message)) e.noStream = true;
+    throw e;
+  }
+  /* answered all at once anyway: read it like a normal reply */
+  if (!/event-stream/i.test(res.headers.get("content-type") || "") || !res.body?.getReader) {
+    const data = await res.json().catch(() => ({}));
+    if (data?.type === "error") throw new Error(data?.error?.message || `${who} error`);
+    const whole = stripReasoning(
+      anth
+        ? (data.content || [])
+            .filter((b) => b.type === "text")
+            .map((b) => b.text)
+            .join("\n")
+        : data.choices?.[0]?.message?.content || ""
+    );
+    if (!whole) throw new Error("The model returned nothing usable. Try again, or a different model.");
+    onText && onText(whole);
+    return whole;
+  }
+  let text = "";
+  let stop = "";
+  let failed = "";
+  const feed = sseLines((d) => {
+    if (d === "[DONE]") return;
+    let j;
+    try {
+      j = JSON.parse(d);
+    } catch (e) {
+      return;
+    }
+    if (anth) {
+      if (j.type === "content_block_delta" && j.delta?.type === "text_delta") text += j.delta.text || "";
+      else if (j.type === "message_delta" && j.delta?.stop_reason) stop = j.delta.stop_reason;
+      else if (j.type === "error") failed = j.error?.message || `${who} stopped with an error.`;
+    } else {
+      const c = j.choices?.[0];
+      if (typeof c?.delta?.content === "string") text += c.delta.content;
+      if (c?.finish_reason) stop = c.finish_reason;
+      if (j.error) failed = j.error.message || `${who} stopped with an error.`;
+    }
+  });
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const had = text.length;
+    feed(dec.decode(value, { stream: true }));
+    if (failed) break;
+    if (onText && text.length !== had) onText(stripReasoning(text));
+  }
+  feed(dec.decode(), true);
+  if (failed) throw new Error(failed);
+  const out = stripReasoning(text);
+  if (!out && /max_tokens|length/.test(stop)) throw new Error(`Hit the ${cap}-token limit while thinking, before writing an answer.`);
+  if (!out) throw new Error("The model returned nothing usable. Try again, or a different model.");
+  return out;
+}
+async function callAIStream({ onText, ...cfg }) {
+  const prov = cfg.provider || "builtin";
+  const mm = isMiniMaxCfg({ provider: prov, baseUrl: cfg.baseUrl, model: cfg.model });
+  const kind = mm ? "minimax" : prov === "anthropic" ? "anthropic" : prov === "openai" || prov === "custom" ? "chat" : "";
+  const whole = async () => {
+    const t = await callAI(cfg);
+    onText && onText(t);
+    return t;
+  };
+  if (!kind || cfg.webSearch || typeof TextDecoder === "undefined") return whole();
+  if (!cfg.key) throw new Error("No API key saved — add one in Settings.");
+  const cap = resolveTokens(mm ? "max" : cfg.maxTokens, mm ? "minimax" : prov);
+  const field = prov === "openai" ? "max_completion_tokens" : "max_tokens";
+  const other = field === "max_tokens" ? "max_completion_tokens" : "max_tokens";
+  try {
+    return await withTokenBackoff(cap, async (n) => {
+      try {
+        return await streamOnce({ ...cfg, provider: prov, kind, cap: n, onText, tokenField: field });
+      } catch (e) {
+        /* the token field the host wants, named in its refusal */
+        if (kind === "chat" && e.status === 400 && String(e.message).includes(field) && String(e.message).includes(other)) return streamOnce({ ...cfg, provider: prov, kind, cap: n, onText, tokenField: other });
+        throw e;
+      }
+    });
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    /* can't stream from here: the normal call, which knows every fallback */
+    if (e.noStream || e instanceof TypeError) return whole();
+    throw e;
+  }
+}
+
 /* The prompt deliberately forbids the padding that makes cold outreach read as
    template — no "hope this finds you well", no flattery preamble. The hook is
    the opening line because that's the whole point of having researched it. */
@@ -5396,6 +5533,70 @@ function Field({ label, value, onChange, type = "text", placeholder }) {
   );
 }
 
+/* Lists on the account form, as a dropdown: the lists it's in read as one
+   line, and the whole set opens only to change it — so a growing number of
+   lists never crowds the form. Tap outside or Esc to close. */
+function ListPicker({ lists, value, onToggle }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const boxRef = useRef(null);
+  const ids = value || [];
+  const chosen = lists.filter((l) => ids.includes(l.id));
+  useEffect(() => {
+    if (!open) return undefined;
+    const away = (e) => {
+      if (boxRef.current && !boxRef.current.contains(e.target)) setOpen(false);
+    };
+    const esc = (e) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("touchstart", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("touchstart", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  const find = q.trim().toLowerCase();
+  const shown = find ? lists.filter((l) => `${listName(l)} ${l.industry || ""}`.toLowerCase().includes(find)) : lists;
+  return (
+    <div ref={boxRef} data-list-picker>
+      <button
+        type="button"
+        aria-haspopup="true"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+        style={{ ...inputStyle, display: "flex", alignItems: "center", gap: 8, textAlign: "left", cursor: "pointer", color: chosen.length ? C.ink : C.muted, borderColor: open ? C.blue : C.panelEdge }}
+      >
+        <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{chosen.length ? chosen.map(listName).join(", ") : "Not in a list — choose…"}</span>
+        <span style={{ fontSize: 11, color: C.muted, flexShrink: 0 }}>
+          {chosen.length ? `${chosen.length} of ${lists.length}` : lists.length} {open ? "▴" : "▾"}
+        </span>
+      </button>
+      {open && (
+        <div role="group" aria-label="Lists" style={{ marginTop: 4, border: `1px solid ${C.panelEdge}`, borderRadius: 10, background: C.panel, padding: 6, maxHeight: 248, overflowY: "auto" }}>
+          {lists.length > 7 && <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find a list…" aria-label="Find a list" style={{ ...inputStyle, padding: "7px 10px", marginBottom: 4 }} />}
+          {shown.map((l) => {
+            const on = ids.includes(l.id);
+            return (
+              <label key={l.id} data-list-option={on ? "on" : "off"} style={{ display: "flex", alignItems: "center", gap: 9, padding: "8px 8px", borderRadius: 8, cursor: "pointer", background: on ? "rgba(125,176,247,0.10)" : "transparent", fontFamily: sans, fontSize: 13, color: on ? C.blue : C.ink }}>
+                <input type="checkbox" checked={on} onChange={() => onToggle(l)} style={{ width: 16, height: 16, margin: 0, flexShrink: 0, accentColor: C.blue }} />
+                <span style={{ fontWeight: 700, minWidth: 0 }}>
+                  {listName(l)}
+                  {l.industry ? <span style={{ fontWeight: 400, color: C.muted }}> · {l.industry}</span> : null}
+                </span>
+              </label>
+            );
+          })}
+          {!shown.length && <div style={{ fontSize: 12, color: C.muted, padding: 8 }}>No list matches “{q.trim()}”.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TextAreaField({ label, hint, value, onChange, placeholder, rows = 4 }) {
   return (
     <div style={{ marginBottom: 14 }}>
@@ -5590,10 +5791,33 @@ export default function FlightDeck() {
     }
   };
   const [agentMsgs, setAgentMsgsRaw] = useState(readAgentChat);
+  /* A review card fills in several times a second; saving the chat to this
+     browser once a second is plenty (and the last change is saved when the
+     page closes). */
+  const chatSave = useRef({ last: 0, timer: null, pending: null });
   const setAgentMsgs = (m) => {
     setAgentMsgsRaw(m);
-    writeAgentChat(m);
+    const s = chatSave.current;
+    s.pending = m;
+    const write = () => {
+      clearTimeout(s.timer);
+      s.timer = null;
+      s.last = Date.now();
+      if (s.pending) writeAgentChat(s.pending);
+      s.pending = null;
+    };
+    if (Date.now() - s.last >= 1000) write();
+    else if (!s.timer) s.timer = setTimeout(write, 1000 - (Date.now() - s.last));
   };
+  useEffect(() => {
+    const flush = () => {
+      const s = chatSave.current;
+      if (s.pending) writeAgentChat(s.pending);
+      s.pending = null;
+    };
+    window.addEventListener("pagehide", flush);
+    return () => window.removeEventListener("pagehide", flush);
+  }, []);
   const [listsOpen, setListsOpen] = useState(false);
   const [contentSearch, setContentSearch] = useState("");
   const [contentFilter, setContentFilter] = useState("all");
@@ -17062,29 +17286,21 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
             {(modal.accountLists || []).length > 0 && (
               <div style={{ marginBottom: 12 }}>
                 <Label>Lists</Label>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  {modal.accountLists.map((l) => {
-                    const on = (f.listIds || []).includes(l.id);
-                    return (
-                      <button
-                        key={l.id}
-                        onClick={() =>
-                          setF((p) => ({
-                            ...p,
-                            listIds: on ? (p.listIds || []).filter((x) => x !== l.id) : [...(p.listIds || []), l.id],
-                            /* same rule as bulk add: an empty industry takes the list's */
-                            industry: !on && !(p.industry || "").trim() && l.industry ? l.industry : p.industry,
-                          }))
-                        }
-                        style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 11px", borderRadius: 16, cursor: "pointer", border: `1px solid ${on ? C.blue : C.panelEdge}`, background: on ? "rgba(125,176,247,0.12)" : "transparent", color: on ? C.blue : C.muted }}
-                      >
-                        {on ? "✓ " : "+ "}
-                        {listName(l)}
-                        {l.industry ? <span style={{ fontWeight: 400, opacity: 0.8 }}> · {l.industry}</span> : null}
-                      </button>
-                    );
-                  })}
-                </div>
+                <ListPicker
+                  lists={modal.accountLists}
+                  value={f.listIds}
+                  onToggle={(l) =>
+                    setF((p) => {
+                      const on = (p.listIds || []).includes(l.id);
+                      return {
+                        ...p,
+                        listIds: on ? (p.listIds || []).filter((x) => x !== l.id) : [...(p.listIds || []), l.id],
+                        /* same rule as bulk add: an empty industry takes the list's */
+                        industry: !on && !(p.industry || "").trim() && l.industry ? l.industry : p.industry,
+                      };
+                    })
+                  }
+                />
               </div>
             )}
             <Field label="Headcount" value={f.headcount} onChange={set("headcount")} placeholder="e.g. 50-200, 500+" />
@@ -19738,7 +19954,7 @@ ACCOUNTS & CONTACTS:
 - {"type":"set_timezone","account":"<account id or company>" OR "id":"<contact id>","tz":"America/New_York","openHour":8,"closeHour":18,"openDays":["Mon","Tue","Wed","Thu","Fri"]}   (IANA zone; hours optional — the company's real opening hours in its own time, if known)
 - {"type":"remove_followups","id":"<contact or lead id>","scope":"due"|"all_pending","track":"email"|"call"|"any"}   ("due" = pending and due today or earlier; ticked follow-ups are history and are never removed)
 - {"type":"start_review","focus":"what to judge, in the user's words","only":"the TYPE of lead asked for, in plain words","label":"short heading, e.g. Warm leads you've emailed","scope":{"who":"contacts"|"leads"|"all","due":true,"lists":["list"],"temperature":["hot"],"tags":["tag"],"status":["outreach"],"search":"name or company","hasNotes":true,"anyOf":{...as in find},"find":{...any find criteria}}}   (all scope keys optional)
-  Use start_review when the user wants you to read their notes, judge who is worth following up, or asks about anything the CRM DATA doesn't show (what was said, notes, touch-point details). The app then sends you full notes and history 50 prospects at a time. It changes nothing and runs straight away.
+  Use start_review when the user wants you to read their notes, judge who is worth following up, or asks about anything the CRM DATA doesn't show (what was said, notes, touch-point details). The app then reads full notes and history in small batches, most promising first, and shows each person worth following up as soon as they're judged. It changes nothing and runs straight away. Add "changes": true only when the user also wants changes made from what's read (tags, temperatures, lists, follow-ups) — then each batch can propose them for approval.
   When the user asks for a TYPE of lead ("warm leads I've emailed or sent a one-pager", "who asked for pricing", "people who said call back in January"), set "only" — then ONLY the matching prospects are shown, and everyone else is left out of the chat entirely. Leave "only" out for an open "who's worth following up?" review.
   Also put every part the data can check into scope, so only those people are read: emailed → anyOf.channels ["email"]; sent a one-pager/deck/content → anyOf.sent ["content"] and anyOf.noteText ["one pager","one-pager"]; "emailed or sent a one-pager" → all of those in ONE anyOf (any one is enough). Temperature, tags, status, lists, due as above. The judgement part ("actually warm, from my notes") goes in "only".
 - {"type":"start_research","mode":"profile","scope":{"inRun":true} | {"accountIds":["<id>"]} | {"names":["Acme Pty Ltd"]} | {"lists":["…"]}}
@@ -22161,20 +22377,49 @@ function parseResearchReply(raw, st, batchIds, { question = "", then = {}, hours
    PROSPECT REVIEW
 
    Judging who's worth chasing needs the notes, and the notes don't fit in
-   one request for a few hundred people. So review goes 50 at a time: each
-   batch carries everything written about those 50 — your notes on the
-   contact and account, every touch point with its note, call outcomes,
-   follow-ups — and comes back as a verdict per person plus any changes the
-   model proposes, which you approve like any other.
+   one request for a few hundred people. So review reads in small batches —
+   a few at once, the most promising prospects first — each carrying
+   everything written about those people: your notes on the contact and
+   account, every touch point with its note, call outcomes, follow-ups. Each
+   verdict is picked out of the reply as the model writes it, so anyone worth
+   following up appears on the review's card the moment they're judged,
+   while the rest is still being read. Any changes the model proposes are
+   approved like any other.
    ============================================================ */
-const REVIEW_BATCH = 50;
+/* the first round is small so the first leads show within seconds */
+const REVIEW_FIRST = 6;
+const REVIEW_BATCH = 12;
+const REVIEW_LANES = 3;
 const clip = (t, n) => {
   const x = String(t || "").replace(/\s+/g, " ").trim();
   return x.length > n ? `${x.slice(0, n - 1)}…` : x;
 };
+/* How promising someone looks from what's on record. It only sets the
+   reading ORDER — so the likeliest follow-ups are judged, and shown, first;
+   the model still judges every one. */
+function reviewPromise(rec, due) {
+  const x = rec || {};
+  const cs = callStanding(x);
+  const tps = Array.isArray(x.touchpoints) ? x.touchpoints : [];
+  let s = 0;
+  if (emailRequestOpen(x)) s += 6;
+  if (x.gotReply) s += 5;
+  if (x.temperature === "hot") s += 5;
+  else if (x.temperature === "warm") s += 3;
+  else if (x.temperature === "cold") s -= 2;
+  if (x.qualifiedAt) s += 3;
+  s += 2 * Math.min(3, cs.connectedCount || 0);
+  if (cs.talkStage && !/opener/i.test(cs.talkStage)) s += 2;
+  if (tps.some((t) => tpMemo(t))) s += 2;
+  if (String(x.notes || "").trim()) s += 1;
+  if (tps.some((t) => sentOf(t).length)) s += 1;
+  if (due) s += 2;
+  return s;
+}
 /* everyone worth judging: open contacts and open leads that aren't just the
-   pipeline mirror of a contact. Due first, then anyone with notes, then most
-   recently active — so the first batch is the one that matters most. */
+   pipeline mirror of a contact. Most promising first (see above), then most
+   recently active — so the first leads to appear are the ones that matter
+   most. */
 function reviewPool(st, scope = {}) {
   const k = scope || {};
   const who = k.who || "all";
@@ -22207,7 +22452,8 @@ function reviewPool(st, scope = {}) {
     .filter((r) => !arr(k.lists).length || (r.acc && (r.acc.listIds || []).some((id) => listIds.includes(id))))
     .filter((r) => !search || `${r.name || ""} ${r.rec.position || r.rec.role || ""} ${r.company || ""}`.toLowerCase().includes(search))
     .filter((r) => !k.hasNotes || r.notes.trim() || (r.rec.touchpoints || []).some((t) => (t.note || "").trim() || tpMemo(t)))
-    .sort((a, b) => (b.due ? 1 : 0) - (a.due ? 1 : 0) || (b.notes.trim() ? 1 : 0) - (a.notes.trim() ? 1 : 0) || (lastActivityDate(b.rec) || "").localeCompare(lastActivityDate(a.rec) || ""))
+    .map((r) => ({ ...r, score: reviewPromise(r.rec, r.due) + (r.acc && String(r.acc.notes || "").trim() ? 1 : 0) }))
+    .sort((a, b) => b.score - a.score || (lastActivityDate(b.rec) || "").localeCompare(lastActivityDate(a.rec) || ""))
     .map((r) => r.id);
 }
 /* everything written about one prospect, as a block the model can read */
@@ -22245,6 +22491,218 @@ const REVIEW_VERDICTS = [
   { key: "unclear", icon: "❔", label: "Not enough to go on", tone: "blue" },
   { key: "drop", icon: "✖", label: "Let go", tone: "red" },
 ];
+/* one verdict as the model wrote it, made safe to show */
+function cleanVerdict(v, only = false) {
+  if (!v || typeof v !== "object" || v.id == null || v.id === "") return null;
+  return {
+    id: String(v.id),
+    verdict: REVIEW_VERDICTS.some((x) => x.key === v.verdict) ? v.verdict : only ? "follow_up" : "unclear",
+    why: clip(v.why, 200),
+    next: clip(v.next, 160),
+    ...(only ? { match: v.match === true || v.match === "true" } : {}),
+  };
+}
+/* The verdicts written so far in a reply that's still arriving: every
+   complete {…} inside "verdicts": [ … ], strings and nested braces
+   respected. An object still being written is left for the next look. */
+function partialVerdicts(text) {
+  const t = String(text || "");
+  const k = t.search(/"verdicts"\s*:\s*\[/);
+  if (k === -1) return [];
+  let i = t.indexOf("[", k) + 1;
+  const out = [];
+  for (;;) {
+    while (i < t.length && /[\s,]/.test(t[i])) i++;
+    if (i >= t.length || t[i] !== "{") break;
+    let depth = 0;
+    let str = false;
+    let esc = false;
+    let j = i;
+    for (; j < t.length; j++) {
+      const ch = t[j];
+      if (str) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') str = false;
+      } else if (ch === '"') str = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}" && --depth === 0) break;
+    }
+    if (j >= t.length) break;
+    try {
+      out.push(JSON.parse(t.slice(i, j + 1)));
+    } catch (e) {
+      /* a malformed one is skipped here; the full reply decides */
+    }
+    i = j + 1;
+  }
+  return out;
+}
+/* Short instructions for reading notes. The full assistant instructions
+   (every kind of change it can make) go only with a review that was asked to
+   change things too — they'd otherwise ride along with every batch. */
+const REVIEW_SYSTEM = `You are the CRM assistant inside Flight Deck, an outreach CRM. You read what the user wrote about each prospect — notes, touch points, call outcomes, follow-ups — and judge who is worth following up now. Judge only from what is written; never invent history. Be brief and concrete. Reply with one JSON object only: no markdown, no text before or after it.`;
+const reviewWantsChanges = (focus) => /\b(tag|untag|label|move|put|set|mark|clear|remove|delete|archive|schedule|update|change|add (?:them|those|these|to|a)|make (?:a )?list|call run)\b/i.test(String(focus || ""));
+/* one batch's request: verdicts first in the reply (and the ones worth
+   chasing first among them), so they can be shown as they're written */
+function reviewPrompt(st, ids, { focus, only, total }) {
+  return `TODAY: ${today()}
+TASK: Review these prospects (${ids.length} of the ${total} being read, most promising first). The user's focus: "${focus}"
+${
+  only
+    ? `
+The user ONLY wants prospects that fit: "${only}". Be strict — judge from their notes, touch points and history; if the evidence isn't written down, it isn't a match. Every part of what they asked must hold.
+
+Reply with ONE JSON object, the verdicts first, matches first among them:
+{"verdicts": [{"id": "<id>", "match": true|false, "why": "matches only: the evidence, under 20 words, e.g. emailed 3 Nov; said send pricing", "next": "matches only: one concrete step, under 15 words"}], "actions": [optional changes — only if the user's focus asks for changes]}
+Give {"id","match"} for EVERY prospect below, using its id exactly.
+`
+    : `
+Read each one's notes, touch points, call outcomes, temperature and follow-ups, and judge it:
+- follow_up: worth chasing now
+- nurture: real potential but not now
+- unclear: not enough written down to judge
+- drop: no realistic prospect (said no, wrong fit, dead for months)
+
+Reply with ONE JSON object, the verdicts first, the follow_up ones first among them:
+{"verdicts": [{"id": "<id>", "verdict": "follow_up|nurture|unclear|drop", "why": "under 20 words, from their notes/history", "next": "follow_up and nurture only: concrete next step, under 15 words"}], "actions": [optional changes — only if the user's focus asks for changes]}
+Give a verdict for EVERY prospect below, using its id exactly.
+`
+}
+PROSPECTS:
+${ids.map((id) => prospectDetail(st, id)).join("\n\n")}`;
+}
+/* ---- a review in progress ----
+   One review is one card. The job below is what's being read; the card is a
+   snapshot of it, updated as verdicts arrive. */
+function rvNewJob(spec, st) {
+  const only = String(spec.only || "").trim();
+  const focus = String(spec.focus || "").trim() || "Which of these are worth following up, and what should I do next with each?";
+  /* an older review card hands over its whole pool and how far it got */
+  const pool = Array.isArray(spec.poolIds) ? spec.poolIds.slice(spec.offset || 0) : reviewPool(st, spec.scope);
+  return {
+    id: uid(),
+    focus,
+    scope: spec.scope || {},
+    only,
+    label: only ? String(spec.label || "").trim() || clip(only, 60) : "",
+    changes: spec.changes === true || reviewWantsChanges(focus),
+    poolIds: pool,
+    total: pool.length,
+    queue: [...pool],
+    verdicts: [],
+    byId: new Map(),
+    skippedIds: new Set(),
+    missing: [],
+    gone: 0,
+    actions: [],
+    status: "new",
+    error: "",
+    taken: 0,
+    version: 0,
+    startedAt: Date.now(),
+  };
+}
+/* a review card back into a job, to carry on where it stopped */
+function rvJobFrom(m) {
+  const r = m.review || {};
+  const verdicts = (m.verdicts || []).map((v) => ({ ...v }));
+  return {
+    id: r.jobId || uid(),
+    focus: r.focus,
+    scope: r.scope || {},
+    only: r.only || "",
+    label: r.label || "",
+    changes: !!r.changes,
+    poolIds: r.poolIds || [],
+    total: r.total || (r.poolIds || []).length,
+    /* the unread, then the ones that didn't come back */
+    queue: Array.from(new Set([...(r.unread || []), ...(m.missing || [])])),
+    verdicts,
+    byId: new Map(verdicts.map((v) => [v.id, v])),
+    skippedIds: new Set(r.skippedIds || []),
+    missing: [],
+    gone: r.gone || 0,
+    actions: m.applied ? [] : [...(m.actions || [])],
+    status: "new",
+    error: "",
+    taken: REVIEW_LANES,
+    version: 0,
+    startedAt: m.at || Date.now(),
+  };
+}
+const rvHit = (job, v) => (job.only ? v.match !== false : v.verdict === "follow_up");
+/* a verdict in: new ones go to the end, a second look at someone replaces
+   the first in place */
+function rvAdd(job, v) {
+  if (job.only && !v.match) {
+    const had = job.byId.get(v.id);
+    if (had) {
+      job.verdicts.splice(job.verdicts.indexOf(had), 1);
+      job.byId.delete(v.id);
+    }
+    if (!job.skippedIds.has(v.id)) job.skippedIds.add(v.id);
+    job.version++;
+    return;
+  }
+  job.skippedIds.delete(v.id);
+  const had = job.byId.get(v.id);
+  const row = { ...v, at: had?.at || Date.now() };
+  job.byId.set(v.id, row);
+  if (had) job.verdicts[job.verdicts.indexOf(had)] = row;
+  else job.verdicts.push(row);
+  job.missing = job.missing.filter((id) => id !== v.id);
+  job.version++;
+}
+const rvRead = (job) => job.byId.size + job.skippedIds.size + job.missing.length + job.gone;
+const rvHits = (job) => job.verdicts.filter((v) => rvHit(job, v)).length;
+function rvText(job) {
+  const n = rvHits(job);
+  const what = job.only ? `fit “${job.label}”` : "worth following up";
+  const read = Math.min(rvRead(job), job.total);
+  if (job.status === "running" || job.status === "new") return `Reading your notes, most promising first — ${n} ${what} so far (${read} of ${job.total} read).`;
+  if (job.status === "stopped") return `■ Stopped after ${read} of ${job.total} — ${n} ${what} so far.`;
+  if (job.status === "error") return `⚠ Review stopped after ${read} of ${job.total} — ${job.error || "the AI provider didn't answer"}. ${n} ${what} so far.`;
+  return `✓ Read all ${job.total} — ${n} ${what}.`;
+}
+const rvBusy = (job) => `Reviewing — ${Math.min(rvRead(job), job.total)} of ${job.total} read · ${rvHits(job)} ${job.only ? "fit" : "worth following up"} so far…`;
+function rvMessage(job) {
+  return {
+    role: "assistant",
+    kind: "review",
+    text: rvText(job),
+    verdicts: job.verdicts.map((v) => ({ ...v })),
+    missing: [...job.missing],
+    /* changes to approve are shown once the reading is over */
+    actions: job.status === "running" ? [] : [...job.actions],
+    skipped: job.skippedIds.size,
+    review: {
+      v: 2,
+      jobId: job.id,
+      focus: job.focus,
+      scope: job.scope,
+      only: job.only,
+      label: job.label,
+      changes: job.changes,
+      poolIds: job.poolIds,
+      unread: [...job.queue],
+      skippedIds: [...job.skippedIds],
+      gone: job.gone,
+      total: job.total,
+      read: Math.min(rvRead(job), job.total),
+      status: job.status,
+      error: job.error,
+      finishedAt: job.finishedAt || null,
+    },
+    at: job.startedAt,
+  };
+}
+/* what the assistant sees of a review in the conversation: who came out of it */
+function rvForModel(m) {
+  const r = m.review || {};
+  const hits = (m.verdicts || []).filter((v) => (r.only ? v.match !== false : v.verdict === "follow_up")).map((v) => v.id);
+  return hits.length ? ` [${r.only ? `fit “${r.label}”` : "worth following up"}: ${hits.slice(0, 40).join(", ")}${hits.length > 40 ? ` +${hits.length - 40} more` : ""}]` : "";
+}
 /* Review replies must carry verdicts; one without them is treated as a
    failure so it's retried, rather than shown as if the batch had been read. */
 function parseReviewReply(raw, batchIds, { only = false } = {}) {
@@ -22263,14 +22721,8 @@ function parseReviewReply(raw, batchIds, { only = false } = {}) {
   const ids = new Set(batchIds);
   const seen = new Set();
   const verdicts = j.verdicts
-    .filter((v) => v && ids.has(v.id) && !seen.has(v.id) && seen.add(v.id))
-    .map((v) => ({
-      id: v.id,
-      verdict: REVIEW_VERDICTS.some((x) => x.key === v.verdict) ? v.verdict : only ? "follow_up" : "unclear",
-      why: clip(v.why, 200),
-      next: clip(v.next, 160),
-      ...(only ? { match: v.match === true || v.match === "true" } : {}),
-    }));
+    .map((v) => cleanVerdict(v, only))
+    .filter((v) => v && ids.has(v.id) && !seen.has(v.id) && seen.add(v.id));
   if (!verdicts.length) throw new Error("None of the verdicts matched the prospects sent.");
   return {
     reply: String(j.reply || "").trim(),
@@ -22400,8 +22852,9 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
       const sel = m.appliedReview ? m.appliedReview.map((r) => r.on) : picks[i] || review.map((r) => r.ok && !r.action._unchecked);
       const chosen = review.filter((r, k) => r.ok && sel[k]).map((r) => r.action);
       const rv = m.review;
-      const remaining = rv ? rv.poolIds.length - (rv.offset + (rv.size || REVIEW_BATCH)) : 0;
-      const quietBatch = rv?.only && !m.verdicts?.length && !m.missing?.length && !m.actions?.length && i !== lastReviewIdx;
+      /* older review cards (one per batch of 50) still read as they did */
+      const remaining = rv && !rv.v ? rv.poolIds.length - (rv.offset + (rv.size || 50)) : 0;
+      const quietBatch = rv?.only && !rv.v && !m.verdicts?.length && !m.missing?.length && !m.actions?.length && i !== lastReviewIdx;
       return (
         m.kind === "tool" || quietBatch ? (
           <div key={i} style={{ fontSize: 11, color: C.muted, margin: "-4px 0 8px 4px", whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
@@ -22423,12 +22876,12 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
               wordBreak: "break-word",
             }}
           >
-            {rv && (
+            {rv && !rv.v && (
               <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 4 }}>
                 REVIEWED {rv.offset + 1}–{rv.offset + (rv.size || 0)} OF {rv.poolIds.length}
               </div>
             )}
-            {m.text}
+            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.text}
             {(m.error || m.stopped) && m.retry && i === msgs.length - 1 && (
               <div style={{ marginTop: 6 }}>
                 <button onClick={() => retry(i)} disabled={!!busy} style={{ ...smallBtn, color: C.amber, borderColor: C.amber }}>
@@ -22460,7 +22913,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
               </div>
             )}
             {/* verdicts, grouped so the ones worth chasing come first */}
-            {rv?.only && (m.verdicts?.length > 0 || m.missing?.length > 0) && (
+            {rv?.only && !rv.v && (m.verdicts?.length > 0 || m.missing?.length > 0) && (
               <div style={{ marginTop: 8, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 8, whiteSpace: "normal" }}>
                 {m.verdicts?.length > 0 && (
                   <div style={{ fontSize: 11, fontWeight: 800, color: C.green, marginBottom: 3 }}>
@@ -22478,7 +22931,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 {m.missing?.length > 0 && <div style={{ fontSize: 11, color: C.amber }}>{m.missing.length} in this batch came back unread — “Review again” to retry it.</div>}
               </div>
             )}
-            {!rv?.only && m.verdicts?.length > 0 && (
+            {rv && !rv.v && !rv.only && m.verdicts?.length > 0 && (
               <div style={{ marginTop: 8, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 8, whiteSpace: "normal" }}>
                 {REVIEW_VERDICTS.map((g) => {
                   const vs = m.verdicts.filter((v) => v.verdict === g.key);
@@ -22642,11 +23095,11 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 </Btn>
               </div>
             )}
-            {!busy && rv && i === lastReviewIdx && (
+            {!busy && rv && !rv.v && i === lastReviewIdx && (
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
                 {remaining > 0 && (
                   <Btn onClick={() => reviewNext(m)} disabled={!!busy} style={{ padding: "6px 11px", fontSize: 11 }}>
-                    Review next {Math.min(REVIEW_BATCH, remaining)} ({remaining} left)
+                    Review the rest ({remaining} left)
                   </Btn>
                 )}
                 <button onClick={() => reviewAgain(m)} disabled={!!busy} style={smallBtn}>
@@ -22767,9 +23220,17 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       await setupDrafts({ ids, purpose: "followup", reference: "ask" });
     });
   if (controlRef) controlRef.current = { stop, researchRunHours, busy: !!busy, ask: (text) => send(text), draftEmails: draftEmailsFor };
+  /* Follows new messages and a card filling in — unless you've scrolled up
+     to read something, which is left alone until you scroll back down. */
+  const stickRef = useRef(true);
+  const wasOpenRef = useRef(false);
   useEffect(() => {
-    if (open) endRef.current?.scrollIntoView({ block: "end" });
-  }, [msgs.length, busy, open]);
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open) return;
+    if (justOpened) stickRef.current = true;
+    if (stickRef.current || msgs[msgs.length - 1]?.role === "user") endRef.current?.scrollIntoView({ block: "end" });
+  }, [msgs, busy, open]);
   /* the app shows progress on the 💬 button while the panel is closed */
   useEffect(() => {
     onBusy && onBusy(busy);
@@ -22879,108 +23340,131 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     setLoOn(true);
     loMore(jobId, extra);
   };
-  /* a search that was running when the app closed can't still be running */
+  /* a search or review that was running when the app closed can't still be running */
   useEffect(() => {
-    if (msgsRef.current.some((m) => m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")))
-      commit(msgsRef.current.map((m) => (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new") ? { ...m, lo: { ...m.lo, status: "stopped" }, text: loJobText({ ...m.lo, status: "stopped" }) } : m)));
+    const cut = (m) => (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")) || (m.kind === "review" && m.review?.v === 2 && (m.review.status === "running" || m.review.status === "new"));
+    if (msgsRef.current.some(cut))
+      commit(
+        msgsRef.current.map((m) =>
+          !cut(m) ? m : m.kind === "leadocean" ? { ...m, lo: { ...m.lo, status: "stopped" }, text: loJobText({ ...m.lo, status: "stopped" }) } : { ...m, review: { ...m.review, status: "stopped" }, text: rvText({ ...rvJobFrom(m), status: "stopped" }) }
+        )
+      );
   }, []);
 
-  const runReview = async (review, base) => {
-    const state = stateRef.current;
-    const poolIds = review.poolIds || reviewPool(state, review.scope);
-    const offset = review.offset || 0;
-    const batch = poolIds.slice(offset, offset + REVIEW_BATCH).filter((id) => locateRecord(state, id));
-    const only = String(review.only || "").trim();
-    const r = { focus: review.focus || "Which of these are worth following up, and what should I do next with each?", scope: review.scope || {}, poolIds, offset, ...(only ? { only, label: String(review.label || "").trim() || clip(only, 60), jobId: review.jobId || uid() } : {}) };
-    if (!batch.length) {
-      push(base, { role: "assistant", text: poolIds.length ? "That's everyone — no more prospects left to review." : only ? `Nobody in your CRM fits the first cut for “${r.label}” — no one to read.` : "No open prospects match that." });
-      return;
-    }
-    const range = `${offset + 1}–${offset + batch.length} of ${poolIds.length}`;
-    if (only && offset === 0 && poolIds.length > batch.length) push(base, { role: "assistant", text: `Reading ${poolIds.length} prospects for “${r.label}”, ${REVIEW_BATCH} at a time — only the ones that fit will show here.` });
+  /* ---- prospect review ----
+     Read in small batches, a few at once, most promising first. Each verdict
+     is picked out of the reply as the model writes it, and anyone worth
+     following up lands on the review's card right then — the card is
+     updated in place, a few times a second at most. */
+  const rvCommit = (job, now = false) => {
+    job.dirty = true;
+    const flush = () => {
+      clearTimeout(job.timer);
+      job.timer = null;
+      if (!job.dirty) return;
+      job.dirty = false;
+      const msg = rvMessage(job);
+      const cur = msgsRef.current;
+      const i = cur.findIndex((x) => x.kind === "review" && x.review?.jobId === job.id);
+      commit(i === -1 ? [...cur, msg] : cur.map((x, k) => (k === i ? msg : x)));
+      if (job.status === "running") setBusy(`${rvBusy(job)}${stopRef.current ? " — stopping…" : ""}`);
+    };
+    if (now) flush();
+    else if (!job.timer) job.timer = setTimeout(flush, 180);
+  };
+  /* one batch: only the people in it not judged yet are asked about, so a
+     retry never re-reads someone already shown */
+  const rvBatch = async (job, batch, signal) => {
+    const inBatch = new Set(batch);
+    const judged = (id) => job.byId.has(id) || job.skippedIds.has(id);
+    const take = (raw) => {
+      const v = cleanVerdict(raw, !!job.only);
+      if (v && inBatch.has(v.id)) rvAdd(job, v);
+    };
     try {
-      const out = await withRetry(
+      await withRetry(
         async () => {
-          const raw = await callAI({
+          const ids = batch.filter((id) => !judged(id));
+          if (!ids.length) return;
+          const raw = await callAIStream({
             ...ai,
-            signal: abortRef.current?.signal,
-            system: AGENT_SYSTEM,
-            user: `TODAY: ${today()}
-TASK: Review these prospects (${range}). The user's focus: "${r.focus}"
-${
-  only
-    ? `
-The user ONLY wants prospects that fit: "${only}". Be strict — judge from their notes, touch points and history; if the evidence isn't written down, it isn't a match. Every part of what they asked must hold.
-
-Reply with ONE JSON object:
-{"reply": "1–2 sentences about the matches only — never describe or list the ones that don't fit; if none fit, one short sentence saying so", "verdicts": [{"id": "<id>", "match": true|false, "why": "matches only: the evidence, under 20 words, e.g. emailed 3 Nov; said send pricing", "next": "matches only: one concrete step, under 15 words"}], "actions": [optional changes — only if the user's focus asks for changes]}
-Give {"id","match"} for EVERY prospect below, using its id exactly.
-`
-    : `
-Read each one's notes, touch points, call outcomes, temperature and follow-ups, and judge it:
-- follow_up: worth chasing now
-- nurture: real potential but not now
-- unclear: not enough written down to judge
-- drop: no realistic prospect (said no, wrong fit, dead for months)
-
-Reply with ONE JSON object:
-{"reply": "2–4 sentence summary of this batch: patterns, who stands out", "verdicts": [{"id": "<id>", "verdict": "follow_up|nurture|unclear|drop", "why": "under 20 words, from their notes/history", "next": "concrete next step, under 15 words"}], "actions": [optional changes, same action types as usual — only if the user's focus asks for changes]}
-Give a verdict for EVERY prospect below, using its id exactly.
-`
-}
-PROSPECTS:
-${batch.map((id) => prospectDetail(state, id)).join("\n\n")}`,
+            signal,
+            system: job.changes ? AGENT_SYSTEM : REVIEW_SYSTEM,
+            user: reviewPrompt(stateRef.current, ids, job),
+            onText: (text) => {
+              const before = job.version;
+              partialVerdicts(text).forEach(take);
+              if (job.version !== before) rvCommit(job);
+            },
           });
-          return parseReviewReply(raw, batch, { only: !!only });
+          let out = null;
+          try {
+            out = parseReviewReply(raw, ids, { only: !!job.only });
+          } catch (e) {
+            /* everyone was already read off the reply as it came in */
+            if (ids.some((id) => !judged(id))) throw e;
+          }
+          if (out) {
+            out.verdicts.forEach(take);
+            job.actions.push(...out.actions);
+          }
+          const left = ids.filter((id) => !judged(id));
+          if (left.length) throw new Error(`${left.length} came back without a verdict.`);
         },
-        { onAttempt: attemptNote(`Reviewing ${range}…`), signal: abortRef.current?.signal }
+        { signal }
       );
-      if (only) {
-        /* only the leads asked for reach the chat; the rest are a count */
-        const hits = out.verdicts.filter((v) => v.match);
-        push(base, {
-          role: "assistant",
-          kind: "review",
-          text: hits.length ? out.reply || `${hits.length} fit.` : `No “${r.label}” in ${range}.`,
-          verdicts: hits,
-          skipped: out.verdicts.length - hits.length,
-          missing: out.missing,
-          actions: out.actions,
-          review: { ...r, size: batch.length },
-          at: Date.now(),
-        });
-      } else push(base, { role: "assistant", kind: "review", text: out.reply || `Reviewed ${range}.`, verdicts: out.verdicts, missing: out.missing, actions: out.actions, review: { ...r, size: batch.length }, at: Date.now() });
-      /* one list of every match once a multi-batch "only" review is done */
-      const finishOnly = (stopped = false) => {
-        if (!only) return;
-        const ids = [];
-        msgsRef.current.forEach((m) => m.kind === "review" && m.review?.jobId === r.jobId && (m.verdicts || []).forEach((v) => v.match && !ids.includes(v.id) && ids.push(v.id)));
-        if (stopped) {
-          if (ids.length) push(null, { role: "assistant", kind: "found", ids, criteria: {}, text: `So far ${ids.length} — ${r.label}` });
-        } else if (poolIds.length > REVIEW_BATCH)
-          push(null, ids.length ? { role: "assistant", kind: "found", ids, criteria: {}, text: `✓ All ${ids.length} — ${r.label}` } : { role: "assistant", text: `✓ Done — none of the ${poolIds.length} fit “${r.label}”.` });
-      };
-      /* straight on to the next 50 until the list is done or you press Stop */
-      if (offset + REVIEW_BATCH < poolIds.length) {
-        if (stopRef.current) {
-          push(null, { role: "assistant", text: `Stopped after ${range}. “Review next” picks up from here.` });
-          finishOnly(true);
-          notify("done", `Review stopped after ${range}`);
-        } else await runReview({ ...r, offset: offset + REVIEW_BATCH });
-      } else {
-        if (only) finishOnly();
-        else if (offset > 0) push(null, { role: "assistant", text: `✓ Review finished — all ${poolIds.length} prospects done.` });
-        notify("done", `Review finished — ${poolIds.length} prospects reviewed`);
-      }
+      job.fails = 0;
     } catch (e) {
-      if (isAbort(e)) {
-        push(base, { role: "assistant", stopped: true, text: `■ Stopped during ${range}.`, retry: { kind: "review", review: r } });
-        notify("done", `Review stopped during ${range}`);
+      const left = batch.filter((id) => !judged(id));
+      /* stopped: back to the front of the queue, to carry on from */
+      if (isAbort(e) || signal?.aborted) {
+        job.queue.unshift(...left);
         return;
       }
-      push(base, { role: "assistant", error: true, text: `⚠ Review of ${range} failed: ${e.message || "no reply"}`, retry: { kind: "review", review: r } });
-      notify("error", `Review of ${range} failed — open the assistant to retry`);
+      job.missing.push(...left.filter((id) => !job.missing.includes(id)));
+      job.error = e.message || "no reply";
+      job.fails = (job.fails || 0) + 1;
+      /* a missing key, or one failure after another: stop rather than fail every batch */
+      if (!isRetryable(e) || job.fails >= 3) job.fatal = true;
     }
+    rvCommit(job);
+  };
+  const runReview = async (spec, base) => {
+    const job = spec.job || rvNewJob(spec, stateRef.current);
+    if (!job.total) {
+      push(base, { role: "assistant", text: job.only ? `Nobody in your CRM fits the first cut for “${job.label}” — no one to read.` : "No open prospects match that." });
+      return;
+    }
+    job.status = "running";
+    job.error = "";
+    job.fails = 0;
+    job.fatal = false;
+    job.finishedAt = null;
+    rvCommit(job, true);
+    setBusy(rvBusy(job));
+    const signal = abortRef.current?.signal;
+    const lane = async () => {
+      while (!stopRef.current && !signal?.aborted && !job.fatal && job.queue.length) {
+        const n = job.taken < REVIEW_LANES ? REVIEW_FIRST : REVIEW_BATCH;
+        job.taken++;
+        const picked = job.queue.splice(0, n);
+        const batch = picked.filter((id) => locateRecord(stateRef.current, id));
+        /* deleted since the review started: nothing to read */
+        job.gone += picked.length - batch.length;
+        if (batch.length) await rvBatch(job, batch, signal);
+      }
+    };
+    await Promise.all(Array.from({ length: REVIEW_LANES }, lane));
+    const n = rvHits(job);
+    const what = job.only ? `fit “${job.label}”` : "worth following up";
+    job.status = stopRef.current || signal?.aborted ? "stopped" : job.fatal ? "error" : "done";
+    job.finishedAt = Date.now();
+    rvCommit(job, true);
+    if (job.status === "done") notify("done", `Review finished — ${n} of ${job.total} ${what}`);
+    else if (job.status === "stopped") notify("done", `Review stopped — ${n} ${what} so far`);
+    else notify("error", `Review stopped: ${job.error} — open the assistant to carry on`);
+    /* a "these kinds of leads" review ends with them as one list to act on */
+    if (job.only && n) push(null, { role: "assistant", kind: "found", ids: job.verdicts.map((v) => v.id), criteria: {}, text: `${job.status === "done" ? "✓ All" : "So far"} ${n} — ${job.label}` });
   };
 
   /* who to write to, then (unless the reference is settled) ask which Copy
@@ -23311,7 +23795,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         async () => {
           const convo = history
             .slice(-10)
-            .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.error ? "(failed request)" : m.text}${m.kind === "found" ? ` [find criteria ${JSON.stringify(m.criteria)} — reuse them for tag_where / add_to_run_where]` : ""}${m.kind === "leadocean" && m.lo?.filters ? ` [LeadOcean filters used: ${loFiltersForModel(m.lo)}]` : ""}${m.actions?.length ? ` [proposed ${m.actions.length} actions${m.applied ? `, ${m.applied} applied` : ", not applied"}]` : ""}`)
+            .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.error ? "(failed request)" : m.text}${m.kind === "found" ? ` [find criteria ${JSON.stringify(m.criteria)} — reuse them for tag_where / add_to_run_where]` : ""}${m.kind === "leadocean" && m.lo?.filters ? ` [LeadOcean filters used: ${loFiltersForModel(m.lo)}]` : ""}${m.kind === "review" && m.review?.v === 2 ? rvForModel(m) : ""}${m.actions?.length ? ` [proposed ${m.actions.length} actions${m.applied ? `, ${m.applied} applied` : ", not applied"}]` : ""}`)
             .join("\n");
           const raw = await callAI({
             ...ai,
@@ -23379,7 +23863,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       });
       if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
       /* the model asked to read the detail — run the first batch straight away */
-      if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label }, next);
+      if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label, changes: out.review.changes === true }, next);
       if (out.segment) await runSegment(out.segment);
       if (out.research) await runResearch({ focus: out.research.focus || history[history.length - 1]?.text, mode: out.research.mode, question: out.research.question, then: out.research.then, scope: out.research.scope || {} });
       if (out.drafts) await setupDrafts(out.drafts);
@@ -23427,8 +23911,11 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
     const base = commit(msgsRef.current.slice(0, i));
     guard(() => (m.retry?.kind === "review" ? runReview(m.retry.review, base) : m.retry?.kind === "research" ? runResearch(m.retry.research) : runChat(base)));
   };
-  const reviewNext = (m) => guard(() => runReview({ ...m.review, offset: m.review.offset + REVIEW_BATCH }, msgsRef.current));
-  const reviewAgain = (m) => guard(() => runReview(m.review, msgsRef.current));
+  /* an older review card's "Review next": the rest of its pool, on a live card */
+  const reviewNext = (m) => guard(() => runReview({ focus: m.review.focus, scope: m.review.scope, only: m.review.only, label: m.review.label, poolIds: m.review.poolIds, offset: (m.review.offset || 0) + (m.review.size || 50) }, msgsRef.current));
+  const reviewAgain = (m) => guard(() => runReview({ focus: m.review.focus, scope: m.review.scope, only: m.review.only, label: m.review.label, changes: m.review.changes }, msgsRef.current));
+  /* the same card, picking up the unread and the ones that didn't come back */
+  const reviewCarryOn = (m) => guard(() => runReview({ job: rvJobFrom(m) }, msgsRef.current));
   const researchNext = (m) => guard(() => runResearch({ ...m.research, offset: m.research.offset + (m.research.batchSize || RESEARCH_BATCH) }));
   const startResearch = () => guard(async () => {
     push(null, { role: "user", text: "🌐 Research my accounts' industries and tag them" });
@@ -23437,7 +23924,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
   const startReview = () => guard(() => runReview({ focus: "Which of these are worth following up, and what should I do next with each?", scope: {} }, push(msgsRef.current, { role: "user", text: "🔍 Review my prospects — who's worth following up?" })));
 
   const showOlder = () => setOlderShown((n) => n + AGENT_RECENT);
-  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun });
+  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun });
   /* Closing only hides the panel: it stays mounted, so a review or research
      run keeps going in the background and reports back when it's done. */
   if (!open) return null;
@@ -23452,7 +23939,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
           <div style={{ fontSize: 11, color: C.muted }}>Reads your notes, organises, builds call runs — you approve every change. Close it any time; it keeps working.</div>
         </div>
         <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-          <button onClick={startReview} disabled={!!busy} title={`Read notes and history ${REVIEW_BATCH} prospects at a time`} style={{ ...smallBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
+          <button onClick={startReview} disabled={!!busy} title="Read your notes, most promising first — anyone worth following up shows the moment they're found" style={{ ...smallBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
             🔍 Review
           </button>
           {canSearch && (
@@ -23470,11 +23957,18 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
           </button>
         </div>
       </div>
-      <div style={{ flex: 1, overflowY: "auto", padding: "12px 14px" }}>
+      <div
+        data-agent-scroll
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+        style={{ flex: 1, overflowY: "auto", padding: "12px 14px" }}
+      >
         {msgs.length === 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 4 }}>
-              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes {REVIEW_BATCH} prospects at a time and says who&apos;s worth chasing.
+              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes, most promising first, and shows each person worth chasing the moment they&apos;re found.
               {canSearch ? ` 🌐 Research looks companies up on the web and tags them by industry.` : ""} Nothing changes until you press Apply.
             </div>
             {AGENT_STARTERS.map((t) => (
@@ -23907,6 +24401,99 @@ function FoundList({ ids, state, onApply, onOpen, onDraft }) {
    buttons that add them. People already in Flight Deck — including the ones
    you've just added — are worked out from the live CRM, so the card always
    shows where each person stands now. */
+/* ---- a review, live ----
+   One card per review. Anyone worth following up is added the moment the
+   model writes their verdict, at the top, while the rest is still being
+   read; the other verdicts wait folded underneath. */
+function ReviewRow({ v, state, onOpen, fresh }) {
+  return (
+    <div data-rv-lead={v.id} style={{ fontSize: 12, lineHeight: 1.45, marginBottom: 5, paddingLeft: 7, borderLeft: `2px solid ${fresh ? C.green : "transparent"}`, transition: "border-color 1.5s" }}>
+      <RecordLink id={v.id} onOpen={onOpen}>
+        {recordLabel(locateRecord(state, v.id))}
+      </RecordLink>
+      {v.why ? <span style={{ color: C.muted }}> — {v.why}</span> : null}
+      {v.next ? <div style={{ color: C.ink, fontSize: 11 }}>→ {v.next}</div> : null}
+    </div>
+  );
+}
+function ReviewLiveCard({ m, state, busy, h, latest }) {
+  const rv = m.review;
+  const [openGroups, setOpenGroups] = useState({});
+  const running = rv.status === "running" || rv.status === "new";
+  const only = !!rv.only;
+  const verdicts = m.verdicts || [];
+  const hits = verdicts.filter((v) => (only ? v.match !== false : v.verdict === "follow_up"));
+  const read = Math.min(rv.read || 0, rv.total || 0);
+  const pct = rv.total ? Math.round((100 * read) / rv.total) : 0;
+  const left = (rv.unread || []).length + (m.missing || []).length;
+  const now = Date.now();
+  const smallBtn = { background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 8, fontSize: 11, padding: "4px 9px", cursor: "pointer" };
+  return (
+    <div data-rv-card={rv.status} style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        <span>
+          {only ? `🎯 ${String(rv.label || "").toUpperCase()}` : "🔍 WHO'S WORTH FOLLOWING UP"} · {read} OF {rv.total} READ
+        </span>
+        <span style={{ color: running ? C.green : rv.status === "error" ? C.red : C.muted, flexShrink: 0 }}>{running ? "READING…" : rv.status === "done" ? "DONE" : "STOPPED"}</span>
+      </div>
+      <div role="progressbar" aria-label="Review progress" aria-valuemin={0} aria-valuemax={rv.total} aria-valuenow={read} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
+        <div style={{ width: `${pct}%`, height: "100%", background: C.green, transition: "width 0.4s" }} />
+      </div>
+      <div data-rv-hits aria-live="polite">
+        <div style={{ fontSize: 11, fontWeight: 800, color: C.green, marginBottom: 4 }}>
+          {only ? `🎯 ${rv.label}` : "✅ Worth following up"} ({hits.length})
+        </div>
+        {hits.length === 0 && (
+          <div style={{ fontSize: 12, color: C.muted, marginBottom: 4 }}>
+            {running ? "Reading the most promising first — anyone worth following up shows here the moment they're found." : only ? `None of the ${read} read fit.` : "Nobody stood out."}
+          </div>
+        )}
+        {hits.map((v) => (
+          <ReviewRow key={v.id} v={v} state={state} onOpen={h.onOpenRecord} fresh={running && now - (v.at || 0) < 5000} />
+        ))}
+      </div>
+      {!only &&
+        REVIEW_VERDICTS.filter((g) => g.key !== "follow_up").map((g) => {
+          const vs = verdicts.filter((v) => v.verdict === g.key);
+          if (!vs.length) return null;
+          const open = !!openGroups[g.key];
+          return (
+            <div key={g.key} style={{ marginTop: 6 }}>
+              <button type="button" aria-expanded={open} onClick={() => setOpenGroups({ ...openGroups, [g.key]: !open })} style={{ background: "transparent", border: "none", padding: 0, cursor: "pointer", fontSize: 11, fontWeight: 800, color: TONE_COL[g.tone] }}>
+                {open ? "▾" : "▸"} {g.icon} {g.label} ({vs.length})
+              </button>
+              {open && (
+                <div style={{ marginTop: 4 }}>
+                  {vs.map((v) => (
+                    <ReviewRow key={v.id} v={v} state={state} onOpen={h.onOpenRecord} fresh={false} />
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      {only && m.skipped > 0 && <div style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>{m.skipped} read so far didn&apos;t fit — left out.</div>}
+      {!running && (m.missing || []).length > 0 && (
+        <div style={{ fontSize: 11, color: C.amber, marginTop: 6 }}>
+          {m.missing.length} couldn&apos;t be read{rv.error ? ` (${rv.error})` : ""}.
+        </div>
+      )}
+      {rv.status === "error" && !(m.missing || []).length && rv.error && <div style={{ fontSize: 11, color: C.red, marginTop: 6 }}>⚠ {rv.error}</div>}
+      {!running && !busy && latest && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+          {left > 0 && (
+            <Btn onClick={() => h.reviewCarryOn(m)} style={{ padding: "6px 11px", fontSize: 11 }}>
+              {rv.status === "done" ? `↻ Read the ${left} that didn't come back` : `▶ Carry on (${left} left)`}
+            </Btn>
+          )}
+          <button type="button" onClick={() => h.reviewAgain(m)} style={smallBtn}>
+            ↻ Review again
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 function LeadOceanCard({ m, state, busy, h, loOn }) {
   const job = m.lo || {};
   const leads = job.leads || [];
