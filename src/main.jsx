@@ -20630,11 +20630,12 @@ function loPickPhones(list) {
   const other = sorted.find((x) => !isMob(x) && x.dnc !== true) || null;
   return { mobile, other, dncOnly: !mobile && mobiles.some((x) => x.dnc === true) };
 }
-function loLead(p) {
+function loLead(p, f) {
   const pd = p?.profile_data || {};
   const cd = p?.contact_data || {};
   const exps = Array.isArray(cd.contact_current_experiences) ? cd.contact_current_experiences : Array.isArray(p?.contact_current_experiences) ? p.contact_current_experiences : [];
-  const ex = exps.find((x) => x && x.current !== false) || exps[0] || {};
+  /* with the search's filters: the current job it was for */
+  const ex = loPickExp(exps, f);
   const addr = pd.profile_address || {};
   const ids = p?.meta?.source_ids || {};
   const pick = (k) => [...(Array.isArray(cd[k]) ? cd[k] : []), ...(Array.isArray(p?.[k]) ? p[k] : [])];
@@ -20653,6 +20654,8 @@ function loLead(p) {
     companyLinkedin: loHttp(ex.company_social_links?.linkedin?.url),
     industry: loStr(ex.company_industry, 120),
     employees,
+    /* LeadOcean's size bracket, for checking a bracket search (not kept) */
+    employeesCode: loStr(emp.number_of_employees_code, 20),
     city: loStr(addr.city, 80),
     state: loStr(addr.state, 80),
     country: loStr(addr.country_code, 2).toUpperCase(),
@@ -20891,6 +20894,235 @@ function loLookalike(st, ref) {
   return { filters, industries, label, seeds: accs.length, summary: `Like ${label} (${accs.length} ${accs.length === 1 ? "company" : "companies"})${parts.length ? `: ${parts.join(" · ")}` : ""}` };
 }
 
+/* ---- the user's own numbers, kept exactly ----
+   A company size in the user's words ("the headcount should be 10-15",
+   "10–15 employees", "under 20 staff") is searched as exactly those numbers,
+   whatever the assistant sent — never widened to a bracket like 11–50. */
+const LO_HC_NOUN = String.raw`(?:employees?|staff(?:ers)?|ftes?|workers|team members|head ?count|people on (?:the |their )?(?:team|staff|payroll)|-? ?person\b|-? ?(?:people|man) (?:company|companies|team|teams|firm|firms|business|businesses|shop|shops|agency|agencies|outfit|outfits|orgs?|organi[sz]ations?|msps?|mssps?))`;
+const LO_HC_LABEL = String.raw`(?:head ?count|(?:company|team|business|org|organi[sz]ation|staff|employee) (?:size|count)|size of (?:the |their |a )?(?:company|companies|team|business|org)|number of (?:employees|staff)|(?:companies|company|businesses|firms|msps|agencies) sized|(?:employees|staff)(?= ?(?::|=|of\b|between\b|from\b)))`;
+const LO_QUALS = { under: "lt", "less than": "lt", "fewer than": "lt", below: "lt", "smaller than": "lt", "<": "lt", "up to": "le", "no more than": "le", "not more than": "le", "at most": "le", "maximum of": "le", maximum: "le", "max of": "le", max: "le", "<=": "le", "≤": "le", over: "gt", "more than": "gt", above: "gt", "bigger than": "gt", "larger than": "gt", "greater than": "gt", ">": "gt", "at least": "ge", "no fewer than": "ge", "no less than": "ge", "not less than": "ge", "minimum of": "ge", minimum: "ge", "min of": "ge", min: "ge", ">=": "ge", "≥": "ge" };
+/* longest first, so "no more than" is never read as "more than" */
+const LO_QUAL_RE = Object.keys(LO_QUALS)
+  .sort((a, b) => b.length - a.length)
+  .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  .join("|");
+const LO_HC_TAIL = new RegExp(String.raw`^([^\d<>≤≥.;!?]{0,40}?)(?:(\d{1,7}) ?(?:-|to|and) ?(\d{1,7})(?!\d)(?! ?(?:%|k\b|m\b|years?|yrs?|months?|weeks?|days?))|(\d{1,7}) ?\+|(?:^|[^a-z])(${LO_QUAL_RE}) ?(\d{1,7})(?!\d)(?! ?(?:%|k\b|m\b|years?|yrs?|months?|weeks?|days?)))`);
+const LO_HC_NEAR = [
+  [new RegExp(String.raw`(?:^|[^\d.,])(\d{1,7}) ?(?:-|to|and) ?(\d{1,7}) ?${LO_HC_NOUN}\b`), "range"],
+  [new RegExp(String.raw`(?:^|[^a-z])(${LO_QUAL_RE}) ?(\d{1,7}) ?${LO_HC_NOUN}\b`), "qual"],
+  [new RegExp(String.raw`(\d{1,7}) ?\+ ?${LO_HC_NOUN}\b`), "plus"],
+  [new RegExp(String.raw`(\d{1,7}) or (more|fewer|less) ${LO_HC_NOUN}\b`), "or"],
+  /* "companies with 10-15 people" — "people" alone is a size only after "with" */
+  [new RegExp(String.raw`\bwith (?:between |from )?(\d{1,7}) ?(?:-|to|and) ?(\d{1,7}) people\b`), "range"],
+  [new RegExp(String.raw`\bwith (${LO_QUAL_RE}) ?(\d{1,7}) people\b`), "qual"],
+  [new RegExp(String.raw`\bwith (\d{1,7}) ?\+ ?people\b`), "plus"],
+];
+function loHeadcountAsked(text) {
+  const t = String(text || "")
+    .toLowerCase()
+    .replace(/[‐-―−]/g, "-")
+    .replace(/(\d),(?=\d{3}(?!\d))/g, "$1")
+    .replace(/\s+/g, " ");
+  if (!/\d/.test(t)) return null;
+  const out = (min, max, said) => {
+    let lo = min == null ? null : Math.round(+min);
+    let hi = max == null ? null : Math.round(+max);
+    if (lo != null && hi != null && lo > hi) [lo, hi] = [hi, lo];
+    if (lo != null && lo < 1) lo = null;
+    if ((hi != null && (hi < 1 || hi > 1e7)) || (lo != null && lo > 1e7) || (lo == null && hi == null)) return null;
+    return { ...(lo != null ? { min: lo } : {}), ...(hi != null ? { max: hi } : {}), said: String(said).replace(/^[^a-z\d<>≤≥]+/, "").trim() };
+  };
+  const qual = (q, n, said) => {
+    const k = LO_QUALS[q];
+    const v = Math.round(+n);
+    return k === "lt" ? out(null, v - 1, said) : k === "le" ? out(null, v, said) : k === "gt" ? out(v + 1, null, said) : out(v, null, said);
+  };
+  /* "headcount should be 10-15", "company size: under 20" */
+  const label = new RegExp(String.raw`(?:^|[^a-z])${LO_HC_LABEL}`, "g");
+  let m;
+  while ((m = label.exec(t))) {
+    const at = m.index + m[0].length;
+    const r = t.slice(at, at + 70).match(LO_HC_TAIL);
+    /* "headcount doesn't matter, find 10-15 founders" isn't a size */
+    if (!r || /\b(?:not|no|never|any|whatever|regardless)\b|n't/.test(r[1])) continue;
+    const said = m[0] + r[0];
+    const v = r[2] ? out(r[2], r[3], said) : r[4] ? out(r[4], null, said) : qual(r[5], r[6], said);
+    if (v) return v;
+  }
+  /* "10–15 employees", "under 20 staff", "50+ employees", "a 10-15 person company" */
+  for (const [re, kind] of LO_HC_NEAR) {
+    const r = t.match(re);
+    if (!r) continue;
+    const v = kind === "range" ? out(r[1], r[2], r[0]) : kind === "qual" ? qual(r[1], r[2], r[0]) : kind === "plus" ? out(r[1], null, r[0]) : r[2] === "more" ? out(r[1], null, r[0]) : out(null, r[1], r[0]);
+    if (v) return v;
+  }
+  return null;
+}
+/* the user's words for this search: their last message — and the one before
+   it when the assistant had just asked them a question — never reaching back
+   past an earlier LeadOcean search */
+function loAskedFrom(msgs) {
+  const list = Array.isArray(msgs) ? msgs : [];
+  let i = list.length - 1;
+  for (let hops = 0; hops < 3; hops++) {
+    while (i >= 0 && list[i]?.role !== "user") {
+      if (list[i]?.kind === "leadocean") return {};
+      i--;
+    }
+    if (i < 0) break;
+    const headcount = loHeadcountAsked(list[i].text);
+    if (headcount) return { headcount };
+    const prev = list[i - 1];
+    if (!prev || prev.role === "user" || prev.kind || !/\?\s*$/.test(String(prev.text || "").trim())) break;
+    i -= 1;
+  }
+  return {};
+}
+
+/* A type of business named by a short word matches more than that business —
+   "MSP" is also "826 MSP", a Minneapolis youth-writing charity. With no
+   industry given, these are kept to IT and security companies and spelled
+   out the way those companies describe themselves. */
+const LO_IT_INDUSTRIES = ["IT Services and IT Consulting", "Information Technology and Services", "Computer and Network Security", "Computer Networking", "IT System Operations and Maintenance", "IT System Installation and Disposal", "IT System Training and Support", "Data Security Software Products"];
+const LO_TYPES = [
+  {
+    label: "MSP",
+    re: /^(?:it )?msps?(?: (?:company|companies|firms?|providers?|business(?:es)?))?$|^(?:it )?managed (?:it )?services?(?: (?:providers?|company|companies|firms?))?$|^managed services? providers?$/,
+    words: ["managed service provider", "managed services provider", "managed IT services", "managed services"],
+    acronyms: ["MSP"],
+    industry: LO_IT_INDUSTRIES,
+  },
+  { label: "MSSP", re: /^mssps?$|^managed security(?: services?)?(?: providers?)?$|^managed security service providers?$/, words: ["managed security service provider", "managed security services"], acronyms: ["MSSP"], industry: LO_IT_INDUSTRIES },
+  {
+    label: "cybersecurity",
+    re: /^(?:cyber ?security|cyber|infosec|information security|it security|network security)(?: (?:company|companies|firms?|providers?|services?|vendors?|consulting|consultancy|consultants?|business(?:es)?))?$/,
+    words: ["cybersecurity", "cyber security", "information security", "network security"],
+    acronyms: [],
+    industry: [...LO_IT_INDUSTRIES, "Software Development", "Computer Software"],
+  },
+  { label: "IT services", re: /^(?:it|tech|technology) (?:support|services?|consulting|consultancy|consultants?|company|companies|firms?|providers?|outsourcing|solutions)$|^outsourced it(?: services?| support)?$|^managed it$/, words: ["managed IT services", "IT support", "outsourced IT", "IT services"], acronyms: [], industry: LO_IT_INDUSTRIES },
+];
+const LO_IT_WORD = /\b(?:it|ict|tech|technology|technologies|cyber|cybersecurity|security|secure|network|networks|networking|cloud|software|saas|managed|msps?|mssps?|soc|siem|xdr|edr|mdr|help ?desk|helpdesk|devops|data ?cent(?:er|re)s?|infosec|computers?|servers?|backup|endpoint|firewall|pen ?test(?:ing)?|penetration)\b/;
+function loTypeGuard(f) {
+  const kws = Array.isArray(f.companyKeywords) ? f.companyKeywords : [];
+  if (!kws.length || f.industry?.length) return "";
+  const norm = (v) =>
+    String(v)
+      .toLowerCase()
+      .replace(/[\s_/-]+/g, " ")
+      .trim();
+  const hits = kws.map((v) => LO_TYPES.find((ty) => ty.re.test(norm(v))) || null);
+  const types = Array.from(new Set(hits.filter(Boolean)));
+  if (!types.length) return "";
+  const rest = kws.filter((v, i) => !hits[i]);
+  const words = Array.from(new Set([...rest, ...types.flatMap((ty) => ty.words)]));
+  const names = types.map((ty) => ty.label).join(" / ");
+  if (rest.every((v) => LO_IT_WORD.test(norm(v)))) {
+    f.industry = Array.from(new Set(types.flatMap((ty) => ty.industry)));
+    f.companyKeywords = Array.from(new Set([...words, ...types.flatMap((ty) => ty.acronyms)])).slice(0, 25);
+    return `${names}: IT and security companies only`;
+  }
+  /* mixed with other kinds of business: spelled out, never the letters alone */
+  f.companyKeywords = words.slice(0, 25);
+  return types.some((ty) => ty.acronyms.length) ? `${types.flatMap((ty) => ty.acronyms).join(", ")} spelled out as ${types.map((ty) => `“${ty.words[0]}”`).join(", ")}` : "";
+}
+
+/* Of someone's current jobs, the one the search was for — a person can be a
+   charity's board member and an MSP's owner at once */
+const loExpSize = (x) => (Number.isFinite(+x?.company_employees?.number_of_employees) && +x.company_employees.number_of_employees > 0 ? Math.round(+x.company_employees.number_of_employees) : 0);
+const loExpRange = (x) => loCanon("employeeRange", x?.company_employees?.number_of_employees_code || "") || (loExpSize(x) ? loRangeOf(loExpSize(x)) : "");
+function loPickExp(exps, f) {
+  const all = (Array.isArray(exps) ? exps : []).filter((x) => x && typeof x === "object");
+  const cur = all.filter((x) => x.current !== false);
+  const pool = cur.length ? cur : all;
+  if (pool.length < 2 || !f) return pool[0] || {};
+  const same = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+  const score = (x) => {
+    const n = loExpSize(x);
+    let s = 0;
+    if (f.minEmployees != null || f.maxEmployees != null) s += n > 0 && (f.minEmployees == null || n >= f.minEmployees) && (f.maxEmployees == null || n <= f.maxEmployees) ? 4 : 0;
+    else if (f.employeeRange?.length) s += f.employeeRange.includes(loExpRange(x)) ? 4 : 0;
+    if (f.industry?.length) s += f.industry.some((v) => same(v, x.company_industry)) ? 4 : 0;
+    if (f.domain?.length) s += f.domain.includes(rootDomain(hostOf(x.company_domain))) ? 2 : 0;
+    if (f.companyName?.length) s += f.companyName.some((v) => String(x.company_name || "").toLowerCase().includes(String(v).replace(/^\[|\]$/g, "").toLowerCase())) ? 1 : 0;
+    return s;
+  };
+  let best = pool[0];
+  let top = score(best);
+  for (const x of pool.slice(1)) {
+    const s = score(x);
+    if (s > top) [best, top] = [x, s];
+  }
+  return best;
+}
+/* the employer must be what was searched: checked on every person before they
+   count — and before a record is spent revealing them */
+function loFit(l, f) {
+  if (!f || !l) return null;
+  const who = (x) => `${l.name || "?"} (${[l.company, x].filter(Boolean).join(", ")})`;
+  const n = +l.employees || 0;
+  const lo = f.minEmployees;
+  const hi = f.maxEmployees;
+  if (lo != null || hi != null) {
+    if (!(n > 0)) return { why: "size", who: who("headcount not on file") };
+    if ((lo != null && n < lo) || (hi != null && n > hi)) return { why: "size", who: who(`${n.toLocaleString()} staff`) };
+  } else if (f.employeeRange?.length) {
+    const code = loCanon("employeeRange", l.employeesCode || "") || (n > 0 ? loRangeOf(n) : "");
+    if (code && !f.employeeRange.includes(code)) return { why: "size", who: who(n ? `${n.toLocaleString()} staff` : `${code} staff`) };
+  }
+  const ind = String(l.industry || "").trim().toLowerCase();
+  if (ind && f.industry?.length && !f.industry.some((x) => String(x).toLowerCase() === ind)) return { why: "industry", who: who(l.industry) };
+  if (ind && f.excludeIndustry?.some((x) => String(x).toLowerCase() === ind)) return { why: "industry", who: who(l.industry) };
+  return null;
+}
+/* what was searched, in plain words — on the results card, so the results can
+   be checked against the request at a glance */
+function loFilterText(f, { all = false } = {}) {
+  if (!f || typeof f !== "object") return "";
+  const few = (v, n = 4) => {
+    const a = (Array.isArray(v) ? v : []).filter(Boolean);
+    return !all && a.length > n ? `${a.slice(0, n).join(", ")} +${a.length - n} more` : a.join(", ");
+  };
+  const parts = [];
+  if (f.decisionMaker === true) parts.push("decision makers");
+  if (f.decisionMaker === false) parts.push("not decision makers");
+  if (f.seniority?.length) parts.push(f.seniority.map((s) => LO_SENIORITY_LABEL[s] || s).join(", "));
+  if (f.jobLevel?.length) parts.push(`level ${f.jobLevel.join(", ")}`);
+  if (f.title?.length) parts.push(`titles: ${few(f.title)}`);
+  if (f.jobFunction?.length) parts.push(few(f.jobFunction, 3));
+  const lo = f.minEmployees;
+  const hi = f.maxEmployees;
+  const size = lo != null && hi != null ? (lo === hi ? `${lo} staff` : `${lo}–${hi} staff`) : lo != null ? `${lo}+ staff` : hi != null ? `up to ${hi} staff` : f.employeeRange?.length ? `${f.employeeRange.map((r) => r.replace("-", "–")).join(", ")} staff` : "";
+  if (size) parts.push(size);
+  if (f.industry?.length) parts.push(few(f.industry, 2));
+  if (f.companyKeywords?.length) parts.push(`companies mentioning ${few(f.companyKeywords, 3)}`);
+  if (f.companyType?.length) parts.push(f.companyType.join(", "));
+  const hq = [...(f.hqCity || []), ...(f.hqState || []), ...(f.hqCountry || [])];
+  if (hq.length) parts.push(`HQ ${hq.join(", ")}`);
+  const where = [...(f.city || []), ...(f.state || []), ...(f.country || [])];
+  if (where.length) parts.push(`people in ${where.join(", ")}`);
+  if (f.companyName?.length) parts.push(`at ${few(f.companyName, 3)}`);
+  if (f.domain?.length) parts.push(`at ${few(f.domain, 3)}`);
+  if (f.keywords?.length) parts.push(`profiles mentioning ${few(f.keywords, 3)}`);
+  if (f.skills?.length) parts.push(`skills: ${few(f.skills, 3)}`);
+  if (f.technologies?.length) parts.push(`using ${few(f.technologies, 3)}`);
+  if (f.minMonthsInRole != null || f.maxMonthsInRole != null) parts.push(`${f.minMonthsInRole ?? 0}–${f.maxMonthsInRole ?? "any"} months in the role`);
+  if (f.minFounded != null || f.maxFounded != null) parts.push(`founded ${f.minFounded ?? "…"}–${f.maxFounded ?? "now"}`);
+  if (f.q) parts.push(`“${f.q}”`);
+  const not = [...(f.excludeTitle || []), ...(f.excludeIndustry || []), ...(f.excludeSeniority || []).map((s) => LO_SENIORITY_LABEL[s] || s), ...(f.excludeJobLevel || []), ...(f.excludeJobFunction || []), ...(f.excludeCompanyType || []), ...(f.excludeCompanyName || [])];
+  if (not.length) parts.push(`not ${few(not, 4)}`);
+  const notIn = [...(f.excludeCity || []), ...(f.excludeState || []), ...(f.excludeCountry || []), ...(f.excludeHqCountry || [])];
+  if (notIn.length) parts.push(`not in ${few(notIn, 4)}`);
+  if (f.excludeDomain?.length) parts.push(`leaving out ${f.excludeDomain.length} ${f.excludeDomain.length === 1 ? "company" : "companies"} you have`);
+  return parts.join(" · ");
+}
+/* the filters a search used, for the assistant to build a follow-up on */
+function loFiltersForModel(job) {
+  const f = { ...(job?.filters || {}) };
+  ["emailStatus", "reachable", "hasPhone", "hasMobile", "maxPerCompany", "excludeDomain", "excludeIds"].forEach((k) => delete f[k]);
+  return `${JSON.stringify(f)}${job?.maxPerCompany ? `, maxPerCompany ${job.maxPerCompany}` : ""}`;
+}
+
 /* ---- turning the request into LeadOcean filters (free calls only) ---- */
 async function loPrepare(spec, st, { call = loCall, signal } = {}) {
   const s = spec && typeof spec === "object" ? spec : {};
@@ -20905,6 +21137,18 @@ async function loPrepare(spec, st, { call = loCall, signal } = {}) {
   const { filters: given, dropped } = loSanitize(s.filters);
   const f = { ...derived, ...given };
   if (derived.excludeDomain || given.excludeDomain) f.excludeDomain = Array.from(new Set([...(derived.excludeDomain || []), ...(given.excludeDomain || [])])).slice(0, 500);
+  /* the size the user spelled out is the size searched — exactly */
+  const hc = s.asked?.headcount;
+  if (hc && (hc.min != null || hc.max != null)) {
+    delete f.employeeRange;
+    delete f.minEmployees;
+    delete f.maxEmployees;
+    if (hc.min != null) f.minEmployees = Math.max(1, Math.round(+hc.min));
+    if (hc.max != null) f.maxEmployees = Math.max(1, Math.round(+hc.max));
+  }
+  /* exact numbers and a bracket together would quietly narrow each other */
+  if (f.minEmployees != null || f.maxEmployees != null) delete f.employeeRange;
+  if (f.minEmployees != null && f.maxEmployees != null && f.minEmployees > f.maxEmployees) [f.minEmployees, f.maxEmployees] = [f.maxEmployees, f.minEmployees];
   /* industry names must be LeadOcean's own. Anything else is matched on what
      the companies say they do — and then all of them are, so "Retail or
      eCommerce" stays an OR instead of becoming retail AND ecommerce */
@@ -20924,6 +21168,9 @@ async function loPrepare(spec, st, { call = loCall, signal } = {}) {
       if (!f[k].length) delete f[k];
     }
   }
+  /* "MSP", "cybersecurity" and the like: kept to the companies that are that */
+  const typed = loTypeGuard(f);
+  if (typed) notes.push(typed);
   /* LeadOcean applies company keywords only when 50,000 companies or fewer
      match the employer side. Where a person lives doesn't narrow that; where
      the company is based does. */
@@ -20957,13 +21204,32 @@ async function loSize(job, { call = loCall, signal } = {}) {
     if (c.unsupported.includes("hasMobile")) c = await ask(job.filters);
     else job.filters = { ...job.filters, hasMobile: true };
   } else c = await ask(job.filters);
+  /* company keywords that match too many companies to apply: narrowed to
+     companies based where the people are, when that's all that was given */
+  let g = job.filters;
+  const based = [];
+  for (const [from, to] of [
+    ["country", "hqCountry"],
+    ["state", "hqState"],
+  ]) {
+    if (!c.unsupported.includes("companyKeywords")) break;
+    if (!g[from]?.length || g[to]?.length) continue;
+    g = { ...g, [to]: [...g[from]] };
+    based.push(...g[to]);
+    c = await ask(g);
+  }
+  if (based.length && !c.unsupported.includes("companyKeywords")) {
+    job.filters = g;
+    job.notes = [...(job.notes || []), `companies based in ${based.join(", ")}`];
+  }
   const bad = c.unsupported.filter((k) => k !== "hasMobile");
   if (bad.length) throw loErr(0, `LeadOcean couldn't apply ${bad.join(", ")} — ${c.withheld?.message || "narrow the search (add a country, an industry or a company size) and ask again"}`, "unsupported");
   job.total = c.total;
 }
 
 /* ---- one search, filled to exactly the number asked for ---- */
-const LO_SKIP_WORDS = { crm: "already in Flight Deck", company: "at companies you've ruled out", perCompany: "over the per-company limit", dupe: "duplicates", email: "without a verified email", anyEmail: "without an email", mobile: "without a mobile", dnc: "whose mobile is flagged do-not-call", phone: "without a phone number", error: "that couldn't be revealed" };
+const LO_SKIP_WORDS = { crm: "already in Flight Deck", company: "at companies you've ruled out", size: "outside the headcount searched", industry: "in other industries", perCompany: "over the per-company limit", dupe: "duplicates", email: "without a verified email", anyEmail: "without an email", mobile: "without a mobile", dnc: "whose mobile is flagged do-not-call", phone: "without a phone number", error: "that couldn't be revealed" };
+const LO_WHO_KEYS = ["crm", "company", "size", "industry"];
 const loSkipText = (s) =>
   Object.entries(s || {})
     .filter(([, n]) => n > 0)
@@ -20980,7 +21246,7 @@ function loNewJob(spec) {
     label: clip(String(s.label || "").trim(), 80),
     count,
     list: String(s.list || s.lookalike?.list || "").trim().slice(0, 80),
-    spec: { filters: s.filters || {}, require: s.require || null, lookalike: s.lookalike || null, maxPerCompany: s.maxPerCompany ?? null },
+    spec: { filters: s.filters || {}, require: s.require || null, lookalike: s.lookalike || null, maxPerCompany: s.maxPerCompany ?? null, asked: s.asked?.headcount ? { headcount: s.asked.headcount } : null },
     require: loRequire(s.require),
     maxPerCompany: mpc >= 1 && mpc <= 10 ? mpc : 0,
     filters: null,
@@ -20992,7 +21258,7 @@ function loNewJob(spec) {
     walk: null,
     exhausted: false,
     skipped: {},
-    skippedWho: { crm: [], company: [] },
+    skippedWho: Object.fromEntries(LO_WHO_KEYS.map((k) => [k, []])),
     checked: 0,
     revealed: 0,
     records: 0,
@@ -21003,28 +21269,33 @@ function loNewJob(spec) {
     startedAt: Date.now(),
   };
 }
-const loSnapshot = (j) => ({ ...j, leads: [...j.leads], seen: [...j.seen], buffer: [...j.buffer], skipped: { ...j.skipped }, skippedWho: { crm: [...(j.skippedWho?.crm || [])], company: [...(j.skippedWho?.company || [])] }, notes: [...(j.notes || [])], walk: j.walk ? { ...j.walk } : null });
+const loSnapshot = (j) => ({ ...j, leads: [...j.leads], seen: [...j.seen], buffer: [...j.buffer], skipped: { ...j.skipped }, skippedWho: Object.fromEntries(LO_WHO_KEYS.map((k) => [k, [...(j.skippedWho?.[k] || [])]])), notes: [...(j.notes || [])], walk: j.walk ? { ...j.walk } : null });
 function loSkip(job, s) {
   const k = s.why;
   job.skipped[k] = (job.skipped[k] || 0) + 1;
-  if (s.who && job.skippedWho[k] && job.skippedWho[k].length < 12) job.skippedWho[k].push(s.who);
+  if (s.who && job.skippedWho?.[k] && job.skippedWho[k].length < 12) job.skippedWho[k].push(s.who);
 }
-function loPrecheck(l, idx, req) {
+function loPrecheck(l, idx, req, f) {
   const m = crmMatch(idx, l);
   if (m.person) return { why: "crm", who: m.person.label };
   const b = loBlocked(m.company);
   if (b) return { why: "company", who: `${m.company.company} (${b})` };
+  /* the headcount and industry searched, on this person's matching job */
+  const fit = loFit(l, f);
+  if (fit) return fit;
   /* what the search row already says — no record spent finding out */
   if (req.verifiedEmail && (l.hasEmail === false || (l.emailFlag && l.emailFlag !== "verified"))) return { why: "email" };
   if (req.email && l.hasEmail === false) return { why: "anyEmail" };
   if ((req.mobile || req.phone) && l.hasPhone === false) return { why: req.mobile ? "mobile" : "phone" };
   return null;
 }
-function loPostcheck(l, idx, req) {
+function loPostcheck(l, idx, req, f) {
   /* the revealed email and mobile can show someone already in Flight Deck
      under another name or company */
   const m = crmMatch(idx, l);
   if (m.person) return { why: "crm", who: m.person.label };
+  const fit = loFit(l, f);
+  if (fit) return fit;
   if (req.verifiedEmail && !(l.email && l.emailStatus === "verified" && l.emailType !== "work_other")) return { why: "email" };
   if (req.email && !l.email) return { why: "anyEmail" };
   if (req.mobile && !l.mobile) return { why: l.mobileDnc ? "dnc" : "mobile" };
@@ -21094,7 +21365,7 @@ async function loRunJob(job, { state, call = loCall, signal, onProgress = () => 
         const used = meta.credits != null && Number.isFinite(+meta.credits) ? +meta.credits : rows.length;
         spent += used;
         job.records += used;
-        job.buffer.push(...rows.map(loLead).filter((l) => l.personId && !seen.has(l.personId)));
+        job.buffer.push(...rows.map((r) => loLead(r, job.filters)).filter((l) => l.personId && !seen.has(l.personId)));
         job.walk.cursor = meta.nextCursor || null;
         if (!job.walk.cursor || !rows.length) {
           job.walk = null;
@@ -21111,7 +21382,7 @@ async function loRunJob(job, { state, call = loCall, signal, onProgress = () => 
         seen.add(l.personId);
         job.seen.push(l.personId);
         job.checked += 1;
-        let why = loPrecheck(l, idx, req);
+        let why = loPrecheck(l, idx, req, job.filters);
         if (!why && job.maxPerCompany && (perCo.get(loCoKey(l)) || 0) + batch.filter((b) => loCoKey(b) === loCoKey(l)).length >= job.maxPerCompany) why = { why: "perCompany" };
         if (!why && keysOf(l).some((k) => taken.has(k))) why = { why: "dupe" };
         if (why) loSkip(job, why);
@@ -21132,8 +21403,8 @@ async function loRunJob(job, { state, call = loCall, signal, onProgress = () => 
         spent += 1;
         job.revealed += 1;
         job.records += 1;
-        const full = loMerge(l, loLead(p || {}));
-        let why = loPostcheck(full, idx, req);
+        const full = loMerge(l, loLead(p || {}, job.filters));
+        let why = loPostcheck(full, idx, req, job.filters);
         if (!why && keysOf(full).some((k) => taken.has(k))) why = { why: "dupe" };
         if (why) loSkip(job, why);
         else if (need() > 0) {
@@ -21186,10 +21457,10 @@ function loJobText(job) {
   }
 }
 /* "add them" from the chat: the people from the latest results, as one change to approve */
+const loAddFromJob = (job, list) => ({ type: "import_leads", leads: (job.leads || []).map((l) => ({ ...l, contactId: uid(), accountId: uid() })), list: String(list || job.list || "").trim(), source: job.label || "" });
 function loAddAction(msgs, list) {
   const m = [...(msgs || [])].reverse().find((x) => x.kind === "leadocean" && x.lo?.leads?.length);
-  if (!m) return null;
-  return { type: "import_leads", leads: m.lo.leads.map((l) => ({ ...l, contactId: uid(), accountId: uid() })), list: String(list || m.lo.list || "").trim(), source: m.lo.label || "" };
+  return m ? loAddFromJob(m.lo, list) : null;
 }
 
 /* ---- adding them to the CRM ----
@@ -21199,7 +21470,8 @@ function loAddAction(msgs, list) {
    the same records — and the results card can link to them. */
 function loAccountFrom(l, id) {
   const bits = [l.employees ? `${l.employees.toLocaleString()} staff` : "", l.companyLinkedin || ""].filter(Boolean);
-  return { id, company: l.company, website: l.domain || "", industry: l.industry || "", status: "", notes: bits.length ? `${today()}: From LeadOcean — ${bits.join(" · ")}` : "", contacts: [], listIds: [], ...(l.employees ? { employees: l.employees } : {}) };
+  /* the headcount shows in the account's own Headcount field too */
+  return { id, company: l.company, website: l.domain || "", industry: l.industry || "", headcount: l.employees ? String(l.employees) : "", status: "", notes: bits.length ? `${today()}: From LeadOcean — ${bits.join(" · ")}` : "", contacts: [], listIds: [], ...(l.employees ? { employees: l.employees } : {}) };
 }
 function loContactFrom(l, id) {
   const tz = loTzFor(l);
@@ -21274,23 +21546,25 @@ const loCsvRow = (l) => ({ Name: l.name, Title: l.title, Company: l.company, Web
 const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CRM yet:
 {"type":"leadocean_search","count":30,"label":"short heading, e.g. eCommerce founders in Melbourne","filters":{…},"require":{"verifiedEmail":true,"mobile":true},"lookalike":{"list":"<list name>"},"list":"<list to add them to>","maxPerCompany":1}
 - Use it for "find/get me N <type> leads", "new leads", "more leads like my <list / company / tag>", "search LeadOcean" — while LeadOcean is on, these mean NEW people, not segment_search. For people already in the CRM ("my …", "in my CRM", "who do I have…") use find / segment_search as usual. If you can't tell which the user means, ask one short question and propose nothing.
-- count: EXACTLY the number the user asked for (default 25, at most ${LO_MAX}). The app keeps going until exactly that many pass every check, or tells the user how many it found and offers to load more. Don't promise numbers — say you're searching.
+- count: EXACTLY the number of people the user asked for (default 25, at most ${LO_MAX}). "N companies with M decision makers each" → count N×M and maxPerCompany M ("1 company with 1 decision maker" → count 1, maxPerCompany 1). The app keeps going until exactly that many pass every check, or tells the user how many it found and offers to load more. Don't promise numbers — say you're searching.
 - require — what every lead must have, from the user's words: verifiedEmail (an email LeadOcean marks verified), mobile (a number LeadOcean labels mobile), email (any email), phone (any number). If the user doesn't say, {"verifiedEmail":true}.
-- filters (all optional; every one given must match; lists of strings):
+- filters (all optional; every one given must match; lists of strings). Use the user's own numbers and words exactly — never round a number to a nearby bracket or swap in something broader:
   title ["founder","marketing manager"] (title words; "[Exact Title]" in brackets for an exact match) · excludeTitle
-  seniority: owner, founder, c_suite, partner, vp, head, director, manager, senior, entry
+  seniority: owner, founder, c_suite, partner, vp, head, director, manager, senior, entry · decisionMaker: true for "decision maker(s)"
   jobFunction: "Advertising & Marketing", "Sales & Business Development", "Information Technology", "Finance & Accounting", "Operations", "Human Resources", "Engineering", "General Business & Management", "Customer/Client Service"
-  industry — LeadOcean's own names only, e.g. "Retail", "Online and Mail Order Retail", "Software Development", "IT Services and IT Consulting", "Marketing Services", "Advertising Services", "Business Consulting and Services", "Professional Training and Coaching", "Wellness and Fitness Services", "Real Estate", "Construction", "Accounting", "Law Practice", "Financial Services", "Hospitals and Health Care", "Dentists", "Restaurants", "Staffing and Recruiting", "Retail Apparel and Fashion"
-  companyKeywords ["ecommerce","shopify","online store"] — what the company does, in its own words: the way to ask for any TYPE of business that isn't one of those industry names. Several values OR together.
-  country (where the person is) / hqCountry (where the company is based): ISO codes ["AU","US","GB","NZ","CA","PH","SG"]
-  state / hqState ["VIC","NSW","California"] · city / hqCity ["Melbourne"]
-  employeeRange: "1-10","11-50","51-200","201-500","501-1000","1001-5000","5001-10000","10001+"
-  decisionMaker: true · keywords (words in their own profile) · companyName · domain / excludeDomain ["acme.com"] · minMonthsInRole / maxMonthsInRole
+  HEADCOUNT — minEmployees / maxEmployees, the user's exact numbers: "10-15 staff" or "the headcount should be 10-15" → "minEmployees":10,"maxEmployees":15 · "under 20 employees" → "maxEmployees":19 · "50+" → "minEmployees":50. employeeRange ("1-10","11-50","51-200","201-500","501-1000","1001-5000","5001-10000","10001+") only when the user names one of those brackets or gives no number ("small businesses" → ["1-10","11-50"]). Never both.
+  A TYPE OF COMPANY (MSP, cybersecurity firm, marketing agency, SaaS, law firm, dental clinic…) — set BOTH:
+    industry: the closest of LeadOcean's own industry names — MSP / IT support / cybersecurity → "IT Services and IT Consulting", "Information Technology and Services", "Computer and Network Security"; marketing agency → "Marketing Services", "Advertising Services"; SaaS → "Software Development"; online stores → "Retail", "Online and Mail Order Retail"; others: "Business Consulting and Services", "Professional Training and Coaching", "Wellness and Fitness Services", "Real Estate", "Construction", "Accounting", "Law Practice", "Financial Services", "Hospitals and Health Care", "Dentists", "Restaurants", "Staffing and Recruiting", "Retail Apparel and Fashion"
+    companyKeywords: the type in the words those companies use about themselves, spelled out — ["managed service provider","managed IT services","cybersecurity"], ["ecommerce","shopify","online store"]. Several values OR together.
+    Together they stop a short word matching an unrelated company — "MSP" alone also matches "826 MSP", a Minneapolis youth-writing charity. Never put a company type in keywords: keywords is the PERSON's own profile text.
+  PLACE — a company "based in" / "from" somewhere → hqState / hqCountry / hqCity (its headquarters); people who live or work somewhere → state / country / city. When it's unclear, use the company's (hq…). Countries are ISO codes ["AU","US","GB","NZ","CA","PH","SG"]; states by name or code ["California","VIC","NSW"] — with a state add its country.
+  keywords (words in the person's own profile) · companyName · domain / excludeDomain ["acme.com"] · minMonthsInRole / maxMonthsInRole
 - lookalike — more companies like ones in the CRM: {"list":"<list name>"} | {"accountIds":["<account id>"]} | {"tag":"<tag>"} | {"industry":"<CRM industry>"}. The app reads their industries, countries, sizes and the roles of their contacts, searches for similar companies and leaves the originals out. Filters you give override what it reads.
 - list: where the leads go when the user adds them (created if it doesn't exist) — the list the user named; for a look-alike of a list, that same list; otherwise leave it out.
 - maxPerCompany: 1 when the user wants one person per company.
-- The app leaves out anyone already in Flight Deck (same LinkedIn, email, mobile, or name at the same company) and companies marked bad fit, closed or DNC, and checks each person's email verification and phone type in LeadOcean before counting them. The results show as a list with an Add button — nothing is added until the user presses it.
-- {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list".`;
+- The app leaves out anyone already in Flight Deck (same LinkedIn, email, mobile, or name at the same company) and companies marked bad fit, closed or DNC, and checks each person's headcount, industry, email verification and phone type in LeadOcean before counting them. The results show as a list with an Add button — nothing is added until the user presses it.
+- Each search shows [LeadOcean filters used: …] in the conversation. For a follow-up ("same but in Texas", "5 more", "bigger companies"), start from those filters and change only what the user changed.
+- {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.`;
 const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. If the user asks for NEW leads from outside the CRM (LeadOcean), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
 
 /* Pulls the JSON object out of a reply. Models wrap it in prose or fences
@@ -22583,8 +22857,12 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     } finally {
       loJobRef.current = null;
     }
+    /* "find and add" in one message: who it found, as one change to approve */
+    const offer = job.offerAdd && !job.offered && job.leads.length > 0 && ["done", "short", "exhausted"].includes(job.status);
+    if (offer) job.offered = true;
     loCommit(job);
     notify(job.status === "error" ? "error" : "done", loJobText(job).replace(/^🌊 /, "LeadOcean: "));
+    if (offer) push(null, { role: "assistant", text: `Ready to add ${job.leads.length === 1 ? job.leads[0].name || "them" : `these ${job.leads.length} people`} to Flight Deck${job.list ? ` (${job.list})` : ""} — approve below, or pick who on the card above.`, actions: [loAddFromJob(job, job.list)], at: Date.now() });
   };
   /* Load more / Retry / Find more on a results card */
   const loMore = (jobId, extra = 0) =>
@@ -23033,7 +23311,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         async () => {
           const convo = history
             .slice(-10)
-            .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.error ? "(failed request)" : m.text}${m.kind === "found" ? ` [find criteria ${JSON.stringify(m.criteria)} — reuse them for tag_where / add_to_run_where]` : ""}${m.actions?.length ? ` [proposed ${m.actions.length} actions${m.applied ? `, ${m.applied} applied` : ", not applied"}]` : ""}`)
+            .map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.error ? "(failed request)" : m.text}${m.kind === "found" ? ` [find criteria ${JSON.stringify(m.criteria)} — reuse them for tag_where / add_to_run_where]` : ""}${m.kind === "leadocean" && m.lo?.filters ? ` [LeadOcean filters used: ${loFiltersForModel(m.lo)}]` : ""}${m.actions?.length ? ` [proposed ${m.actions.length} actions${m.applied ? `, ${m.applied} applied` : ", not applied"}]` : ""}`)
             .join("\n");
           const raw = await callAI({
             ...ai,
@@ -23076,8 +23354,11 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       const lastFresh = (out.matches || []).filter((id) => !shownIds.has(id) && locateRecord(stateRef.current, id));
       lastFresh.forEach((id) => shownIds.add(id));
       if (out.tools.length && !out.reply && !out.actions.length) out = { ...out, reply: shownIds.size ? `That's what I could confirm — ${shownIds.size} so far.` : "I looked through the records but couldn't settle on an answer — try asking more specifically." };
-      /* "add them": the people from the latest LeadOcean results, as one change to approve */
-      if (out.loAdd) {
+      /* "add them": the people from the latest LeadOcean results, as one change
+         to approve. Asked for in the same message as a search, it's for the
+         people that search finds — offered once it has run. */
+      const findAndAdd = !!(out.loAdd && out.leadocean);
+      if (out.loAdd && !findAndAdd) {
         const add = loAddAction(msgsRef.current, out.loAdd.list);
         out = add ? { ...out, actions: [...out.actions, add] } : { ...out, reply: `${out.reply ? `${out.reply}\n\n` : ""}There are no LeadOcean results in this chat to add yet.` };
       }
@@ -23102,7 +23383,15 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       if (out.segment) await runSegment(out.segment);
       if (out.research) await runResearch({ focus: out.research.focus || history[history.length - 1]?.text, mode: out.research.mode, question: out.research.question, then: out.research.then, scope: out.research.scope || {} });
       if (out.drafts) await setupDrafts(out.drafts);
-      if (out.leadocean) await runLeadOcean(loNewJob(out.leadocean));
+      if (out.leadocean) {
+        /* the size the user spelled out goes with the search, exactly */
+        const spec = { ...out.leadocean, asked: loAskedFrom(history) };
+        const addTo = findAndAdd ? String(out.loAdd.list || "").trim() : "";
+        if (addTo && !String(spec.list || "").trim()) spec.list = addTo;
+        const job = loNewJob(spec);
+        if (findAndAdd) job.offerAdd = true;
+        await runLeadOcean(job);
+      }
     } catch (e) {
       if (isAbort(e)) {
         push(history, { role: "assistant", stopped: true, text: "■ Stopped.", retry: { kind: "chat" } });
@@ -23642,7 +23931,8 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
   const need = loRequireText(job.require);
   const terms = [need ? `each with ${need}` : "", job.maxPerCompany ? `at most ${job.maxPerCompany} per company` : "", ...(job.notes || [])].filter(Boolean);
   const facts = [job.total != null ? `${job.total.toLocaleString()} match in LeadOcean` : "", job.checked ? `${job.checked} checked` : "", job.records ? `${job.records} ${job.records === 1 ? "record" : "records"} used` : ""].filter(Boolean);
-  const who = [...(job.skippedWho?.crm || []).map((x) => `already in Flight Deck: ${x}`), ...(job.skippedWho?.company || []).map((x) => `ruled-out company: ${x}`)];
+  const who = [...(job.skippedWho?.crm || []).map((x) => `already in Flight Deck: ${x}`), ...(job.skippedWho?.company || []).map((x) => `ruled-out company: ${x}`), ...(job.skippedWho?.size || []).map((x) => `outside the headcount: ${x}`), ...(job.skippedWho?.industry || []).map((x) => `other industry: ${x}`)];
+  const searched = loFilterText(job.filters);
   const toggle = (id) =>
     setOff((s0) => {
       const s1 = new Set(s0);
@@ -23663,6 +23953,12 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
         LEADOCEAN · {leads.length} OF {job.count}
         {job.label ? ` · ${job.label.toUpperCase()}` : ""}
       </div>
+      {searched && (
+        <div data-lo-searched title={loFilterText(job.filters, { all: true })} style={{ fontSize: 11, color: C.ink, lineHeight: 1.45 }}>
+          <span style={{ color: C.muted }}>Searched: </span>
+          {searched}
+        </div>
+      )}
       {terms.length > 0 && <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>{terms.join(" · ")}</div>}
       {facts.length > 0 && (
         <div title={who.join("\n") || undefined} style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>
