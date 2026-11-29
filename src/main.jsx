@@ -1826,7 +1826,9 @@ function cadenceDueAfter(def, i, doneDate) {
 function startCadence(c, key, { firstCallAt = "", firstCallId = "", acc = null, due = "" } = {}) {
   const def = cadenceDef(key);
   if (!def) return c;
-  const start = firstCallAt ? firstCallAt.slice(0, 10) : today();
+  /* the day the call was made where you are — a call before 8am in Manila
+     is still today, not yesterday in UTC */
+  const start = firstCallAt ? stampDay(firstCallAt) : today();
   /* already made the first call: step 1 is next */
   const step = firstCallAt ? 1 : 0;
   const nextDue = due || (firstCallAt ? cadenceDueAfter(def, 0, start) : today());
@@ -5459,6 +5461,94 @@ function CopyButton({ text, title = "Copy" }) {
       style={{ background: "transparent", border: "none", cursor: "pointer", padding: 0, fontSize: 13, lineHeight: 1, color: copied ? C.green : C.muted, flexShrink: 0 }}
     >
       {copied ? "✓" : "📋"}
+    </button>
+  );
+}
+
+/* ---- the call run, one person or a card at a time ----
+   Why someone can't go in the run: tagged do-not-call (on them or their
+   company), closed, no number to dial, or no longer a live contact. Blank
+   means they can. The same rules the assistant's add_to_run follows. */
+const runBlock = (c, acc) => (!c || c.archivedAt || c.tombstoned ? "gone" : isDnc(c, acc) ? "dnc" : c.status === "closed" ? "closed" : !hasPhone(c) ? "nonumber" : "");
+/* who on a card could go in the run, from the live CRM: the ones to add (in
+   the card's order), and why the rest can't — so a bulk add says plainly
+   what it left out instead of a number that doesn't match the list */
+function runAddPlan(st, ids) {
+  const inRun = new Set(st?.callSession || []);
+  const out = { add: [], inRun: 0, nonumber: 0, closed: 0, dnc: [], leads: 0 };
+  const seen = new Set();
+  for (const id of ids || []) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const r = locateRecord(st, id);
+    if (!r || r.kind === "account") continue;
+    if (r.kind === "lead") {
+      out.leads++;
+      continue;
+    }
+    if (inRun.has(r.c.id)) {
+      out.inRun++;
+      continue;
+    }
+    const why = runBlock(r.c, r.acc);
+    if (why === "dnc") out.dnc.push(r.c.name || "Unnamed");
+    else if (why === "closed" || why === "nonumber") out[why]++;
+    else if (!why) out.add.push(r.c.id);
+  }
+  return out;
+}
+const RUN_LABELS = { sm: ["☎ +run", "✓ in run"], touch: ["☎ Add to run", "✓ In run"], md: ["☎ Add to call run", "✓ In the call run"], lg: ["☎ Add to call run", "✓ In the call run"] };
+/* One person in or out of the run from wherever they're listed. Nothing
+   shows for someone you couldn't dial; a DNC tag says why. It keeps its
+   taps to itself, so the row or card it sits on doesn't open as well —
+   including a swipe row on a phone, which acts on the touch, not the click. */
+function RunToggle({ contact, account, inRun, onToggle, size = "sm", style }) {
+  const c = contact;
+  if (!c || !onToggle) return null;
+  const block = runBlock(c, account);
+  const stop = (e) => e.stopPropagation();
+  if (!inRun && block) {
+    if (block !== "dnc") return null;
+    /* just a label: a tap on it opens the row like the rest of it, which is
+       where the tag comes off */
+    return (
+      <span data-run-dnc={c.id} title="Tagged do-not-call — never added to the call run. Remove the DNC tag to call them." style={{ fontFamily: mono, fontSize: size === "sm" ? 9 : 10, fontWeight: 700, color: C.red, whiteSpace: "nowrap", flexShrink: 0, ...style }}>
+        ⛔ DNC
+      </span>
+    );
+  }
+  const [add, added] = RUN_LABELS[size] || RUN_LABELS.sm;
+  const big = size === "lg";
+  return (
+    <button
+      type="button"
+      data-run-toggle={c.id}
+      data-in-run={inRun ? "yes" : "no"}
+      aria-pressed={!!inRun}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle(c.id);
+      }}
+      onTouchStart={stop}
+      onTouchEnd={stop}
+      title={inRun ? "In the call run — tap to take them out" : `Add ${c.name || "them"} to the call run`}
+      style={{
+        background: inRun ? "rgba(74,222,128,0.12)" : "transparent",
+        border: `1px solid ${C.green}`,
+        color: C.green,
+        borderRadius: big ? 10 : 8,
+        fontFamily: big ? sans : mono,
+        fontSize: big ? 12 : size === "sm" ? 9 : 10,
+        fontWeight: 700,
+        padding: big ? "8px 10px" : size === "sm" ? "1px 6px" : size === "touch" ? "4px 9px" : "2px 8px",
+        lineHeight: big ? undefined : size === "sm" ? "14px" : undefined,
+        whiteSpace: "nowrap",
+        flexShrink: 0,
+        cursor: "pointer",
+        ...style,
+      }}
+    >
+      {inRun ? added : add}
     </button>
   );
 }
@@ -11285,6 +11375,8 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
     const { allContacts, accFilterGroups, tagCounts, allTags, personFilters, accFilters } = accountFilterData();
     /* the list picker narrows whatever filter is on — "hot leads in my SaaS list" */
     const activeList = (state.accountLists || []).find((l) => l.id === accList) || null;
+    /* who's in the call run, for the ☎ button on each contact */
+    const runIds = new Set(state.callSession || []);
     const inChosenList = (acc) => (!accList ? true : accList === "none" ? !(acc.listIds || []).some((id) => (state.accountLists || []).some((l) => l.id === id)) : (acc.listIds || []).includes(accList));
     const shownAccounts = accounts
       .filter(inChosenList)
@@ -11828,6 +11920,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                       >
                         {(c.touchpoints || []).length > 0 ? `💬 ${c.touchpoints.length}` : "+ add a touch point"}
                       </button>
+                      <RunToggle contact={c} account={acc} inRun={runIds.has(c.id)} onToggle={toggleContactRun} size={isDesktop ? "md" : "touch"} style={{ marginLeft: "auto" }} />
                     </div>
                   </div>
                 );
@@ -11957,6 +12050,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                                 🔗
                               </a>
                             )}
+                            <RunToggle contact={c} account={acc} inRun={runIds.has(c.id)} onToggle={toggleContactRun} size="sm" style={{ marginLeft: "auto" }} />
                           </div>
                         ))}
                         {outreachedCount > 0 && (
@@ -12059,6 +12153,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                           💬 {c.touchpoints.length}
                         </button>
                       )}
+                      <RunToggle contact={c} account={acc} inRun={runIds.has(c.id)} onToggle={toggleContactRun} size="touch" style={{ marginLeft: "auto" }} />
                     </div>
                   ))}
                   <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
@@ -13176,6 +13271,27 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       const add = contactIds.filter((id) => dialable.has(id) && !cur.includes(id));
       return withCallRun(st, [...cur, ...add]);
     }, label);
+  /* One person in or out of the run, from wherever they're shown — the
+     Accounts rows and cards, the account editor, a contact's card. A new
+     pick goes to the end, the same as picking in the queue. */
+  const toggleContactRun = (contactId) => {
+    const r = locateRecord(state, contactId);
+    if (!r || r.kind !== "contact") return;
+    const name = r.c.name || "They";
+    if ((state.callSession || []).includes(contactId)) {
+      mutate((st) => withCallRun(st, (st.callSession || []).filter((x) => x !== contactId)), `${name} taken out of the call run`);
+      return;
+    }
+    const why = runBlock(r.c, r.acc);
+    if (why) return flash(why === "dnc" ? `${name} is tagged DNC — not added to the call run` : why === "closed" ? `${name} is closed — not added to the call run` : why === "nonumber" ? `No number to dial for ${name}` : "That contact isn't in Accounts any more");
+    const n = runOrder(state).length + 1;
+    mutate((st) => {
+      const cur = st.callSession || [];
+      const now = locateRecord(st, contactId);
+      if (cur.includes(contactId) || now?.kind !== "contact" || runBlock(now.c, now.acc)) return st;
+      return withCallRun(st, [...cur, contactId]);
+    }, `☎ ${name} added to the call run · ${n} in it`);
+  };
   const newAccountList = (name, industry) => {
     let made = null;
     mutate((st) => {
@@ -14635,7 +14751,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           canUndo={undoCount > 0}
           onUndo={undo}
           onClose={() => setAgentOpen(false)}
-          onApply={(actions) => {
+          onApply={(actions, msg) => {
             /* counted against the state as it is now, so the number shown is
                what actually went through */
             const n = applyAgentActions(state, actions).applied;
@@ -14647,7 +14763,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 next = reconcileAccountApplications(next, id, (st.accounts || []).find((a) => a.id === id)?.contacts || []);
               });
               return next;
-            }, `Assistant: ${n} ${n === 1 ? "change" : "changes"} applied`);
+            }, n && msg ? msg : `Assistant: ${n} ${n === 1 ? "change" : "changes"} applied`);
             return n;
           }}
         />
@@ -14695,6 +14811,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
              person from the call run — otherwise the run only empties when you
              happen to log from the queue */
           onCallLogged={dropFromCallSession}
+          callSession={state.callSession}
+          onRunToggle={toggleContactRun}
           onImportBackup={importBackupFile}
           onDeleteSnapshot={(d) => deleteSnapshot(d)}
           syncKey={syncKeyRef.current}
@@ -14808,6 +14926,14 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           contact={contactCard.contact}
           company={contactCard.company}
           accountId={contactCard.accountId}
+          /* the run button reads the person as they are now, not as they
+             were when the card opened */
+          runRec={(() => {
+            const r = locateRecord(state, contactCard.contact?.id);
+            return r?.kind === "contact" ? r : null;
+          })()}
+          inRun={(state.callSession || []).includes(contactCard.contact?.id)}
+          onRunToggle={toggleContactRun}
           onClose={() => setContactCard(null)}
           onOpenAccount={(id) => {
             const acc = (state.accounts || []).find((a) => a.id === id);
@@ -15114,7 +15240,7 @@ function VersionHistory({ syncKey, onRestore }) {
   );
 }
 
-function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCsvRows, onOpenApplication, onCopyDraft, isDesktop, snapshots, onRestoreSnapshot, onExportSnapshot, onDeleteSnapshot, onExportCurrent, onImportBackup, onCallLogged, syncKey, onRestoreVersion }) {
+function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCsvRows, onOpenApplication, onCopyDraft, isDesktop, snapshots, onRestoreSnapshot, onExportSnapshot, onDeleteSnapshot, onExportCurrent, onImportBackup, onCallLogged, syncKey, onRestoreVersion, callSession, onRunToggle }) {
   const { kind, entry } = modal;
   const [f, setF] = useState(() => {
     if (kind === "application") {
@@ -17483,6 +17609,28 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                       style={inputStyle}
                     />
                   </div>
+                  {/* the run works from what's saved: a number typed here
+                      can be dialled from the run once the account is saved */}
+                  {onRunToggle &&
+                    (() => {
+                      const saved = (entry?.contacts || []).find((x) => x.id === c.id);
+                      const inRun = (callSession || []).includes(c.id);
+                      const draftOk = hasPhone(c) && c.status !== "closed";
+                      const block = saved ? runBlock(saved, entry) : "new";
+                      if (saved && (inRun || (draftOk && (block === "" || block === "dnc"))))
+                        return (
+                          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
+                            <RunToggle contact={saved} account={entry} inRun={inRun} onToggle={onRunToggle} size="md" />
+                          </div>
+                        );
+                      if (draftOk && ["new", "nonumber", "closed"].includes(block))
+                        return (
+                          <div data-run-save-first style={{ fontSize: 11, color: C.muted, textAlign: "right", marginBottom: 6 }}>
+                            ☎ Save, then you can add them to the call run
+                          </div>
+                        );
+                      return null;
+                    })()}
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
                     <input
                       value={c.email}
@@ -21452,21 +21600,118 @@ const loSkipText = (s) =>
     .map(([k, n]) => `${n} ${LO_SKIP_WORDS[k] || k}`)
     .join(", ");
 const loGuessRate = (q) => (q.mobile ? 0.45 : 0.8) * (q.verifiedEmail ? 0.95 : 1);
+/* ---- looking up particular people ----
+   A LinkedIn profile link or a work email names one person, so they're
+   looked up directly — one record each — instead of searched for by
+   filters, which can't name a person. Links shared from the LinkedIn app
+   carry tracking (?utm_…) and come in other spellings; they're all read as
+   the same profile. */
+const LO_LOOKUP_MAX = 25;
+function loProfileUrl(v) {
+  const m = String(v || "").match(/linkedin\.com\/in\/([^/?#\s<>"')\]]+)/i);
+  if (!m) return "";
+  const slug = m[1].replace(/[.,;:!]+$/, "").trim().toLowerCase();
+  return slug ? `https://www.linkedin.com/in/${slug}` : "";
+}
+const loEmailOf = (v) => {
+  const m = String(v || "")
+    .trim()
+    .match(/^[^\s@<>()"',;]+@[^\s@<>()"',;]+\.[a-z]{2,}$/i);
+  return m ? m[0].toLowerCase() : "";
+};
+function loPeopleSpec(list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : list == null ? [] : [list]) {
+    const s = typeof raw === "string" ? raw : raw?.linkedin || raw?.linkedin_url || raw?.url || raw?.email || "";
+    const li = loProfileUrl(s);
+    const em = li ? "" : loEmailOf(s);
+    const key = li || em;
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(li ? { key, linkedin: li, label: li.replace(/^https:\/\/www\./, "") } : { key, email: em, label: em });
+    if (out.length >= LO_LOOKUP_MAX) break;
+  }
+  return out;
+}
+/* the profile links and emails in something the user typed */
+const loPeopleIn = (text) => loPeopleSpec(String(text || "").match(/(?:https?:\/\/)?(?:[a-z]{2,3}\.)?linkedin\.com\/in\/[^\s<>"')\]]+|[^\s@<>()"',;:]+@[^\s@<>()"',;:]+\.[a-z]{2,}/gi) || []);
+async function loRunLookup(job, { call, signal, tell }) {
+  const aborted = () => !!signal?.aborted;
+  job.looked = job.looked || [];
+  job.notFound = job.notFound || [];
+  try {
+    const todo = (job.people || []).filter((p) => !job.looked.includes(p.key));
+    let failed = null;
+    for (let i = 0; i < todo.length && !aborted(); i += LO_PARALLEL) {
+      const got = await Promise.all(
+        todo.slice(i, i + LO_PARALLEL).map((p) =>
+          call("/v1/people/enrich", { ...(p.linkedin ? { linkedin_url: p.linkedin } : { email: p.email }), reveal_email: true }, { signal }).then(
+            (r) => ({ p, person: loPersonOf(r) }),
+            (e) => ({ p, e })
+          )
+        )
+      );
+      let fatal = null;
+      for (const { p, person, e } of got) {
+        if (e) {
+          if (isAbort(e) || [401, 402, 403, 429].includes(e.status)) fatal = fatal || e;
+          else if (e.status === 404) {
+            job.looked.push(p.key);
+            job.notFound.push(p.label);
+          } else failed = e; /* left to look up again */
+          continue;
+        }
+        job.looked.push(p.key);
+        job.records += 1;
+        job.revealed += 1;
+        job.checked += 1;
+        const l = loLead(person || {});
+        if (!l.name) {
+          job.notFound.push(p.label);
+          continue;
+        }
+        /* someone already in Flight Deck still shows — marked as such on the card */
+        if (!job.leads.some((x) => (x.groupId && x.groupId === l.groupId) || (x.personId && x.personId === l.personId))) job.leads.push(loKeep(l));
+      }
+      tell();
+      if (fatal) throw fatal;
+    }
+    if (failed && !aborted()) throw failed;
+    job.status = aborted() ? "stopped" : !job.leads.length ? "exhausted" : job.notFound.length ? "short" : "done";
+  } catch (e) {
+    if (isAbort(e) || aborted()) job.status = "stopped";
+    else {
+      job.status = "error";
+      job.error = e.message || "The LeadOcean lookup failed.";
+      job.errorCode = e.code || (e.status ? String(e.status) : "");
+    }
+  }
+  job.finishedAt = Date.now();
+  tell();
+  return job;
+}
 function loNewJob(spec) {
   const s = spec && typeof spec === "object" ? spec : {};
+  const people = loPeopleSpec(s.people);
+  const lookup = people.length > 0;
   const asked = Math.round(+s.count);
-  const count = Math.max(1, Math.min(LO_MAX, asked || 25));
+  const count = lookup ? people.length : Math.max(1, Math.min(LO_MAX, asked || 25));
   const mpc = Math.round(+s.maxPerCompany);
   return {
     id: uid(),
-    label: clip(String(s.label || "").trim(), 80),
+    kind: lookup ? "lookup" : "search",
+    people,
+    looked: [],
+    notFound: [],
+    label: clip(String(s.label || "").trim(), 80) || (lookup ? (people.length === 1 ? people[0].label : `${people.length} people`) : ""),
     count,
     list: String(s.list || s.lookalike?.list || "").trim().slice(0, 80),
     spec: { filters: s.filters || {}, require: s.require || null, lookalike: s.lookalike || null, maxPerCompany: s.maxPerCompany ?? null, asked: s.asked?.headcount ? { headcount: s.asked.headcount } : null },
     require: loRequire(s.require),
     maxPerCompany: mpc >= 1 && mpc <= 10 ? mpc : 0,
     filters: null,
-    notes: asked > LO_MAX ? [`${LO_MAX} is the most one search pulls — ask again for more`] : [],
+    notes: !lookup && asked > LO_MAX ? [`${LO_MAX} is the most one search pulls — ask again for more`] : [],
     dropped: [],
     leads: [],
     seen: [],
@@ -21485,7 +21730,7 @@ function loNewJob(spec) {
     startedAt: Date.now(),
   };
 }
-const loSnapshot = (j) => ({ ...j, leads: [...j.leads], seen: [...j.seen], buffer: [...j.buffer], skipped: { ...j.skipped }, skippedWho: Object.fromEntries(LO_WHO_KEYS.map((k) => [k, [...(j.skippedWho?.[k] || [])]])), notes: [...(j.notes || [])], walk: j.walk ? { ...j.walk } : null });
+const loSnapshot = (j) => ({ ...j, leads: [...j.leads], seen: [...j.seen], buffer: [...j.buffer], looked: [...(j.looked || [])], notFound: [...(j.notFound || [])], skipped: { ...j.skipped }, skippedWho: Object.fromEntries(LO_WHO_KEYS.map((k) => [k, [...(j.skippedWho?.[k] || [])]])), notes: [...(j.notes || [])], walk: j.walk ? { ...j.walk } : null });
 function loSkip(job, s) {
   const k = s.why;
   job.skipped[k] = (job.skipped[k] || 0) + 1;
@@ -21525,6 +21770,7 @@ async function loRunJob(job, { state, call = loCall, signal, onProgress = () => 
   job.error = "";
   job.errorCode = "";
   job.runs = (job.runs || 0) + 1;
+  if (job.kind === "lookup") return loRunLookup(job, { call, signal, tell });
   try {
     if (!job.filters) {
       const prep = await loPrepare(job.spec || {}, state, { call, signal });
@@ -21645,7 +21891,38 @@ async function loRunJob(job, { state, call = loCall, signal, onProgress = () => 
   return job;
 }
 /* the line the chat shows — and what the assistant reads back later */
+function loLookupText(job) {
+  const n = (job.leads || []).length;
+  const total = (job.people || []).length;
+  const one = total === 1;
+  const who = (job.leads || [])
+    .slice(0, 3)
+    .map((l) => `${l.name}${l.title || l.company ? ` (${[l.title, l.company].filter(Boolean).join(", ")})` : ""}`)
+    .join("; ");
+  const more = (a, k = 3) => (a.length > k ? ` +${a.length - k} more` : "");
+  const missing = `${(job.notFound || []).slice(0, 3).join(", ")}${more(job.notFound || [])}`;
+  switch (job.status) {
+    case "new":
+    case "running":
+      return `🌊 Looking up ${one ? job.people[0].label : `${total} people`} in LeadOcean…`;
+    case "done":
+      return `🌊 Found ${one ? "them" : `all ${total}`} in LeadOcean — ${who}${more(job.leads)}.`;
+    case "short":
+      return `🌊 Found ${n} of ${total} in LeadOcean — ${who}${more(job.leads)}. Not in LeadOcean: ${missing}.`;
+    case "exhausted":
+      return `🌊 LeadOcean has no record for ${missing}. Check the link or email — or give me their name and company and I'll search for them.`;
+    case "stopped":
+      return `■ Stopped — looked up ${(job.looked || []).length} of ${total}.`;
+    case "off":
+      return `🌊 LeadOcean is switched off, so I didn't look ${one ? "them" : `these ${total}`} up. Switch it on to look ${one ? "them" : "them all"} up (one record each).`;
+    case "error":
+      return `⚠ ${job.error}${n ? ` — found ${n} of ${total} before it stopped.` : ""}`;
+    default:
+      return `🌊 ${n} of ${total} found in LeadOcean`;
+  }
+}
 function loJobText(job) {
+  if (job.kind === "lookup") return loLookupText(job);
   const n = (job.leads || []).length;
   const what = job.label || "leads";
   const need = loRequireText(job.require);
@@ -21775,13 +22052,14 @@ const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CR
     Together they stop a short word matching an unrelated company — "MSP" alone also matches "826 MSP", a Minneapolis youth-writing charity. Never put a company type in keywords: keywords is the PERSON's own profile text.
   PLACE — a company "based in" / "from" somewhere → hqState / hqCountry / hqCity (its headquarters); people who live or work somewhere → state / country / city. When it's unclear, use the company's (hq…). Countries are ISO codes ["AU","US","GB","NZ","CA","PH","SG"]; states by name or code ["California","VIC","NSW"] — with a state add its country.
   keywords (words in the person's own profile) · companyName · domain / excludeDomain ["acme.com"] · minMonthsInRole / maxMonthsInRole
+- A PARTICULAR PERSON — a LinkedIn profile link (linkedin.com/in/…, with or without ?utm_… on the end) or a work email the user gives: look them up directly with {"type":"leadocean_search","people":["https://www.linkedin.com/in/…","jane@acme.com"],"list":"<list>"} — no filters and no count; one record each, up to ${LO_LOOKUP_MAX}. Never filter-search for someone you have a link or email for: filters can't name a person. A name with no link: filters {"q":"<their name>","companyName":["<their company>"]} with count 1 (q is free text over name, headline, job title and company).
 - lookalike — more companies like ones in the CRM: {"list":"<list name>"} | {"accountIds":["<account id>"]} | {"tag":"<tag>"} | {"industry":"<CRM industry>"}. The app reads their industries, countries, sizes and the roles of their contacts, searches for similar companies and leaves the originals out. Filters you give override what it reads.
 - list: where the leads go when the user adds them (created if it doesn't exist) — the list the user named; for a look-alike of a list, that same list; otherwise leave it out.
 - maxPerCompany: 1 when the user wants one person per company.
 - The app leaves out anyone already in Flight Deck (same LinkedIn, email, mobile, or name at the same company) and companies marked bad fit, closed or DNC, and checks each person's headcount, industry, email verification and phone type in LeadOcean before counting them. The results show as a list with an Add button — nothing is added until the user presses it.
 - Each search shows [LeadOcean filters used: …] in the conversation. For a follow-up ("same but in Texas", "5 more", "bigger companies"), start from those filters and change only what the user changed.
 - {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.`;
-const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. If the user asks for NEW leads from outside the CRM (LeadOcean), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
+const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. If the user asks for NEW leads from outside the CRM (LeadOcean), or to look someone up there (a LinkedIn link, an email, a name), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
 
 /* Pulls the JSON object out of a reply. Models wrap it in prose or fences
    now and then; anything unparseable comes back as plain text with no
@@ -21801,15 +22079,15 @@ function parseAgentReply(raw) {
         const finds = all.filter((x) => x?.type === "find");
         const drafts = all.find((x) => x?.type === "draft_emails") || null;
         /* LeadOcean: a search runs only while it's switched on; "add them" becomes a change to approve */
-        const leadocean = all.find((x) => x?.type === "leadocean_search") || null;
+        const leadocean = all.find((x) => x?.type === "leadocean_search" || x?.type === "leadocean_lookup") || null;
         const loAdd = all.find((x) => x?.type === "leadocean_add") || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_add", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? "Searching LeadOcean…" : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}) };
+        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}) };
       }
     } catch (e) {
       /* fall through to plain text */
@@ -22920,6 +23198,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                     🎯 {rv.label} ({m.verdicts.length})
                   </div>
                 )}
+                {m.verdicts?.length > 0 && <RunAddBar ids={m.verdicts.map((v) => v.id)} state={state} onApply={onApply} />}
                 {(m.verdicts || []).map((v) => (
                   <div key={v.id} style={{ fontSize: 12, lineHeight: 1.45, marginBottom: 4 }}>
                     <RecordLink id={v.id} onOpen={onOpenRecord}>{recordLabel(locateRecord(state, v.id))}</RecordLink>
@@ -22941,6 +23220,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                       <div style={{ fontSize: 11, fontWeight: 800, color: TONE_COL[g.tone], marginBottom: 3 }}>
                         {g.icon} {g.label} ({vs.length})
                       </div>
+                      {g.key === "follow_up" && <RunAddBar ids={vs.map((v) => v.id)} state={state} onApply={onApply} />}
                       {vs.map((v) => (
                         <div key={v.id} style={{ fontSize: 12, lineHeight: 1.45, marginBottom: 4 }}>
                           <RecordLink id={v.id} onOpen={onOpenRecord}>{recordLabel(locateRecord(state, v.id))}</RecordLink>
@@ -23870,6 +24150,14 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       if (out.leadocean) {
         /* the size the user spelled out goes with the search, exactly */
         const spec = { ...out.leadocean, asked: loAskedFrom(history) };
+        /* profile links or emails the user pasted are particular people: looked
+           up directly when the search had nothing else to go on but who they are */
+        if (!loPeopleSpec(spec.people).length) {
+          const f = spec.filters && typeof spec.filters === "object" ? spec.filters : {};
+          const whoOnly = !spec.lookalike && Object.keys(f).every((k) => ["q", "keywords", "companyName", "title", "domain"].includes(k));
+          const pasted = loPeopleIn(history[history.length - 1]?.text);
+          if (pasted.length && whoOnly) spec.people = pasted.map((p) => p.key);
+        }
         const addTo = findAndAdd ? String(out.loAdd.list || "").trim() : "";
         if (addTo && !String(spec.list || "").trim()) spec.list = addTo;
         const job = loNewJob(spec);
@@ -24396,6 +24684,48 @@ function FoundList({ ids, state, onApply, onOpen, onDraft }) {
     </div>
   );
 }
+/* ☎ everyone on a review card you could call, into the run in one go —
+   while it's still reading too: the button counts whoever has been found so
+   far, and once they're in, offers only the ones found since. Worked out
+   from the CRM as it is now, so it also says who's in the run already and
+   why anyone couldn't go in. */
+function RunAddBar({ ids, state, onApply }) {
+  const key = (ids || []).join("|");
+  /* the card hands over a new list on every update; its contents are the key */
+  const p = useMemo(() => runAddPlan(state, ids), [key, state.accounts, state.applications, state.callSession]);
+  const notes = [p.nonumber ? `${p.nonumber} with no number` : "", p.closed ? `${p.closed} closed` : "", p.leads ? `${p.leads} ${p.leads === 1 ? "lead" : "leads"} not in Accounts` : ""].filter(Boolean);
+  if (!p.add.length && !p.inRun && !p.dnc.length && !notes.length) return null;
+  return (
+    <div data-run-bar style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", fontSize: 11, margin: "2px 0 6px" }}>
+      {p.add.length > 0 && (
+        <button
+          type="button"
+          data-run-bar-add={p.add.length}
+          onClick={() => onApply([{ type: "add_to_run", contactIds: p.add }], `☎ ${p.add.length} added to the call run`)}
+          style={{ ...AGENT_SMALL_BTN, color: C.green, borderColor: C.green, fontWeight: 700 }}
+        >
+          ☎ Add {p.add.length}
+          {p.inRun ? " more" : ""} to the call run
+        </button>
+      )}
+      {p.inRun > 0 && (
+        <span data-run-bar-in={p.inRun} style={{ color: C.green, fontWeight: 700 }}>
+          ✓ {p.inRun} in the call run
+        </span>
+      )}
+      {p.dnc.length > 0 && (
+        <span data-run-bar-dnc={p.dnc.length} title={p.dnc.join(", ")} style={{ color: C.red }}>
+          ⛔ {p.dnc.length} tagged DNC — left out
+        </span>
+      )}
+      {notes.length > 0 && (
+        <span data-run-bar-notes title={p.leads ? "The call run is for contacts in Accounts — use 🏢 Convert to Accounts on a lead to call it from the run." : undefined} style={{ color: C.muted }}>
+          {notes.join(" · ")}
+        </span>
+      )}
+    </div>
+  );
+}
 
 /* LeadOcean results in the chat: who was found, what was checked, and the
    buttons that add them. People already in Flight Deck — including the ones
@@ -24439,10 +24769,12 @@ function ReviewLiveCard({ m, state, busy, h, latest }) {
       <div role="progressbar" aria-label="Review progress" aria-valuemin={0} aria-valuemax={rv.total} aria-valuenow={read} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
         <div style={{ width: `${pct}%`, height: "100%", background: C.green, transition: "width 0.4s" }} />
       </div>
+      <div style={{ fontSize: 11, fontWeight: 800, color: C.green, marginBottom: 4 }}>
+        {only ? `🎯 ${rv.label}` : "✅ Worth following up"} ({hits.length})
+      </div>
+      {/* above the names, so it stays put while more are found */}
+      {hits.length > 0 && <RunAddBar ids={hits.map((v) => v.id)} state={state} onApply={(...a) => h.onApply(...a)} />}
       <div data-rv-hits aria-live="polite">
-        <div style={{ fontSize: 11, fontWeight: 800, color: C.green, marginBottom: 4 }}>
-          {only ? `🎯 ${rv.label}` : "✅ Worth following up"} ({hits.length})
-        </div>
         {hits.length === 0 && (
           <div style={{ fontSize: 12, color: C.muted, marginBottom: 4 }}>
             {running ? "Reading the most promising first — anyone worth following up shows here the moment they're found." : only ? `None of the ${read} read fit.` : "Nobody stood out."}
@@ -24511,9 +24843,12 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
     .map((r) => locateRecord(state, r.hit.person.id))
     .filter((x) => x?.kind === "contact" && hasPhone(x.c) && x.c.status !== "closed" && !isDnc(x.c, x.acc) && !inRun.has(x.c.id));
   const running = job.status === "running" || job.status === "new";
-  const short = Math.max(0, (job.count || 0) - leads.length);
-  const canMore = !running && short > 0 && ["short", "stopped", "error"].includes(job.status) && !["spec", "unsupported"].includes(job.errorCode);
-  const canFindMore = !running && job.status === "done" && !(job.exhausted && !(job.buffer || []).length);
+  /* a lookup of particular people: nothing more to load, only the ones not reached yet */
+  const lookup = job.kind === "lookup";
+  const toLook = lookup ? (job.people || []).filter((p) => !(job.looked || []).includes(p.key)).length : 0;
+  const short = lookup ? toLook : Math.max(0, (job.count || 0) - leads.length);
+  const canMore = !running && short > 0 && (lookup ? ["stopped", "error"] : ["short", "stopped", "error"]).includes(job.status) && !["spec", "unsupported"].includes(job.errorCode);
+  const canFindMore = !lookup && !running && job.status === "done" && !(job.exhausted && !(job.buffer || []).length);
   const small = AGENT_SMALL_BTN;
   const need = loRequireText(job.require);
   const terms = [need ? `each with ${need}` : "", job.maxPerCompany ? `at most ${job.maxPerCompany} per company` : "", ...(job.notes || [])].filter(Boolean);
@@ -24537,9 +24872,15 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
   return (
     <div data-lo-card={job.id} style={{ marginTop: 8, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 8, whiteSpace: "normal" }}>
       <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
-        LEADOCEAN · {leads.length} OF {job.count}
+        LEADOCEAN · {lookup ? "LOOKUP · " : ""}
+        {leads.length} OF {job.count}
         {job.label ? ` · ${job.label.toUpperCase()}` : ""}
       </div>
+      {lookup && (job.notFound || []).length > 0 && (
+        <div data-lo-notfound style={{ fontSize: 11, color: C.amber, lineHeight: 1.45 }}>
+          Not in LeadOcean: {job.notFound.join(", ")}
+        </div>
+      )}
       {searched && (
         <div data-lo-searched title={loFilterText(job.filters, { all: true })} style={{ fontSize: 11, color: C.ink, lineHeight: 1.45 }}>
           <span style={{ color: C.muted }}>Searched: </span>
@@ -24609,7 +24950,7 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
         {job.status === "off" && (
           <button data-lo-enable onClick={() => h.loEnableAndRun(job.id)} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
-            🌊 Switch LeadOcean on and search
+            🌊 Switch LeadOcean on and {lookup ? "look up" : "search"}
           </button>
         )}
         {fresh.length > 0 && !running && (
@@ -24638,7 +24979,7 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
         )}
         {canMore && (
           <button data-lo-more onClick={() => (loOn ? h.loMore(job.id, 0) : h.loEnableAndRun(job.id, 0))} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
-            {loOn ? (job.status === "error" ? "↻ Retry" : "▶ Load more") : "🌊 Switch on & load more"} — {short} to go
+            {loOn ? (job.status === "error" ? "↻ Retry" : lookup ? "▶ Carry on" : "▶ Load more") : lookup ? "🌊 Switch on & look up" : "🌊 Switch on & load more"} — {short} {lookup ? "to look up" : "to go"}
           </button>
         )}
         {canFindMore && (
@@ -24927,7 +25268,7 @@ const nurturePlanLine = (c) => {
 /* One person, on their own. Opening a whole account to reach one contact
    buries them among colleagues — this shows just the card for the person you
    clicked, with the actions that belong to them. */
-function ContactCardModal({ contact, company, accountId, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture }) {
+function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture }) {
   const [pickingPlan, setPickingPlan] = useState(false);
   const c = contact || {};
   const stale = liStaleDays(c);
@@ -24975,6 +25316,7 @@ function ContactCardModal({ contact, company, accountId, onClose, onOpenAccount,
       style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 60, padding: 16 }}
     >
       <div
+        data-contact-card={c.id}
         onClick={(e) => e.stopPropagation()}
         style={{ width: "100%", maxWidth: 400, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box", maxHeight: "86vh", overflowY: "auto" }}
       >
@@ -25129,6 +25471,11 @@ function ContactCardModal({ contact, company, accountId, onClose, onOpenAccount,
           );
         })()}
 
+        {onRunToggle && runRec && (inRun || ["", "dnc"].includes(runBlock(runRec.c, runRec.acc))) && (
+          <div style={{ display: "flex", marginBottom: 8 }}>
+            <RunToggle contact={runRec.c} account={runRec.acc} inRun={inRun} onToggle={onRunToggle} size="lg" style={{ flex: 1 }} />
+          </div>
+        )}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <Btn ghost onClick={() => onCall(c, accountId)} style={{ flex: "1 1 90px", padding: "8px 10px", fontSize: 12 }}>
             ☎ Log call
