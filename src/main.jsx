@@ -21863,7 +21863,7 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"temperature","id":"<contact or lead id>","value":"cold"|"warm"|"hot"|""}
 - {"type":"tag_where","criteria":{ same as find },"add":["tag"],"remove":["tag"]}   (tags everyone a find would return — use this instead of listing many ids)
 - ${FIND_DOC}
-  Use find whenever the user asks to search, look up, list or count people ("anyone with a +1 number", "who's at gmail", "contacts whose notes mention pricing"). Say what you searched for in reply; the app shows the matches.
+  Use find whenever the user asks to search, look up, list or count people ("anyone with a +1 number", "who's at gmail", "contacts whose notes mention pricing"). Say what you searched for in reply; the app shows the matches. find's noteText matches those exact words only — for what notes MEAN (a situation, a reason, an objection, however it's worded) use search_notes.
 - {"type":"create_list","name":"AU MSPs","industry":"IT services"}
 - {"type":"add_to_list","list":"<list id or exact list name>","accountIds":["<account id>"]}
 - {"type":"remove_from_list","list":"<list id or name>","accountIds":["<account id>"]}
@@ -21881,6 +21881,13 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"projection_report","show":"clients"|"jobs"|"both"}   (shows the projection as the card the Dashboard has — what one win takes, the closing rate, a month at the current pace, the target. Changes nothing.)
 - {"type":"update_projection","target":2,"by":"YYYY-MM-DD","pace":120,"rates":{"<stage id or name>":12},"stages":[ … ],"jobs":{"target":1,"by":"YYYY-MM-DD","pace":15,"rates":{"interviews":40}},"reset":true}
   SAVES the user's projection (any field optional; null puts one back to measured; "reset": true clears every target, pace and rate they set by hand). Only when the user asks to change their target, pace, rates or sales process — for a what-if, use the projection tool instead. "stages" replaces the whole sales process, top of the funnel first: [{"name":"Dials","measure":"dials"},{"name":"Connects","measure":"connects","assumed":10},{"name":"Proposals sent","measure":"tag","tag":"proposal","assumed":40}]. measure: dials, connects, called, worked, emails, liRequested, liConnected, liMessages, reached, replied, meetings, callStage (+"stage": pitch|objection|interest|booked), status (+"statuses":["discovery call",…]), tag (+"tag"), sent (+"sent": video|voicenote|content), manual (+"value": N for anything the CRM can't see). "assumed" = the % used until there's data.
+- {"type":"search_notes","question":"the user's question, in their words","idea":"the WHOLE idea, widened from their examples","groups":["🗓 In a meeting or on another call","🎤 At a conference or event","…"],"terms":["meeting","mtg","conference","…"],"concepts":["unavailable"],"scope":{ optional find criteria: who, status, lists, tags, temperature, touchedWithinDays… },"label":"short heading"}
+  READING NOTES BY MEANING — any question about what was said or written: a situation, a reason, an objection, a plan or a mood ("who was at a conference or in hospital when I called", "who's on leave", "who said they're busy until January", "who mentioned a competitor", "who pushed back on price"). The app gathers everyone whose notes touch on any part of the idea, reads what's written about each of them, and shows only the ones that really fit — in the groups, with their words from the notes, the day they're back if they said, and a next step. Changes nothing; the card offers call-backs on the day each said, and the call run.
+  · idea — think about what the user is after, not just their words: their examples stand for a whole kind of situation. "At a conference or in hospital" → couldn't talk at the time, for any reason: a meeting, an event, travel, leave, illness or a family matter, or just busy. Narrow it only when they clearly want that one thing alone ("only the ones at trade shows").
+  · groups — 2–7 kinds within the idea, each starting with an emoji.
+  · terms — 20–60 ways notes might put ANY part of it: related situations, shorthand (OOO, mtg, atm), misspellings, other word forms. They decide who gets read, not who fits — be generous.
+  · concepts — "unavailable" adds the app's own list for being away, busy or out (meetings, events, travel, leave, sick, hospital, family, a bad time): use it for anything in that family.
+- {"type":"start_deal_check","ids":["<contact id>"],"stage":"discovery"|"talks"|"proposal"}   (COLD FEET — deals that got as far as a booked discovery call, talks or a proposal and haven't signed: "who got cold feet?", "which deals are still alive?", "should I keep chasing my proposals?", "is Acme still a go or should I nurture them?". The app checks each one on its own card: still a go, needs nurturing, or not pushing through — how sure, with the lines from their notes it rests on — and the plan, the message (a direct question when it isn't sure) and the CRM changes to approve. Leave "ids" out for every deal, or give the ids of the ones the user names; "stage" for one stage only. Use it rather than judging deals yourself.)
 - {"type":"start_next_steps","run":"<run id from PAST CALL RUNS>"|"latest"}   (NEXT STEPS AFTER A CALL RUN — "what should I do with everyone from today's run?", "next steps for my last run": plans each person on that run one by one, on its own card — where they stand, the next step and the ones after it with dates and channels, what to say, the objections, the email if one is due, and the CRM changes to approve. Use it rather than planning a run's people yourself.)
 - {"type":"nurture_report","scope":{ optional — same as find },"label":"short heading"}   (shows the nurture & cadence card under your reply — plans by type, who's going quiet or gone cold, plans finished with no reply, cadences that ran out, touches due — each group with a button that lists its people. Changes nothing.)
 ${READ_TOOL_DOC}
@@ -21913,7 +21920,7 @@ ACCOUNTS & CONTACTS:
 - {"type":"remove_followups","id":"<contact or lead id>","scope":"due"|"all_pending","track":"email"|"call"|"any"}   ("due" = pending and due today or earlier; ticked follow-ups are history and are never removed)
 - {"type":"start_review","focus":"what to judge, in the user's words","only":"the TYPE of lead asked for, in plain words","label":"short heading, e.g. Warm leads you've emailed","scope":{"who":"contacts"|"leads"|"all","due":true,"lists":["list"],"temperature":["hot"],"tags":["tag"],"status":["outreach"],"search":"name or company","hasNotes":true,"anyOf":{...as in find},"find":{...any find criteria}}}   (all scope keys optional)
   Use start_review when the user wants you to read their notes, judge who is worth following up, or asks about anything the CRM DATA doesn't show (what was said, notes, touch-point details). The app then reads full notes and history in small batches, most promising first, and shows each person worth following up as soon as they're judged. It changes nothing and runs straight away. Add "changes": true only when the user also wants changes made from what's read (tags, temperatures, lists, follow-ups) — then each batch can propose them for approval.
-  When the user asks for a TYPE of lead ("warm leads I've emailed or sent a one-pager", "who asked for pricing", "people who said call back in January"), set "only" — then ONLY the matching prospects are shown, and everyone else is left out of the chat entirely. Leave "only" out for an open "who's worth following up?" review.
+  When the user asks for a TYPE of lead to judge as a prospect ("warm leads I've emailed or sent a one-pager", "who asked for pricing and is still worth chasing"), set "only" — then ONLY the matching prospects are shown, and everyone else is left out of the chat entirely. Leave "only" out for an open "who's worth following up?" review.
   Also put every part the data can check into scope, so only those people are read: emailed → anyOf.channels ["email"]; sent a one-pager/deck/content → anyOf.sent ["content"] and anyOf.noteText ["one pager","one-pager"]; "emailed or sent a one-pager" → all of those in ONE anyOf (any one is enough). Temperature, tags, status, lists, due as above. The judgement part ("actually warm, from my notes") goes in "only".
 - {"type":"start_research","mode":"profile","scope":{"inRun":true} | {"accountIds":["<id>"]} | {"names":["Acme Pty Ltd"]} | {"lists":["…"]}}
   COMPANY BRIEFINGS — "what does X do?", "research Acme", "brief me on my call run". Searches the web first, then the company's own website, and returns what they do, services, customers, size, location, recent news and call angles. Works for companies not in the CRM too (names). 5 per batch.
@@ -23948,13 +23955,17 @@ function parseAgentReply(raw) {
         const projReport = all.find((x) => x?.type === "projection_report") || null;
         /* a plan for everyone on a call run, on its own card */
         const nextSteps = all.find((x) => x?.type === "start_next_steps") || null;
+        /* notes read by meaning, on their own card */
+        const notesSearch = all.find((x) => x?.type === "search_notes" && (String(x.idea || "").trim() || arr(x.terms).length || arr(x.concepts).length)) || null;
+        /* deals past a booked call, judged one by one, on their own card */
+        const dealCheck = all.find((x) => x?.type === "start_deal_check") || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "start_next_steps", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "start_next_steps", "search_notes", "start_deal_check", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}) };
+        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}) };
       }
     } catch (e) {
       /* fall through to plain text */
@@ -24007,6 +24018,8 @@ Rules:
   3. On a plan → edit_nurture to move it, change channels, add or drop a touch; end_nurture to take them off it. set_nurture starts a new cycle and replaces the plan — only when the user wants a fresh start or a different plan.
   4. Cadences → set_cadence to start, switch or stop one; edit_cadence to move the next step, skip it or start over. Someone who ran a whole cadence and was never reached usually wants a nurture plan on a written channel next, not the same cadence again.
   For a whole group use criteria ({"quietState":["cold"],"status":["outreach","replied"]} from the groups); for individuals, ids — one action per person when each gets something different. Leave anyone mid-conversation (replied, discovery call, ongoing, unless they've gone quiet) alone unless the user asks. Add {"type":"nurture_report"} when the user wants the overview — unless the card was just shown. Every change waits for the user's approval.
+- COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
+- READING NOTES BY MEANING — the CRM DATA has no notes, and find's noteText only matches exact words. For anything about what was said or written — being away, busy, in a meeting, at an event, on leave, sick or in hospital, a reason, an objection, a competitor, a timing — use search_notes, and think past the user's words to what they stand for: their examples are examples. Widen it to the whole kind of situation (with "concepts":["unavailable"] for being away or busy) unless they clearly want only that one thing, and say in one line what you're looking for.
 - Keep replies tight. For lists of people, one line each: name (company) — the specific thing from their notes. If more than 25, give the count and the most relevant 25.`;
 
 /* ---- finding people ----
@@ -25117,22 +25130,20 @@ const keepClip = (t, n) => {
   return x.length > n ? `${x.slice(0, n - 1)}…` : x;
 };
 const NS_SYSTEM = `You are the sales coach inside Flight Deck, the CRM the user runs their outreach from — cold calls, email and LinkedIn — to win clients. After a call run you plan what to do next with ONE prospect, from what is written down: the calls on the run, their notes, touch points, follow-ups, plan or cadence, and history. Judge only from what is written — never invent what was said, names, numbers, prices, meetings or promises. Be specific and practical: real dates, channels, the words to use. Reply with ONE JSON object only — no markdown, nothing before or after it.`;
-/* one prospect's request: everything written about them, the run, how and
-   when they can be reached, who else is at the company — and the plan to
-   write, its keys in the order the card shows them */
-function nsPrompt(st, p, job) {
-  const r = locateRecord(st, p.id);
-  if (!r || r.kind === "account") return "";
-  const contact = r.kind === "contact";
-  const x = contact ? r.c : r.app;
+/* the top of every plan's request: today, who's writing, how they sell */
+function nsHead(st) {
   const set = st.settings || {};
   const t = today();
   const myName = String(set.aiSenderName || "").trim();
   const me = `${myName ? `${myName} — ` : ""}${String(set.aiPitch || "").trim() || "a freelancer offering design and creative services"}`;
-  const calls = (p.calls || []).map(
-    (c) =>
-      `- ${nsClock(c.at)} ${c.inbound ? "↩ they called you back" : "☎ you called"} · ${callOutcome(c.outcome)?.label || (c.connected ? "Spoke with them" : "Not reached")}${c.connected && callStage(c.stage) ? ` · got to: ${callStage(c.stage).label}` : ""}${c.wantsEmail ? " · ASKED FOR AN EMAIL" : ""}${leadTemp(c.temperature) ? ` · you set them ${c.temperature}` : ""}${c.note ? ` · your note: "${c.note}"` : ""}`
-  );
+  return `TODAY: ${t} (${new Date(`${t}T12:00:00`).toLocaleDateString("en-US", { weekday: "long" })}) · your time now ${nsClock(new Date().toISOString())}
+ME: ${me}
+MY SALES PROCESS: ${projStages(set.projection).map((s) => s.name).join(" → ")}. A proposal sent is tagged #${PROPOSAL_TAG}, a win #${CLIENT_TAG}.`;
+}
+/* how and when they can be reached, and who else is at the company */
+function nsReach(r) {
+  const contact = r.kind === "contact";
+  const x = contact ? r.c : r.app;
   const phone = contact ? x.phone : x.contactPhone;
   const email = contact ? x.email : x.contactEmail || x.email;
   const li = !contact ? "-" : x.liStatus === "connected" ? "connected" : x.liStatus === "requested" ? `request pending since ${x.liStatusAt || "?"}` : x.linkedin ? `profile on file, not connected${x.liStatus ? ` (${x.liStatus})` : ""}` : "no profile on file";
@@ -25147,33 +25158,48 @@ function nsPrompt(st, p, job) {
           return `${c.name || "?"} (${c.position || "-"}; ${c.status || "not contacted"}${cs.count ? `; called ${cs.count}×, ${cs.connectedCount} connected` : ""})`;
         })
     : [];
-  /* someone you spoke to may get an email: your best follow-up from the Copy library to model it on */
+  return `REACHABLE BY: ${hasPhone({ phone }) ? `phone ${phone}` : "no phone number"} · ${email ? `email ${email}` : "no email address"} · LinkedIn: ${li}${
+    contact ? `\nTHEIR TIME: ${w.tz ? `now ${w.local} (${w.tz}${w.guess ? ", a guess" : `, from ${w.source}`}) · open ${hours}` : "time zone unknown — give call times in my time"}` : ""
+  }${others.length ? `\nALSO AT ${r.acc.company || "the company"}: ${others.join(" · ")}` : ""}`;
+}
+/* your best follow-up from the Copy library, for an email to be modelled on */
+function nsRefDoc(st) {
   const lib = (st.copyDrafts || []).filter((d) => String(d.body || "").trim());
-  const refDoc = p.reached ? bestCopyFor(lib, "followup:1") || lib.filter((d) => String(d.purpose || "").startsWith("followup")).sort(rankCopy)[0] || null : null;
+  return bestCopyFor(lib, "followup:1") || lib.filter((d) => String(d.purpose || "").startsWith("followup")).sort(rankCopy)[0] || null;
+}
+const nsRefText = (refDoc, from) =>
+  refDoc
+    ? `
+
+REFERENCE EMAIL from my Copy library ("${refDoc.title || "untitled"}"). If you write an email, model it on this one's tone, structure and length — written for this person, from ${from}:
+---
+${keepClip(refDoc.body, 1500)}
+---`
+    : "";
+/* one prospect's request: everything written about them, the run, how and
+   when they can be reached, who else is at the company — and the plan to
+   write, its keys in the order the card shows them */
+function nsPrompt(st, p, job) {
+  const r = locateRecord(st, p.id);
+  if (!r || r.kind === "account") return "";
+  const contact = r.kind === "contact";
+  const calls = (p.calls || []).map(
+    (c) =>
+      `- ${nsClock(c.at)} ${c.inbound ? "↩ they called you back" : "☎ you called"} · ${callOutcome(c.outcome)?.label || (c.connected ? "Spoke with them" : "Not reached")}${c.connected && callStage(c.stage) ? ` · got to: ${callStage(c.stage).label}` : ""}${c.wantsEmail ? " · ASKED FOR AN EMAIL" : ""}${leadTemp(c.temperature) ? ` · you set them ${c.temperature}` : ""}${c.note ? ` · your note: "${c.note}"` : ""}`
+  );
+  /* someone you spoke to may get an email: your best follow-up from the Copy library to model it on */
+  const refDoc = p.reached ? nsRefDoc(st) : null;
   const statuses = contact ? "outreach | nurture | replied | discovery call | ongoing | closed" : "outreach | followed up | replied | screening | interview | final round | offer | rejected | bad fit";
   const id = p.id;
-  return `TODAY: ${t} (${new Date(`${t}T12:00:00`).toLocaleDateString("en-US", { weekday: "long" })}) · your time now ${nsClock(new Date().toISOString())}
-ME: ${me}
-MY SALES PROCESS: ${projStages(set.projection).map((s) => s.name).join(" → ")}. A proposal sent is tagged #${PROPOSAL_TAG}, a win #${CLIENT_TAG}.
+  return `${nsHead(st)}
 
 THE CALL RUN: ${job.label}. This prospect on it, oldest first:
 ${calls.join("\n") || "- (no calls)"}
 
-REACHABLE BY: ${hasPhone({ phone }) ? `phone ${phone}` : "no phone number"} · ${email ? `email ${email}` : "no email address"} · LinkedIn: ${li}${
-    contact ? `\nTHEIR TIME: ${w.tz ? `now ${w.local} (${w.tz}${w.guess ? ", a guess" : `, from ${w.source}`}) · open ${hours}` : "time zone unknown — give call times in my time"}` : ""
-  }${others.length ? `\nALSO AT ${r.acc.company || "the company"}: ${others.join(" · ")}` : ""}
+${nsReach(r)}
 
 THEIR FULL RECORD:
-${prospectDetail(st, id, { touches: 20, notes: 900 })}${
-    refDoc
-      ? `
-
-REFERENCE EMAIL from my Copy library ("${refDoc.title || "untitled"}"). If you write an email, model it on this one's tone, structure and length — written for this person, from the call:
----
-${keepClip(refDoc.body, 1500)}
----`
-      : ""
-  }
+${prospectDetail(st, id, { touches: 20, notes: 900 })}${nsRefText(refDoc, "the call")}
 
 WRITE THE PLAN as ONE JSON object with these keys, in this order — I watch it appear as you write it:
 {"priority": "today" | "soon" | "later" | "close",
@@ -25329,7 +25355,10 @@ function nsStep(s) {
 }
 /* the changes a plan may propose — about this person only, whatever id it wrote */
 const NS_ACTION_TYPES = ["add_followup", "temperature", "set_status", "tag", "set_nurture", "set_cadence", "edit_cadence", "add_to_run", "remove_followups"];
-const NS_CONTACT_ONLY = ["set_nurture", "set_cadence", "edit_cadence", "add_to_run"];
+/* a deal check may also end a nurture plan (the deal's back on) and leave a
+   note saying why it's closed */
+const DC_ACTION_TYPES = [...NS_ACTION_TYPES, "end_nurture", "note"];
+const NS_CONTACT_ONLY = ["set_nurture", "end_nurture", "set_cadence", "edit_cadence", "add_to_run"];
 const NS_FU_CHANNELS = ["Phone call", "Cold email", "LinkedIn", "Text/SMS"];
 /* one tag or several, with or without the #, as a list */
 const nsTags = (v) =>
@@ -25338,10 +25367,10 @@ const nsTags = (v) =>
     .map((x) => x.replace(/^#/, "").trim())
     .filter(Boolean);
 const nsWord = (v) => (typeof v === "string" || typeof v === "number" ? String(v).trim().toLowerCase() : "");
-function nsActions(list, id, kind) {
+function nsActions(list, id, kind, allowed = NS_ACTION_TYPES) {
   const seen = new Set();
   return (Array.isArray(list) ? list : [])
-    .filter((a) => a && typeof a === "object" && !Array.isArray(a) && NS_ACTION_TYPES.includes(a.type) && (kind === "contact" || !NS_CONTACT_ONLY.includes(a.type)))
+    .filter((a) => a && typeof a === "object" && !Array.isArray(a) && allowed.includes(a.type) && (kind === "contact" || !NS_CONTACT_ONLY.includes(a.type)))
     .map((a) => {
       if (a.type === "add_to_run") return { type: "add_to_run", contactIds: [id] };
       const { ids, criteria, contactIds, id: _given, type, ...rest } = a;
@@ -25368,8 +25397,14 @@ function nsActions(list, id, kind) {
         if (a.date != null && typeof a.date !== "string") delete out.date;
       }
       if (type === "edit_cadence") ["date", "window"].forEach((k) => a[k] != null && typeof a[k] !== "string" && delete out[k]);
+      if (type === "end_nurture") out.then = nsWord(a.then) || "nurture";
+      if (type === "note") {
+        out.text = clip(typeof a.text === "string" ? a.text : typeof a.note === "string" ? a.note : "", 400);
+        delete out.note;
+      }
       return out;
     })
+    .filter((a) => a.type !== "note" || a.text)
     .filter((a) => {
       const k = JSON.stringify(Object.keys(a).sort().map((x) => [x, a[x]]));
       return !seen.has(k) && seen.add(k);
@@ -25425,6 +25460,8 @@ function nsJobFrom(m, { redo = null } = {}) {
   const plans = new Map(Object.entries(ns.plans || {}).filter(([id, pl]) => pl && !pl.partial && id !== redo));
   return {
     id: ns.jobId || uid(),
+    /* a deal check carries what it was asked to check */
+    ...(ns.mode === "deals" ? { mode: "deals", scope: ns.scope && typeof ns.scope === "object" ? ns.scope : {} } : {}),
     runId: ns.runId || "",
     runAt: ns.runAt || "",
     label: ns.label || "call run",
@@ -25460,7 +25497,7 @@ function nsText(job) {
       : `🧭 Next steps for ${who}`;
   return `${head}${lines.length ? `: ${lines.join("; ")}${n > 12 ? `; +${n - 12} more` : ""}` : "."}`;
 }
-const nsBusy = (job) => `Planning next steps — ${job.plans.size} of ${job.total} done…`;
+const nsBusy = (job) => (job.mode === "deals" ? `Checking deals — ${job.plans.size} of ${job.total} done…` : `Planning next steps — ${job.plans.size} of ${job.total} done…`);
 /* the card's snapshot of a job; `applied` is what's been approved on it */
 function nsMessage(job, applied = {}) {
   const plans = {};
@@ -25471,8 +25508,8 @@ function nsMessage(job, applied = {}) {
   return {
     role: "assistant",
     kind: "nextsteps",
-    text: nsText(job),
-    ns: { v: 1, jobId: job.id, runId: job.runId, runAt: job.runAt, label: job.label, people: job.people, plans, writing: [...job.drafts.keys()], failed: [...job.failed], status: job.status, error: job.error, total: job.total, done: job.plans.size, applied, finishedAt: job.finishedAt || null },
+    text: nsJobText(job),
+    ns: { v: 1, ...(job.mode === "deals" ? { mode: "deals", scope: job.scope || {} } : {}), jobId: job.id, runId: job.runId, runAt: job.runAt, label: job.label, people: job.people, plans, writing: [...job.drafts.keys()], failed: [...job.failed], status: job.status, error: job.error, total: job.total, done: job.plans.size, applied, finishedAt: job.finishedAt || null },
     at: job.startedAt,
   };
 }
@@ -25484,12 +25521,638 @@ function nsChangeText(row, rec) {
   let t = String(row?.text || "");
   if (label && t.startsWith(`${label}: `)) t = t.slice(label.length + 2);
   else if (label && t.startsWith(`${label} → `)) t = `Temperature → ${t.slice(label.length + 3)}`;
+  else if (label && t.startsWith(`Note on ${label}: `)) t = `📝 Note: ${t.slice(label.length + 10)}`;
   if (row?.ok && a.type === "add_followup") {
     const ch = nsChannel(a.channel || "Cold email");
     t = `${ch?.icon ? `${ch.icon} ` : ""}${ch?.word || "Email"} follow-up · ${nsDay(resolveFuDate(a))}`;
   }
   if (row?.ok && a.type === "add_to_run") t = "☎ Add to the call run";
+  /* a preview line under it names them again — the plan already does */
+  if (label) t = t.split("\n").map((ln, i) => (i && ln.startsWith(`· ${label}: `) ? `· ${ln.slice(label.length + 4)}` : ln)).join("\n");
+  /* "🌱 end their plan" → "🌱 End their plan" */
+  t = t.replace(/^((?:\p{Extended_Pictographic}|️|‍)+\s+)([a-z])/u, (m, lead, ch) => lead + ch.toUpperCase());
   return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+/* ============================================================
+   COLD FEET — DEALS PAST A BOOKED CALL
+
+   Someone booked a discovery call, or got a proposal, and hasn't signed.
+   Is it still a go, does it need nurturing, or is it not pushing through?
+   Each deal is read in full — the notes, every touch, when it got to each
+   stage, when they were last heard from and how many tries since — and
+   judged on its own, on the same card as next steps: the verdict, how sure
+   (and when it isn't, the question to ask that settles it), the words in
+   the notes it rests on, the plan, and the CRM changes it needs.
+   ============================================================ */
+const DC_VERDICTS = [
+  { key: "go", icon: "🟢", label: "Still a go", color: C.green },
+  { key: "nurture", icon: "🌱", label: "Needs nurturing", color: C.amber },
+  { key: "lost", icon: "⛔", label: "Not pushing through", color: C.red },
+];
+const dcVerdict = (k) => DC_VERDICTS.find((v) => v.key === k) || null;
+/* a verdict however it's put — "not pushing through" before "push" */
+function dcVerdictKey(v) {
+  const w = nsWord(v);
+  if (!w) return "";
+  if (dcVerdict(w)) return w;
+  if (/not push|lost|dead|drop|let (it )?go|close|no.?go|won'?t|walk away/.test(w)) return "lost";
+  if (/nurtur|later|not now|wait|park/.test(w)) return "nurture";
+  if (/\bgo\b|push|alive|on track|chase/.test(w)) return "go";
+  return "";
+}
+const DC_SURE = [
+  { key: "sure", label: "Sure", color: C.green },
+  { key: "likely", label: "Likely", color: C.blue },
+  { key: "unsure", label: "Not sure — ask first", color: C.amber },
+];
+const dcSure = (k) => DC_SURE.find((s) => s.key === k) || null;
+/* "not sure" and "unclear" before "sure" and "clear" */
+function dcSureKey(v) {
+  const w = nsWord(v);
+  if (dcSure(w)) return w;
+  if (/not sure|unsure|unclear|uncertain|not certain|guess|\blow\b|unknown|can'?t tell/.test(w)) return "unsure";
+  if (/likely|probabl|medium|fair|lean/.test(w)) return "likely";
+  if (/sure|certain|\bhigh\b|clear|definite/.test(w)) return "sure";
+  return "";
+}
+const DC_STAGES = [
+  { key: "proposal", icon: "📄", label: "Proposal sent" },
+  { key: "talks", icon: "💬", label: "In talks" },
+  { key: "discovery", icon: "📅", label: "Discovery call" },
+];
+const dcStage = (k) => DC_STAGES.find((s) => s.key === k) || null;
+const isMeetingTouch = (t) => CHANNEL_LANE[t?.channel] === "meeting";
+/* how far a deal got: a proposal out (📄 Proposal sent), in talks (status
+   ongoing), or a discovery call booked (on a call, by status, or a meeting
+   logged) — "" for someone who never booked, or who signed (🏆 Won). Moved
+   to nurture since, it's still a deal: the history says how far it got. */
+function dcStageOf(c) {
+  if (!c || typeof c !== "object") return "";
+  const tags = tagsOf(c).map(normTag);
+  if (tags.includes(CLIENT_TAG)) return "";
+  if (tags.includes(PROPOSAL_TAG)) return "proposal";
+  if (c.status === "ongoing") return "talks";
+  if (c.status === "discovery call" || c.callStage === "booked" || meetingBookedOnCall(c) || (c.touchpoints || []).some(isMeetingTouch)) return "discovery";
+  const was = (re) => (Array.isArray(c.history) ? c.history : []).some((e) => e && typeof e === "object" && e.kind === "status" && re.test(String(e.text || "")));
+  if (was(/→ ongoing/i)) return "talks";
+  if (was(/→ discovery call/i)) return "discovery";
+  return "";
+}
+/* the day part of a date or a timestamp */
+const dcDay = (d) => {
+  const s = String(d || "").slice(0, 10);
+  return isIsoDay(s) ? s : "";
+};
+const dcDate = (d) => (isIsoDay(d) ? fmtShort(new Date(`${d}T12:00:00`)) : "");
+/* A deal's facts, from what the CRM recorded — worked out here so the
+   verdict rests on them, not on the model's arithmetic: when the call was
+   booked and the proposal sent, when they were last heard from (a call that
+   connected either way, a meeting, a reply), how many of your tries since
+   went unanswered, how long it's been quiet, and what's planned next. */
+function dcFacts(rec) {
+  const c = rec && typeof rec === "object" ? rec : {};
+  const tps = (Array.isArray(c.touchpoints) ? c.touchpoints : [])
+    .map((t, i) => ({ t, i }))
+    .filter((x) => x.t && typeof x.t === "object")
+    .sort((a, b) => String(a.t.date || "").localeCompare(String(b.t.date || "")) || a.i - b.i)
+    .map((x) => x.t);
+  const hist = (Array.isArray(c.history) ? c.history : []).filter((e) => e && typeof e === "object");
+  const bookedCall = tps.find((t) => isCallTouch(t) && callConnected(t) && callInfo(t).stage === "booked");
+  const statusLog = [...hist].reverse().find((e) => e.kind === "status" && /→ discovery call/i.test(String(e.text || "")));
+  const meeting = tps.find(isMeetingTouch);
+  const booked = [dcDay(bookedCall?.date), dcDay(statusLog?.at), dcDay(meeting?.date)].filter(Boolean).sort()[0] || "";
+  /* the newest mark (the history is newest first) — an undone one doesn't count */
+  const mark = hist.find((e) => /Proposal sent/.test(String(e.text || "")));
+  const proposal = tagsOf(c).map(normTag).includes(PROPOSAL_TAG) && mark && !/undone/.test(String(mark.text)) ? dcDay(mark.at) : "";
+  const talked = (t) => (isCallTouch(t) && callConnected(t)) || isMeetingTouch(t);
+  const heard = [...tps.filter(talked).map((t) => dcDay(t.date)), c.gotReply ? dcDay(c.gotReplyAt) : ""].filter(Boolean).sort().pop() || "";
+  /* tries count from the last thing that happened between you: their last
+     word, the booking or the proposal, whichever's latest */
+  const from = [heard, booked, proposal].filter(Boolean).sort().pop() || "";
+  const tries = tps.filter((t) => dcDay(t.date) > from && !talked(t) && !isEngagementTouch(t)).length;
+  /* the last real contact either way — a touch, a follow-up done — not a
+     nurture plan (re)starting, which the app can do by itself */
+  const done = [...(Array.isArray(c.followUps) ? c.followUps : []), ...(Array.isArray(c.pastFollowUps) ? c.pastFollowUps : [])].filter((f) => f && f.done).map((f) => dcDay(f.doneAt));
+  const last = [...tps.map((t) => dcDay(t.date)), ...done, dcDay(c.contacted)].filter(Boolean).sort().pop() || "";
+  const nextFu = datedFollowUps(c)
+    .filter((x) => !x.f.done && x.date)
+    .sort((a, b) => a.date.localeCompare(b.date))[0];
+  return {
+    booked,
+    proposal,
+    heard,
+    tries,
+    last,
+    quiet: last ? Math.max(0, daysSince(last)) : null,
+    next: nextFu ? { date: nextFu.date, channel: FU_TRACK_NAME(nextFu.f) } : null,
+    plan: onNurturePlan(c) ? nurtureTrack(c.nurtureTrack)?.label || "" : "",
+    cadence: cadenceActive(c),
+  };
+}
+/* one line under their name: how far it got, when, and how quiet since */
+function dcLine(stage, f) {
+  const bits = [];
+  const on = (d) => (d ? ` ${dcDate(d)}` : "");
+  if (stage === "proposal") bits.push(`📄 Proposal sent${on(f.proposal)}`);
+  else if (stage === "talks") bits.push("💬 In talks");
+  else if (stage === "discovery") bits.push(`📅 Discovery call${f.booked ? ` booked${on(f.booked)}` : ""}`);
+  else bits.push("Not booked yet");
+  if (stage !== "discovery" && f.booked) bits.push(`call booked${on(f.booked)}`);
+  if (f.heard) bits.push(`last heard from${on(f.heard)}${f.tries ? `, ${f.tries} ${f.tries === 1 ? "try" : "tries"} since` : ""}`);
+  else bits.push(f.tries ? `${f.tries} ${f.tries === 1 ? "touch" : "touches"}, no reply logged` : "no reply logged");
+  if (f.quiet != null) bits.push(f.quiet === 0 ? "active today" : `quiet ${f.quiet} day${f.quiet === 1 ? "" : "s"}`);
+  if (f.plan) bits.push(`🌱 ${f.plan}`);
+  return bits.join(" · ");
+}
+/* Everyone past a booked call who hasn't signed or been closed — the
+   proposals first, then the ones in talks, then discovery calls, the
+   latest of each first. Asked about by name, anyone open is checked. */
+function dcPeople(st, { ids = null, stage = "" } = {}) {
+  const want = (Array.isArray(ids) ? ids : ids ? [ids] : []).map((x) => String(x || "").trim()).filter(Boolean);
+  const only = dcStage(stage) ? stage : "";
+  const rows = [];
+  const seen = new Set();
+  const add = (c, acc, asked) => {
+    if (!c?.id || seen.has(c.id)) return;
+    const s = dcStageOf(c);
+    if (!asked && (!s || (only && s !== only))) return;
+    seen.add(c.id);
+    const f = dcFacts(c);
+    rows.push({ id: c.id, kind: "contact", name: c.name || "Unnamed", company: acc?.company || "", stage: s, facts: f, line: dcLine(s, f), reached: true });
+  };
+  if (want.length)
+    want.forEach((id) => {
+      const r = locateRecord(st, id);
+      if (r?.kind === "contact") add(r.c, r.acc, true);
+    });
+  else findPeople(st, { who: "contacts" }).forEach((p) => add(p.rec, p.acc, false));
+  const rank = (s) => {
+    const k = DC_STAGES.findIndex((x) => x.key === s);
+    return k === -1 ? DC_STAGES.length : k;
+  };
+  const since = (p) => p.facts.proposal || p.facts.booked || p.facts.last || "";
+  return rows.sort((a, b) => rank(a.stage) - rank(b.stage) || since(b).localeCompare(since(a)));
+}
+const dcLabel = (opts, people) =>
+  arr(opts?.ids).length ? (people.length === 1 ? people[0].name : `${people.length} deals you picked`) : opts?.stage === "proposal" ? "proposals out" : opts?.stage === "talks" ? "deals in talks" : opts?.stage === "discovery" ? "discovery calls booked" : "deals past a booked call";
+const DC_SYSTEM = `You are the sales coach inside Flight Deck, the CRM the user runs their outreach from — cold calls, email and LinkedIn — to win clients. You judge ONE deal that got as far as a booked discovery call or a proposal and hasn't signed: is it still a go, does it need nurturing, or is it not pushing through — and what to do about it. Judge only from what is written down — never invent what was said, names, numbers, prices, meetings or promises. Be specific and practical: real dates, channels, the words to use. Reply with ONE JSON object only — no markdown, nothing before or after it.`;
+/* one deal's request: its facts as the app worked them out, the status
+   changes, how to reach them, everything written — and what to decide */
+function dcPrompt(st, p) {
+  const r = locateRecord(st, p.id);
+  if (!r || r.kind !== "contact") return "";
+  const x = r.c;
+  const f = dcFacts(x);
+  const s = dcStageOf(x);
+  const id = p.id;
+  const ago = (d) => {
+    const n = daysSince(d);
+    return `${d} (${n === 0 ? "today" : `${n} day${n === 1 ? "" : "s"} ago`})`;
+  };
+  const marks = (Array.isArray(x.history) ? x.history : [])
+    .filter((e) => e && typeof e === "object" && e.kind === "status" && dcDay(e.at) && String(e.text || "").trim())
+    .slice(0, 12)
+    .reverse()
+    .map((e) => `- ${dcDay(e.at)} ${clip(e.text, 160)}`);
+  const stageWords = s === "proposal" ? "a proposal is out" : s === "talks" ? "in talks (status ongoing)" : s === "discovery" ? "a discovery call was booked" : "no discovery call logged — the user asked about them by name";
+  return `${nsHead(st)}
+
+THE DEAL — ${stageWords}. Worked out by the app from the record:
+- discovery call booked: ${f.booked ? ago(f.booked) : "date not logged"}
+- proposal sent: ${f.proposal ? ago(f.proposal) : s === "proposal" ? "yes — date not logged" : "no"}
+- last heard from them (a call that connected, a meeting, a reply): ${f.heard ? ago(f.heard) : "nothing logged"}
+- your tries since then that got no answer: ${f.tries}
+- last anything with them, either way: ${f.last ? ago(f.last) : "nothing logged"}
+- planned next: ${f.next ? `${f.next.channel} on ${f.next.date}` : "nothing"}${f.plan ? ` · on a ${f.plan} plan` : ""}${f.cadence ? " · on a call cadence" : ""}${
+    marks.length
+      ? `
+STATUS CHANGES (oldest first):
+${marks.join("\n")}`
+      : ""
+  }
+
+${nsReach(r)}
+
+THEIR FULL RECORD:
+${prospectDetail(st, id, { touches: 25, notes: 1200 })}${nsRefText(nsRefDoc(st), "what's in their record")}
+
+DECIDE: they booked a call${s === "proposal" ? " and got a proposal" : ""} and haven't signed. Did they get cold feet — and which of these is it, from what's written?
+- "go" — STILL A GO: they're still in it. They've engaged since, asked something, or the hesitation is specific and can be answered — a question, the price or terms, someone else who has to sign off, a start date within weeks. Push now, at that hesitation.
+- "nurture" — NEEDS NURTURING: the interest was real but the timing isn't — "not a priority right now", budget later, busy with something else, a month or a quarter they named, a soft "send me some info", or quiet without a no. Pushing now would burn it: stay useful on a plan and come back when they said.
+- "lost" — NOT PUSHING THROUGH: a clear no, they went with someone else or did it in-house, the need or the person is gone, a no-show with no word since, or nothing back after repeated tries over weeks. Close it with the reason, and leave the door open.
+HOW SURE — "sure": they said it, or the record leaves no doubt · "likely": the signs point that way but nobody said it · "unsure": too little is written to tell. Then don't guess: the next step is to ASK them, and the verdict is the way the signs lean.
+
+WRITE IT as ONE JSON object with these keys, in this order — I watch it appear as you write it:
+{"verdict": "go" | "nurture" | "lost",
+ "sure": "sure" | "likely" | "unsure",
+ "headline": "the verdict in plain words and the one thing to do, under 14 words",
+ "read": "2–3 sentences: what happened since the booking, and why it's this verdict",
+ "evidence": [{"quote": "words exactly as written in their record", "date": "YYYY-MM-DD"}],
+ "signals": ["what still points to a yes — up to 3, under 12 words each"],
+ "risks": ["the cold-feet signs — up to 3, under 12 words each"],
+ "next": {"what": "the next step, concrete, under 25 words", "channel": "Phone call" | "Cold email" | "LinkedIn" | "Text/SMS" | "Meeting", "date": "YYYY-MM-DD", "time": "calls and meetings: when in THEIR day, e.g. 10:00am their time"},
+ "then": [{"date": "YYYY-MM-DD", "channel": "…", "what": "under 20 words"}],
+ "say": ["how to raise it — up to 4 lines, as you'd say or write them"],
+ "objections": [{"they": "a hesitation from the notes, or the likely one", "you": "how to answer it, in one or two sentences"}],
+ "email": {"subject": "…", "body": "…"},
+ "actions": [ … ]}
+
+RULES
+- "evidence": the 1–3 lines from the record the verdict rests on, copied exactly — their words or your notes — each with the date it was written. Nothing written to rest on → say so in "read" and make it "unsure".
+- "next" and "then" are one sequence of real dates from today: nothing in the past, sensible gaps, calls on their working days inside their hours.
+- go → "next" is this week: the step that answers their hesitation — a call to talk it through, the answer or option they were waiting for, a date to decide by. "say" is how to bring it up; "objections" the ones in the notes.
+- nurture → "next" is the first touch of the plan, timed to when they said — something useful to them, not a pitch; "then" the touches after. Put them on a nurture plan in "actions" unless the one they're on already fits.
+- lost → "next" is a short close-the-loop message today: thanks, no hard feelings, the door left open — the email when they have an address (40–90 words). In "actions" close them: on a nurture plan, end_nurture with "then":"closed" (that cancels its touches too); otherwise remove_followups, then set_status closed — and a note with the reason.
+- unsure → "next" is asking, today or the next working day: one short, direct question that makes it easy to say where they stand ("Is this still on your list for this quarter, or should I check back later?") — the email (or "say", for a call or LinkedIn), 2–4 sentences, no pressure. Add a follow-up 3–5 working days later in case there's no answer.
+- "email" only when "next" is an email; null when it isn't. 50–140 words unless said otherwise, signed as me, no "I hope this finds you well", no buzzwords.
+- "actions" are the CRM changes this needs, for me to approve. Use the id "${id}" exactly, and only these:
+  {"type":"add_followup","id":"${id}","date":"YYYY-MM-DD","channel":"Phone call"|"Cold email"|"LinkedIn"|"Text/SMS"} — a step of the plan on their follow-ups (not one already pending)
+  {"type":"temperature","id":"${id}","value":"cold"|"warm"|"hot"} — if the verdict changes how keen they are
+  {"type":"set_status","id":"${id}","status":"outreach | nurture | replied | discovery call | ongoing | closed"} — e.g. discovery call if a call was booked and the status is behind, closed when it's not pushing through
+  {"type":"set_nurture","id":"${id}","plan":"30"|"60"|"90"} — or one timed to what they said: {"type":"set_nurture","id":"${id}","plan":"custom","steps":[{"date":"YYYY-MM-DD","channel":"Cold email"},{"afterDays":14,"channel":"Phone call"}]}
+  {"type":"end_nurture","id":"${id}","then":"discovery call"|"ongoing"|"closed"} — they're on a nurture plan and it's back on, or over
+  {"type":"remove_followups","id":"${id}","scope":"all_pending"} — before closing them
+  {"type":"note","id":"${id}","text":"Not pushing through — the reason"} — when closing, so the reason stays on their record
+  Leave out anything that's already true; [] is fine.`;
+}
+/* a verdict as the model wrote it — whole, or as far as it's got: the plan
+   as next steps reads it, plus the verdict, how sure, and the evidence. The
+   priority follows from the verdict, so the card's ordering and the "act on
+   today" count work the same. */
+function dcPlan(raw, id, kind, partial = false) {
+  const j = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const verdict = dcVerdictKey(j.verdict);
+  const sure = dcSureKey(j.sure ?? j.confidence) || (partial || !verdict ? "" : "likely");
+  const base = cleanPlan({ ...j, actions: [] }, id, kind, partial);
+  const evidence = (Array.isArray(j.evidence) ? j.evidence : [])
+    .map((e) => (typeof e === "string" ? { quote: e } : e && typeof e === "object" ? e : null))
+    .map((e) => (e ? { quote: clip(String(e.quote || e.text || e.line || "").replace(/^["“”']+|["“”']+$/g, ""), 260), date: dcDay(e.date) } : null))
+    .filter((e) => e && e.quote)
+    .slice(0, 3);
+  const t = today();
+  const priority = verdict === "go" ? (base.next?.date && base.next.date <= t ? "today" : "soon") : verdict === "nurture" ? "later" : verdict === "lost" ? "close" : partial ? "" : "soon";
+  return { ...base, verdict, sure, evidence, priority, actions: partial ? [] : nsActions(j.actions, id, kind, DC_ACTION_TYPES) };
+}
+/* is a quote really in their record — word for word, give or take case and
+   punctuation? null when there's nothing to check it against */
+function dcQuoteIn(r, quote) {
+  const x = r?.kind === "contact" ? r.c : r?.kind === "lead" ? r.app : null;
+  const needle = nqNorm(quote).trim();
+  if (!x || needle.length < 3) return null;
+  const hay = nqNorm([nqWritten(x), r.acc?.notes || "", ...(Array.isArray(x.history) ? x.history : []).map((e) => (e && typeof e === "object" ? e.text || "" : ""))].join(" \n "));
+  return hay.includes(needle);
+}
+/* a finished reply → its verdict and plan, or null when it isn't one; each
+   quote checked against their record (`r`), so one that isn't really there
+   says so on the card */
+function parseDcReply(raw, p, r = null) {
+  const pj = parsePartialJson(raw);
+  if (!pj?.value) return null;
+  const plan = dcPlan(pj.value, p.id, p.kind);
+  if (!(plan.verdict && plan.headline && (plan.next || plan.verdict === "lost"))) return null;
+  if (r)
+    plan.evidence = plan.evidence.map((e) => {
+      const found = dcQuoteIn(r, e.quote);
+      return found === null ? e : { ...e, found };
+    });
+  return plan;
+}
+/* ---- the job behind a deal-check card: next steps' own, in "deals" mode ---- */
+function dcNewJob(st, opts = {}) {
+  const people = dcPeople(st, opts);
+  const ids = arr(opts.ids).length ? (Array.isArray(opts.ids) ? opts.ids : [opts.ids]).map(String) : [];
+  return {
+    id: uid(),
+    mode: "deals",
+    scope: { ids, stage: dcStage(opts.stage) ? opts.stage : "" },
+    runId: "",
+    runAt: "",
+    label: dcLabel(opts, people),
+    people,
+    total: people.length,
+    queue: people.map((p) => p.id),
+    plans: new Map(),
+    drafts: new Map(),
+    raw: new Map(),
+    fresh: new Set(),
+    failed: [],
+    status: "new",
+    error: "",
+    startedAt: Date.now(),
+  };
+}
+function dcText(job) {
+  const n = job.plans.size;
+  const done = job.people.filter((p) => job.plans.has(p.id));
+  const lines = done.slice(0, 12).map((p) => {
+    const pl = job.plans.get(p.id);
+    return `${p.name} (${p.company || "?"}) — ${dcVerdict(pl.verdict)?.label.toLowerCase() || "?"}${pl.sure ? ` (${pl.sure})` : ""}: ${pl.headline}`;
+  });
+  const head =
+    job.status === "running" || job.status === "new"
+      ? `🧊 Checking the ${job.total} ${job.label} — ${n} done so far`
+      : job.status === "stopped"
+      ? `■ Cold feet check stopped after ${n} of ${job.total} (${job.label})`
+      : job.status === "error"
+      ? `⚠ Cold feet check stopped after ${n} of ${job.total} — ${job.error || "the AI provider didn't answer"}`
+      : `🧊 Cold feet check — ${job.total} ${job.label}`;
+  return `${head}${lines.length ? `: ${lines.join("; ")}${n > 12 ? `; +${n - 12} more` : ""}` : "."}`;
+}
+/* the text a next-steps card carries for the chat, whichever kind it is */
+const nsJobText = (job) => (job.mode === "deals" ? dcText(job) : nsText(job));
+
+/* ============================================================
+   SEARCHING NOTES BY MEANING
+
+   "Who was unavailable when I called — at a conference, in hospital…?"
+   Exact words find "conference" and miss "he has a meeting to get to",
+   "She's on a leave" and "caught him at the wrong time" — and they do find
+   "Summit, NJ" and "Meeting booked". So the question is widened to the
+   whole idea its examples stand for; everyone whose notes touch on ANY part
+   of it is gathered (word families, shorthand, a built-in list for being
+   away or busy); and the model reads what's written about each of them and
+   keeps only the ones that really fit — sorted into kinds, with their words
+   from the notes, the day they're back if they said, and a next step.
+   Everyone else with notes can be read too, on request.
+   ============================================================ */
+const NQ_FIRST = 8;
+const NQ_BATCH = 14;
+const NQ_LANES = 3;
+/* ideas the app knows by heart, with every way quick call notes put them */
+const NQ_IDEAS = {
+  unavailable: {
+    label: "Couldn't talk when you called",
+    idea: "couldn't talk when I reached out — in a meeting or on another call, at a conference or event, travelling or away, on leave or a holiday, sick, in hospital or a family matter, or just busy and caught at a bad time",
+    groups: ["🗓 In a meeting or on another call", "🎤 At a conference or event", "✈️ Travelling or away", "🏖 On leave or a holiday", "🏥 Sick, hospital or family", "⏳ Busy — caught at a bad time"],
+    terms: [
+      /* a meeting or another call */
+      "meeting", "mtg", "on a call", "another call", "on the phone", "with a client", "with a customer", "with a patient", "presenting", "presentation", "appointment", "appt",
+      /* an event */
+      "conference", "conf", "webinar", "summit", "expo", "trade show", "tradeshow", "convention", "seminar", "workshop", "offsite", "off site", "retreat", "training", "event", "keynote", "booth", "noisy",
+      /* travelling or away */
+      "travel", "trip", "flight", "flying", "airport", "abroad", "overseas", "out of town", "out of state", "interstate", "on the road", "away", "not in the office", "not yet in", "out of the office", "back on", "back in", "back next", "returning", "return on",
+      /* leave or a holiday */
+      "holiday", "vacation", "vacay", "leave", "pto", "ooo", "day off", "off today", "off work", "sabbatical", "long weekend", "christmas", "thanksgiving",
+      /* sick, hospital, family */
+      "hospital", "hosp", "sick", "ill", "unwell", "flu", "covid", "surgery", "operation", "medical", "doctor", "clinic", "injured", "injury", "recovering", "maternity", "paternity", "parental", "baby", "funeral", "bereavement", "emergency", "at home",
+      /* busy, a bad time */
+      "busy", "swamped", "slammed", "flat out", "tied up", "snowed under", "wrong time", "bad time", "good time", "in the middle of", "rush", "driving", "in the car", "lunch", "stepped out", "not at desk", "away from desk", "not in", "not available", "unavailable", "not around", "call back", "callback", "call later", "try later", "try again", "ring back", "later", "atm", "right now", "in an hour", "next week", "tomorrow", "until", "till",
+    ],
+  },
+};
+/* text as the matcher reads it: lower case, apostrophes gone, everything
+   else that isn't a letter or digit a space — "Out-of-office" and "out of
+   office" are the same, so are "can't" and "cant" */
+const nqNorm = (t) => ` ${String(t || "").toLowerCase().replace(/['’`]/g, "").replace(/[^a-z0-9]+/g, " ").trim()} `;
+/* Each term from the start of a word. A short word (or a phrase ending in
+   one) must end there too, a plural s allowed — "ill" isn't "will", "not in"
+   isn't "not interested"; a longer one is a stem — "travel" finds
+   "travelling". Returns the terms a text contains. */
+function nqMatcher(terms) {
+  /* (normalised terms are letters, digits and single spaces — nothing to escape) */
+  const list = [...new Set((terms || []).map((t) => nqNorm(t).trim()).filter((t) => t.length >= 2))].slice(0, 200);
+  const res = list.map((t) => ({ t, re: new RegExp(" " + t + (t.split(" ").pop().length <= 4 ? "s? " : "")) }));
+  return (text) => {
+    const hay = nqNorm(text);
+    return res.filter((r) => r.re.test(hay)).map((r) => r.t);
+  };
+}
+const nqTermsOf = (spec) => [...arr(spec?.terms), ...arr(spec?.concepts).flatMap((k) => NQ_IDEAS[k]?.terms || [])];
+/* Words that only ever mean someone was away or busy. When the assistant
+   answers with a plain word search for one of them ("notes mention
+   conference"), the notes are read by meaning instead, so the meeting, the
+   flight and the flu count too. Words with an everyday business sense stay
+   word searches: "meeting" (booked), "call back", "event", "summit" (a town),
+   "medical" (a kind of practice) and a bare "leave" ("leave a voicemail"). */
+const NQ_AWAY_WORDS = [
+  "conference", "webinar", "trade show", "tradeshow", "expo", "convention", "seminar", "offsite", "retreat",
+  "travel", "trip", "flight", "flying", "abroad", "overseas", "out of town", "on the road", "away", "out of office", "out of the office", "ooo",
+  "holiday", "vacation", "vacay", "on leave", "annual leave", "sick leave", "maternity", "paternity", "parental leave", "pto", "day off", "sabbatical",
+  "hospital", "sick", "sickness", "ill", "illness", "unwell", "flu", "covid", "surgery", "injured", "recovering", "funeral", "bereavement", "family emergency",
+  "busy", "swamped", "slammed", "tied up", "bad time", "wrong time", "unavailable", "not available", "in a meeting", "on a call", "another call",
+  "couldnt talk", "cant talk", "could not talk", "cannot talk", "no time",
+];
+const nqAway = nqMatcher(NQ_AWAY_WORDS);
+/* a find that's really a question of meaning → the notes search for it (or
+   null): only a note-words search, kept with any other part of it as who's
+   read; an "any of" that also counts emails or what was sent stays a find */
+function nqFromFind(fd) {
+  const c = fd?.criteria && typeof fd.criteria === "object" && !Array.isArray(fd.criteria) ? fd.criteria : null;
+  if (!c) return null;
+  const any = c.anyOf && typeof c.anyOf === "object" && !Array.isArray(c.anyOf) ? c.anyOf : null;
+  if (any && Object.keys(any).some((k) => k !== "noteText" && arr(any[k]).length)) return null;
+  const words = [c.noteText, ...arr(any?.noteText)].map((x) => clip(x, 80)).filter(Boolean);
+  if (!words.length || !words.some((w) => nqAway(w).length)) return null;
+  const scope = Object.fromEntries(Object.entries(c).filter(([k]) => !["noteText", "anyOf", "limit"].includes(k)));
+  return {
+    find: fd,
+    words,
+    spec: { concepts: ["unavailable"], terms: words, scope },
+    reply: `Reading your notes by meaning, not just for “${words[0]}” — anyone who couldn't talk when you called: in a meeting, at an event, travelling, on leave, sick or in hospital, or just busy.`,
+  };
+}
+/* everything written about someone: their notes, every touch point's note
+   and memo, and a call's outcome when it says something about them ("Asked
+   to call back", a gatekeeper) — a bare "No answer" says nothing */
+const NQ_TELLING_OUTCOMES = ["callback", "gatekeeper"];
+function nqWritten(rec) {
+  const parts = [rec?.notes || ""];
+  (rec?.touchpoints || []).forEach((t) => {
+    parts.push(t.note || "", tpMemo(t));
+    if (isCallTouch(t) && NQ_TELLING_OUTCOMES.includes(t.outcome)) parts.push(callOutcome(t.outcome)?.label || "");
+  });
+  return parts.filter((x) => String(x || "").trim()).join("\n");
+}
+/* who's read: everyone in scope with anything written — the ones whose
+   notes touch on the idea first (the most of its words, then the most
+   recent), and the rest kept for "read everyone else too" */
+function nqPeople(st, spec) {
+  const scope = spec?.scope && typeof spec.scope === "object" && !Array.isArray(spec.scope) ? spec.scope : {};
+  const match = nqMatcher(nqTermsOf(spec));
+  const rows = findPeople(st, { ...scope, who: scope.who || "all" })
+    .map((p) => ({ id: p.id, text: nqWritten(p.rec), last: lastActivityDate(p.rec) || "" }))
+    .filter((x) => x.text.trim())
+    .map((x) => ({ ...x, hits: match(x.text) }));
+  const recent = (a, b) => b.last.localeCompare(a.last);
+  return {
+    likely: rows.filter((x) => x.hits.length).sort((a, b) => b.hits.length - a.hits.length || recent(a, b)).map((x) => x.id),
+    rest: rows.filter((x) => !x.hits.length).sort(recent).map((x) => x.id),
+  };
+}
+/* what's written about one person, compact: their notes, then the touches
+   that have something written, oldest first, each with its date */
+function nqDigest(st, id) {
+  const r = locateRecord(st, id);
+  if (!r || r.kind === "account") return "";
+  const x = r.kind === "contact" ? r.c : r.app;
+  const head = r.kind === "contact" ? `### ${id} | ${x.name || "?"} | ${x.position || "-"} | ${r.acc.company || "?"}` : `### ${id} | ${x.contact || "-"} | ${x.role || "-"} | ${x.company || "?"} (job lead)`;
+  const lines = [head];
+  if ((x.notes || "").trim()) lines.push(`my notes: ${clip(x.notes, 500)}`);
+  [...(x.touchpoints || [])]
+    .filter((t) => String(t.note || "").trim() || tpMemo(t))
+    .sort((a, b) => (a.at || a.date || "").localeCompare(b.at || b.date || ""))
+    .slice(-10)
+    .forEach((t) => lines.push(`- ${t.date || "?"} ${t.channel || "?"}${isCallTouch(t) ? ` (${callConnected(t) ? "connected" : "not reached"})` : ""}: ${clip(t.note, 240)}${tpMemo(t) ? ` — MY NOTE: ${clip(tpMemo(t), 240)}` : ""}`));
+  return lines.join("\n");
+}
+const NQ_SYSTEM = `You are the CRM assistant inside Flight Deck, an outreach CRM. You read what the user wrote about people — their notes and call notes — and say who fits what the user is looking for. You match by MEANING, not by words: the same situation is written many ways, and the same word can mean something else. Judge only from what is written; never invent. Reply with one JSON object only: no markdown, no text before or after it.`;
+function nqPrompt(st, ids, job) {
+  const kinds = (job.groups || []).map((g, i) => `${i + 1}. ${g}`).join("\n");
+  return `TODAY: ${today()}
+THE USER ASKED: "${job.question || job.idea}"
+LOOKING FOR: ${job.idea}
+${kinds ? `KINDS — put each match in one of these:\n${kinds}\n` : ""}
+HOW TO JUDGE
+- Match the idea, not the words. The user's examples stand for the whole kind of thing: "at a conference" also covers a webinar, a trade show, an offsite; "unavailable" covers anything that kept them from talking then — a meeting, an event, travel, leave, illness or a family matter, or just being busy.
+- A word alone isn't a match: "Summit, NJ" is a place, "Meeting booked" is a booked meeting, "I'll call back in 60 days" is the user's own plan — none of those is the idea. Read the whole note.
+- The newest note counts most: if a later note shows it's over, it isn't a match.
+- For each match: the kind, their words from the note that show it (a short quote as written, under 15 words), that note's date, and "until" — when they're back or asked to be called — as a real date worked out from the note's date ("call back Monday" written Thu 2026-11-26 → 2026-11-30; "on leave for two weeks" written 2026-11-10 → 2026-11-24), only when the note says so. Then one next step.
+
+Reply with ONE JSON object, the matches first:
+{"verdicts": [{"id": "<id>", "match": true|false, "kind": <the kind's number>, "quote": "their words", "date": "YYYY-MM-DD", "until": "YYYY-MM-DD", "why": "under 15 words", "next": "under 12 words"}]}
+Give {"id","match"} for EVERY person below, using the id exactly; the other fields only for matches.
+
+PEOPLE:
+${ids.map((id) => nqDigest(st, id)).join("\n\n")}`;
+}
+/* one verdict, made safe: the kind by number or by name */
+function nqClean(v, job) {
+  if (!v || typeof v !== "object" || v.id == null || v.id === "") return null;
+  if (!(v.match === true || v.match === "true")) return { id: String(v.id), match: false };
+  const groups = job.groups || [];
+  const n = num(v.kind);
+  let group = n != null && groups[Math.round(n) - 1] ? Math.round(n) - 1 : -1;
+  const said = typeof v.kind === "string" ? nqNorm(v.kind).trim() : "";
+  if (group === -1 && said) group = groups.findIndex((g) => nqNorm(g).includes(` ${said} `) || ` ${said} `.includes(nqNorm(g)));
+  return { id: String(v.id), match: true, group, quote: clip(v.quote, 160), date: isIsoDay(v.date) ? v.date : "", until: isIsoDay(v.until) ? v.until : "", why: clip(v.why, 160), next: clip(v.next, 140) };
+}
+/* who a match is, kept with it so the card can show them after a reload */
+const nqWho = (st, id) => {
+  const r = locateRecord(st, id);
+  return r?.kind === "contact" ? { kind: "contact", name: r.c.name || "Unnamed", company: r.acc.company || "" } : r?.kind === "lead" ? { kind: "lead", name: r.app.contact || r.app.role || "Lead", company: r.app.company || "" } : { kind: "", name: "?", company: "" };
+};
+/* ---- the job behind a card ---- */
+function nqNewJob(st, spec = {}) {
+  const base = arr(spec.concepts).map((k) => NQ_IDEAS[k]).find(Boolean) || null;
+  const groups = (Array.isArray(spec.groups) ? spec.groups : []).map((g) => clip(typeof g === "string" ? g : g?.label || "", 60)).filter(Boolean).slice(0, 8);
+  const { likely, rest } = nqPeople(st, spec);
+  const question = clip(spec.question || spec.idea || "", 240);
+  const idea = clip(spec.idea, 400) || base?.idea || question;
+  return {
+    id: uid(),
+    question,
+    idea,
+    groups: groups.length ? groups : base?.groups || [],
+    label: clip(spec.label, 70) || (!clip(spec.idea, 400) && base?.label) || clip(idea, 60),
+    scope: spec.scope && typeof spec.scope === "object" && !Array.isArray(spec.scope) ? spec.scope : {},
+    likely,
+    rest,
+    restQueued: false,
+    total: likely.length,
+    queue: [...likely],
+    matches: [],
+    seen: new Set(),
+    reading: new Set(),
+    missing: [],
+    status: "new",
+    error: "",
+    taken: 0,
+    version: 0,
+    startedAt: Date.now(),
+  };
+}
+/* a card back into a job: what's been read stays read; the unread and the
+   ones that didn't come back are read next */
+function nqJobFrom(m) {
+  const q = m?.nq || {};
+  const likely = Array.isArray(q.likely) ? q.likely : [];
+  const rest = Array.isArray(q.rest) ? q.rest : [];
+  const queue = [...new Set([...(q.unread || []), ...(q.missing || [])])];
+  const all = [...likely, ...(q.restQueued ? rest : [])];
+  const matches = Array.isArray(q.matches) ? q.matches : [];
+  return {
+    id: q.jobId || uid(),
+    question: q.question || "",
+    idea: q.idea || "",
+    groups: Array.isArray(q.groups) ? q.groups : [],
+    label: q.label || "",
+    scope: q.scope || {},
+    likely,
+    rest,
+    restQueued: !!q.restQueued,
+    total: all.length,
+    queue,
+    matches,
+    seen: new Set(all.filter((id) => !queue.includes(id))),
+    reading: new Set(),
+    missing: [],
+    status: "new",
+    error: "",
+    taken: NQ_LANES,
+    version: 0,
+    startedAt: m?.at || Date.now(),
+  };
+}
+/* everyone else with notes, read after the likely ones */
+function nqWithRest(job) {
+  if (job.restQueued) return job;
+  const more = job.rest.filter((id) => !job.seen.has(id) && !job.queue.includes(id));
+  job.queue.push(...more);
+  job.restQueued = true;
+  job.total = job.likely.length + job.rest.length;
+  return job;
+}
+const nqGroupName = (job, g) => (g >= 0 && job.groups[g]) || "Other";
+function nqText(job) {
+  const n = job.matches.length;
+  const read = job.seen.size;
+  const head =
+    job.status === "running" || job.status === "new"
+      ? `🔎 Reading notes for “${job.label}” — ${read} of ${job.total} read, ${n} fit so far`
+      : `${job.status === "done" ? "🔎" : job.status === "error" ? "⚠" : "■"} Searched notes for “${job.label}” — ${n} fit of ${read} read${job.status === "done" ? "" : ` (stopped${job.error ? `: ${job.error}` : ""})`}`;
+  const byGroup = new Map();
+  job.matches.forEach((x) => byGroup.set(x.group, [...(byGroup.get(x.group) || []), x]));
+  const lines = [...byGroup.entries()].map(([g, xs]) => `${nqGroupName(job, g)} (${xs.length}): ${xs.slice(0, 12).map((x) => `${x.name} (${x.company || "?"}) [${x.id}]${x.until ? ` back ${x.until}` : ""}`).join(", ")}${xs.length > 12 ? ` +${xs.length - 12} more` : ""}`);
+  return clip(`${head}${lines.length ? ` — ${lines.join("; ")}` : ""}`, 2400);
+}
+const nqBusy = (job) => `Reading notes — ${job.seen.size} of ${job.total} read · ${job.matches.length} fit so far…`;
+/* the card's snapshot of a job; `keep` carries what was done from the card */
+function nqMessage(job, keep = {}) {
+  return {
+    role: "assistant",
+    kind: "notesearch",
+    text: nqText(job),
+    nq: {
+      v: 1,
+      jobId: job.id,
+      question: job.question,
+      idea: job.idea,
+      groups: job.groups,
+      label: job.label,
+      scope: job.scope,
+      likely: job.likely,
+      rest: job.rest,
+      restQueued: job.restQueued,
+      total: job.total,
+      read: job.seen.size,
+      /* the ones being read right now count as unread until their verdict is
+         in — closed mid-read, they're read again on Carry on */
+      unread: [...new Set([...(job.reading || [])].filter((id) => !job.seen.has(id)).concat(job.queue))],
+      missing: [...job.missing],
+      matches: job.matches,
+      status: job.status,
+      error: job.error,
+      finishedAt: job.finishedAt || null,
+      ...keep,
+    },
+    at: job.startedAt,
+  };
+}
+/* a call-back on the day each match said they're back (today if that's passed) */
+function nqCallbacks(st, matches) {
+  const t = today();
+  return (matches || []).filter((x) => x.until && locateRecord(st, x.id)).map((x) => ({ type: "add_followup", id: x.id, date: x.until < t ? t : x.until, channel: "Phone call" }));
 }
 
 const AGENT_STORE = "fd-agent-chat";
@@ -25511,6 +26174,7 @@ const writeAgentChat = (msgs) => {
 };
 const PIPELINE_ASK = "📊 Break down my pipeline — where it leaks, what's missing, and what to improve";
 const NURTURE_ASK = "🌱 Go through my nurture plans and cadences — who's going quiet or cold, and what should each of them get next?";
+const DEALS_ASK = "🧊 Who got cold feet after booking a discovery call or getting a proposal — still a go, needs nurturing, or not pushing through?";
 const AGENT_STARTERS = [
   "How many dials does it take me to land a client — and when will I get there at my pace?",
   "Which of my lists converts best, and where should I put more effort?",
@@ -25569,7 +26233,10 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
   const onUndo = fn("onUndo");
   const setPicks = fn("setPicks");
   const msgsRef = h.msgsRef;
-  const lastNsIdx = msgs.map((x) => x.kind === "nextsteps").lastIndexOf(true);
+  /* the newest next-steps card, and the newest deal check, each keep their buttons */
+  const lastNsIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode !== "deals").lastIndexOf(true);
+  const lastDcIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode === "deals").lastIndexOf(true);
+  const lastNqIdx = msgs.map((x) => x.kind === "notesearch").lastIndexOf(true);
   return (
     <>
       {start > 0 && (
@@ -25605,8 +26272,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
         <div key={i} style={{ display: "flex", justifyContent: mine ? "flex-end" : "flex-start", marginBottom: 10 }}>
           <div
             style={{
-              maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "projection" || m.kind === "nextsteps" ? "100%" : "88%",
-              ...(m.kind === "nextsteps" ? { width: "100%", boxSizing: "border-box" } : {}),
+              maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "projection" || m.kind === "nextsteps" || m.kind === "notesearch" ? "100%" : "88%",
+              ...(m.kind === "nextsteps" || m.kind === "notesearch" ? { width: "100%", boxSizing: "border-box" } : {}),
               background: mine ? "rgba(125,176,247,0.12)" : C.panel,
               border: `1px solid ${mine ? C.blue : m.error ? C.red : C.panelEdge}`,
               borderRadius: 12,
@@ -25623,7 +26290,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 REVIEWED {rv.offset + 1}–{rv.offset + (rv.size || 0)} OF {rv.poolIds.length}
               </div>
             )}
-            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === lastNsIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.text}
+            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.text}
             {(m.error || m.stopped) && m.retry && i === msgs.length - 1 && (
               <div style={{ marginTop: 6 }}>
                 <button onClick={() => retry(i)} disabled={!!busy} style={{ ...smallBtn, color: C.amber, borderColor: C.amber }}>
@@ -26092,11 +26759,14 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
   /* a search or review that was running when the app closed can't still be running */
   useEffect(() => {
     const cut = (m) =>
-      (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")) || (m.kind === "review" && m.review?.v === 2 && (m.review.status === "running" || m.review.status === "new")) || (m.kind === "nextsteps" && (m.ns?.status === "running" || m.ns?.status === "new"));
+      (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")) ||
+      (m.kind === "review" && m.review?.v === 2 && (m.review.status === "running" || m.review.status === "new")) ||
+      (m.kind === "nextsteps" && (m.ns?.status === "running" || m.ns?.status === "new")) ||
+      (m.kind === "notesearch" && (m.nq?.status === "running" || m.nq?.status === "new"));
     /* a plan half-written when the app closed is planned again on Carry on */
     const nsStopped = (m) => {
       const ns = { ...m.ns, status: "stopped", writing: [], plans: Object.fromEntries(Object.entries(m.ns.plans || {}).filter(([, pl]) => pl && !pl.partial)) };
-      return { ...m, ns, text: nsText({ ...nsJobFrom({ ...m, ns }), status: "stopped" }) };
+      return { ...m, ns, text: nsJobText({ ...nsJobFrom({ ...m, ns }), status: "stopped" }) };
     };
     if (msgsRef.current.some(cut))
       commit(
@@ -26107,6 +26777,8 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
             ? { ...m, lo: { ...m.lo, status: "stopped" }, text: loJobText({ ...m.lo, status: "stopped" }) }
             : m.kind === "nextsteps"
             ? nsStopped(m)
+            : m.kind === "notesearch"
+            ? { ...m, nq: { ...m.nq, status: "stopped" }, text: nqText({ ...nqJobFrom(m), status: "stopped" }) }
             : { ...m, review: { ...m.review, status: "stopped" }, text: rvText({ ...rvJobFrom(m), status: "stopped" }) }
         )
       );
@@ -26240,10 +26912,11 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       if (!job.dirty) return;
       job.dirty = false;
       /* what's arrived since the last redraw, read as far as it goes */
+      const clean = job.mode === "deals" ? dcPlan : cleanPlan;
       job.fresh.forEach((id) => {
         const p = job.people.find((x) => x.id === id);
         const pj = parsePartialJson(job.raw.get(id));
-        if (p && job.drafts.has(id)) job.drafts.set(id, { ...cleanPlan(pj?.value, id, p.kind, true), writing: pj?.writing || "" });
+        if (p && job.drafts.has(id)) job.drafts.set(id, { ...clean(pj?.value, id, p.kind, true), writing: pj?.writing || "" });
       });
       job.fresh.clear();
       const cur = msgsRef.current;
@@ -26257,25 +26930,26 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     else if (!job.timer) job.timer = setTimeout(flush, 150);
   };
   const nsOne = async (job, p, signal) => {
+    const deals = job.mode === "deals";
     try {
       const plan = await withRetry(
         async () => {
           job.raw.set(p.id, "");
-          job.drafts.set(p.id, { ...cleanPlan(null, p.id, p.kind, true), writing: "" });
+          job.drafts.set(p.id, { ...(deals ? dcPlan : cleanPlan)(null, p.id, p.kind, true), writing: "" });
           nsCommit(job);
           const raw = await callAIStream({
             ...ai,
             signal,
-            system: NS_SYSTEM,
-            user: nsPrompt(stateRef.current, p, job),
+            system: deals ? DC_SYSTEM : NS_SYSTEM,
+            user: deals ? dcPrompt(stateRef.current, p) : nsPrompt(stateRef.current, p, job),
             onText: (text) => {
               job.raw.set(p.id, text);
               job.fresh.add(p.id);
               nsCommit(job);
             },
           });
-          const out = parsePlanReply(raw, p);
-          if (!out) throw new Error("The reply wasn't a plan.");
+          const out = deals ? parseDcReply(raw, p, locateRecord(stateRef.current, p.id)) : parsePlanReply(raw, p);
+          if (!out) throw new Error(deals ? "The reply wasn't a verdict." : "The reply wasn't a plan.");
           return out;
         },
         { signal }
@@ -26304,7 +26978,15 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     job.total = job.people.length;
     job.queue = job.queue.filter((id) => job.people.some((p) => p.id === id));
     if (!job.total) {
-      push(null, { role: "assistant", text: "Nobody from that run is in the CRM any more — there's no one to plan." });
+      push(null, {
+        role: "assistant",
+        text:
+          job.mode !== "deals"
+            ? "Nobody from that run is in the CRM any more — there's no one to plan."
+            : (job.scope?.ids || []).length
+            ? "I couldn't find them among your account contacts — the cold feet check reads contacts on your accounts."
+            : `There are no ${job.label} to check — nobody with a discovery call booked, in talks, or with a 📄 proposal out who hasn't signed or been closed.`,
+      });
       return;
     }
     job.status = "running";
@@ -26328,11 +27010,24 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     job.status = stopRef.current || signal?.aborted ? "stopped" : job.fatal ? "error" : untried ? "stopped" : "done";
     job.finishedAt = Date.now();
     nsCommit(job, true);
+    if (job.mode === "deals") {
+      const n = (k) => job.people.filter((p) => job.plans.get(p.id)?.verdict === k).length;
+      if (job.status === "done") notify("done", `Cold feet check done — ${n("go")} still a go, ${n("nurture")} to nurture, ${n("lost")} not pushing through`);
+      else if (job.status === "stopped") notify("done", `Cold feet check stopped — ${job.plans.size} of ${job.total} checked`);
+      else notify("error", `Cold feet check stopped: ${job.error} — open the assistant to carry on`);
+      return;
+    }
     const now = job.people.filter((p) => job.plans.get(p.id)?.priority === "today").length;
     if (job.status === "done") notify("done", `Next steps ready — ${job.plans.size} planned${now ? `, ${now} to act on today` : ""}`);
     else if (job.status === "stopped") notify("done", `Next steps stopped — ${job.plans.size} of ${job.total} planned`);
     else notify("error", `Next steps stopped: ${job.error} — open the assistant to carry on`);
   };
+  /* 🧊 every deal past a booked call — or the ones asked about — judged one by one */
+  const dealCheck = (opts = {}, ask = "") =>
+    guard(async () => {
+      if (ask) push(null, { role: "user", text: ask });
+      await runNextSteps(dcNewJob(stateRef.current, opts));
+    });
   /* the run summary's "Ask the assistant for next steps" */
   const nextStepsFor = (run) =>
     guard(async () => {
@@ -26351,11 +27046,123 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
   /* everyone again, from the CRM as it is now, on a new card */
   const nsAgain = (m) =>
     guard(async () => {
+      if (m.ns?.mode === "deals") {
+        push(null, { role: "user", text: "↻ Check those deals again" });
+        await runNextSteps(dcNewJob(stateRef.current, m.ns.scope || {}));
+        return;
+      }
       const run = (stateRef.current.callRuns || []).find((r) => r.id === m.ns?.runId);
       const job = run ? nsNewJob(stateRef.current, run) : { ...nsJobFrom({ ns: { ...m.ns, plans: {}, failed: [] } }), id: uid(), startedAt: Date.now() };
       push(null, { role: "user", text: `↻ Plan the ${job.label} again` });
       await runNextSteps(job);
     });
+
+  /* ---- searching notes by meaning ----
+     The likely people first, NQ_LANES batches at a time; every match shows
+     on the card as soon as its verdict is written. */
+  const nqCommit = (job, now = false) => {
+    job.dirty = true;
+    const flush = () => {
+      clearTimeout(job.timer);
+      job.timer = null;
+      if (!job.dirty) return;
+      job.dirty = false;
+      const cur = msgsRef.current;
+      const i = cur.findIndex((x) => x.kind === "notesearch" && x.nq?.jobId === job.id);
+      /* call-backs set from the card while it's still reading are kept */
+      const msg = nqMessage(job, i === -1 || !cur[i].nq?.cb ? {} : { cb: cur[i].nq.cb });
+      commit(i === -1 ? [...cur, msg] : cur.map((x, k) => (k === i ? msg : x)));
+      if (job.status === "running") setBusy(`${nqBusy(job)}${stopRef.current ? " — stopping…" : ""}`);
+    };
+    if (now) flush();
+    else if (!job.timer) job.timer = setTimeout(flush, 150);
+  };
+  const nqBatch = async (job, batch, signal) => {
+    const inBatch = new Set(batch);
+    const take = (raw) => {
+      const v = nqClean(raw, job);
+      if (!v || !inBatch.has(v.id) || job.seen.has(v.id)) return;
+      job.seen.add(v.id);
+      job.reading.delete(v.id);
+      if (v.match) job.matches.push({ ...v, ...nqWho(stateRef.current, v.id) });
+      job.version++;
+    };
+    try {
+      await withRetry(
+        async () => {
+          const ids = batch.filter((id) => !job.seen.has(id));
+          if (!ids.length) return;
+          const raw = await callAIStream({
+            ...ai,
+            signal,
+            system: NQ_SYSTEM,
+            user: nqPrompt(stateRef.current, ids, job),
+            onText: (text) => {
+              const before = job.version;
+              partialVerdicts(text).forEach(take);
+              if (job.version !== before) nqCommit(job);
+            },
+          });
+          const all = parsePartialJson(raw)?.value?.verdicts;
+          (Array.isArray(all) ? all : []).forEach(take);
+          const left = ids.filter((id) => !job.seen.has(id));
+          if (left.length) throw new Error(left.length === ids.length ? "The reply wasn't a list of verdicts." : `${left.length} came back without a verdict.`);
+        },
+        { signal }
+      );
+      job.fails = 0;
+    } catch (e) {
+      const left = batch.filter((id) => !job.seen.has(id));
+      /* stopped: back to the front of the queue, to carry on from */
+      if (isAbort(e) || signal?.aborted) {
+        job.queue.unshift(...left);
+        return;
+      }
+      job.missing.push(...left.filter((id) => !job.missing.includes(id)));
+      job.error = e.message || "no reply";
+      job.fails = (job.fails || 0) + 1;
+      /* a missing key, or one failure after another: stop rather than fail every batch */
+      if (!isRetryable(e) || job.fails >= 3) job.fatal = true;
+    } finally {
+      batch.forEach((id) => job.reading.delete(id));
+    }
+    nqCommit(job);
+  };
+  const runNotesSearch = async (job) => {
+    job.status = "running";
+    job.error = "";
+    job.fails = 0;
+    job.fatal = false;
+    job.finishedAt = null;
+    nqCommit(job, true);
+    setBusy(nqBusy(job));
+    const signal = abortRef.current?.signal;
+    const lane = async () => {
+      while (!stopRef.current && !signal?.aborted && !job.fatal && job.queue.length) {
+        const n = job.taken < NQ_LANES ? NQ_FIRST : NQ_BATCH;
+        job.taken++;
+        /* deleted since the search started: nothing to read */
+        const batch = job.queue.splice(0, n).filter((id) => locateRecord(stateRef.current, id));
+        batch.forEach((id) => job.reading.add(id));
+        if (batch.length) await nqBatch(job, batch, signal);
+      }
+    };
+    await Promise.all(Array.from({ length: NQ_LANES }, lane));
+    job.status = stopRef.current || signal?.aborted ? "stopped" : job.fatal ? "error" : "done";
+    job.finishedAt = Date.now();
+    nqCommit(job, true);
+    if (job.status === "done") notify("done", `Notes read — ${job.matches.length} fit “${job.label}”`);
+    else if (job.status === "error") notify("error", `Reading notes stopped: ${job.error} — open the assistant to carry on`);
+  };
+  const nqCard = (m) => (x) => x.kind === "notesearch" && x.nq?.jobId === m.nq?.jobId;
+  const nqCarryOn = (m) => guard(() => runNotesSearch(nqJobFrom(msgsRef.current.find(nqCard(m)) || m)));
+  /* everyone else with notes, in case they put it differently */
+  const nqReadRest = (m) => guard(() => runNotesSearch(nqWithRest(nqJobFrom(msgsRef.current.find(nqCard(m)) || m))));
+  /* the matches as a list, to act on together */
+  const nqShowList = (m) => {
+    const ids = (m.nq?.matches || []).map((x) => x.id).filter((id) => locateRecord(stateRef.current, id));
+    if (ids.length) push(null, { role: "assistant", kind: "found", ids, criteria: {}, text: `${ids.length} ${ids.length === 1 ? "person fits" : "people fit"} “${m.nq.label}”` });
+  };
 
   /* who to write to, then (unless the reference is settled) ask which Copy
      library email to model them on */
@@ -26698,7 +27505,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
-          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps) throw new Error("Empty reply.");
+          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
@@ -26740,6 +27547,12 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         const add = loAddAction(msgsRef.current, out.loAdd.list);
         out = add ? { ...out, actions: [...out.actions, add] } : { ...out, reply: `${out.reply ? `${out.reply}\n\n` : ""}There are no LeadOcean results in this chat to add yet.` };
       }
+      /* a word search for being away or busy is read by meaning instead —
+         "conference" finds the meeting, the flight and the flu too */
+      if (!out.notesSearch) {
+        const up = out.finds.map((fd) => nqFromFind(fd)).find(Boolean);
+        if (up) out = { ...out, finds: out.finds.filter((fd) => fd !== up.find), notesSearch: up.spec, reply: out.actions.length && out.reply ? `${out.reply}\n\n${up.reply}` : up.reply };
+      }
       const next = push(history, { role: "assistant", text: out.reply || "(no reply)", actions: out.actions, at: Date.now() });
       /* the numbers it's talking about, as a card under the reply */
       if (out.report && !reportShown) {
@@ -26773,7 +27586,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         const short = lim != null && lim > 0 && found.length < lim;
         push(null, { role: "assistant", kind: "found", criteria: fd.criteria || {}, ids: found.map((p) => p.id), text: short ? `Only ${found.length} of the ${Math.round(lim)} you asked for match — ${findSummary(fd.criteria, stateRef.current)}` : `${found.length} ${found.length === 1 ? "match" : "matches"} — ${findSummary(fd.criteria, stateRef.current)}` });
       });
-      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
+      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps && !out.notesSearch && !out.dealCheck) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
       /* the model asked to read the detail — run the first batch straight away */
       if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label, changes: out.review.changes === true }, next);
       if (out.segment) await runSegment(out.segment);
@@ -26787,6 +27600,10 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         if (!run) push(null, { role: "assistant", text: "There's no finished call run yet — end a run on the Calls page, then ask again." });
         else await runNextSteps(nsNewJob(stateRef.current, run));
       }
+      /* notes read by meaning: the question as the user put it rides along */
+      if (out.notesSearch) await runNotesSearch(nqNewJob(stateRef.current, { ...out.notesSearch, question: out.notesSearch.question || history.filter((x) => x.role === "user").pop()?.text || "" }));
+      /* deals past a booked call: the ones named, or the stage asked for, or all of them */
+      if (out.dealCheck) await runNextSteps(dcNewJob(stateRef.current, { ids: Array.isArray(out.dealCheck.ids) ? out.dealCheck.ids : out.dealCheck.id ? [out.dealCheck.id] : [], stage: out.dealCheck.stage }));
       if (out.leadocean) {
         /* the size the user spelled out goes with the search, exactly */
         const spec = { ...out.leadocean, asked: loAskedFrom(history) };
@@ -26864,6 +27681,8 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       push(null, { role: "user", text: NURTURE_ASK });
       await runChat(push(null, nurtureMessage(crmAnalytics(stateRef.current))));
     });
+  /* 🧊 every deal past a booked call, judged one by one */
+  const startDeals = () => dealCheck({}, DEALS_ASK);
   /* a gap's Show: exactly the people in it, as a list you can act on */
   const showFind = (criteria, label) => {
     const found = findPeople(stateRef.current, criteria || {});
@@ -26872,12 +27691,14 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
   };
 
   const showOlder = () => setOlderShown((n) => n + AGENT_RECENT);
-  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, showFind, nsCarryOn, nsRedo, nsAgain });
+  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, showFind, nsCarryOn, nsRedo, nsAgain, nqCarryOn, nqReadRest, nqShowList });
   /* Closing only hides the panel: it stays mounted, so a review or research
      run keeps going in the background and reports back when it's done. */
   if (!open) return null;
   const shell = isDesktop ? { position: "fixed", top: 0, right: 0, bottom: 0, width: 440, borderLeft: `1px solid ${C.panelEdge}` } : { position: "fixed", inset: 0 };
   const smallBtn = { background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 8, fontSize: 11, padding: "4px 9px", cursor: "pointer" };
+  /* the five things to start fit one row of the desktop panel */
+  const actBtn = { ...smallBtn, padding: "4px 8px" };
   const lastReviewIdx = msgs.map((m) => m.kind === "review").lastIndexOf(true);
   return (
     <div onTouchStart={(e) => e.stopPropagation()} onTouchEnd={(e) => e.stopPropagation()} style={{ ...shell, background: C.bg, zIndex: 58, display: "flex", flexDirection: "column", boxShadow: "-12px 0 32px rgba(0,0,0,0.35)" }}>
@@ -26903,18 +27724,21 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             </button>
           </div>
         </div>
-        <div data-agent-actions style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
-          <button onClick={startReview} disabled={!!busy} title="Read your notes, most promising first — anyone worth following up shows the moment they're found" style={{ ...smallBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
+        <div data-agent-actions style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 8 }}>
+          <button onClick={startReview} disabled={!!busy} title="Read your notes, most promising first — anyone worth following up shows the moment they're found" style={{ ...actBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
             🔍 Review
           </button>
-          <button data-pipeline-start onClick={startPipeline} disabled={!!busy} title="Break your whole pipeline down — every stage, where it leaks, what's missing and what to improve" style={{ ...smallBtn, color: C.amber, borderColor: C.amber, opacity: busy ? 0.5 : 1 }}>
+          <button data-pipeline-start onClick={startPipeline} disabled={!!busy} title="Break your whole pipeline down — every stage, where it leaks, what's missing and what to improve" style={{ ...actBtn, color: C.amber, borderColor: C.amber, opacity: busy ? 0.5 : 1 }}>
             📊 Pipeline
           </button>
-          <button data-nurture-start onClick={startNurture} disabled={!!busy} title="Who's going quiet or gone cold, whose plan has run out, whose cadence never reached them — and a plan for each, for you to approve" style={{ ...smallBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
+          <button data-nurture-start onClick={startNurture} disabled={!!busy} title="Who's going quiet or gone cold, whose plan has run out, whose cadence never reached them — and a plan for each, for you to approve" style={{ ...actBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
             🌱 Nurture
           </button>
+          <button data-deals-start onClick={startDeals} disabled={!!busy} title="Everyone who booked a discovery call or got a proposal and hasn't signed — still a go, needs nurturing, or not pushing through, with the words from your notes it rests on" style={{ ...actBtn, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            🧊 Cold feet
+          </button>
           {canSearch && (
-            <button onClick={startResearch} disabled={!!busy} title={`Look up accounts with no industry on the web, ${RESEARCH_BATCH} at a time, and tag them`} style={{ ...smallBtn, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            <button onClick={startResearch} disabled={!!busy} title={`Look up accounts with no industry on the web, ${RESEARCH_BATCH} at a time, and tag them`} style={{ ...actBtn, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
               🌐 Research
             </button>
           )}
@@ -26931,7 +27755,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         {msgs.length === 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 4 }}>
-              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes, most promising first, and shows each person worth chasing the moment they&apos;re found. 📊 Pipeline breaks the whole CRM down — every stage, where it leaks, what&apos;s missing. 🌱 Nurture goes through everyone going quiet or cold and plans their next touches.
+              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes, most promising first, and shows each person worth chasing the moment they&apos;re found. 📊 Pipeline breaks the whole CRM down — every stage, where it leaks, what&apos;s missing. 🌱 Nurture goes through everyone going quiet or cold and plans their next touches. 🧊 Cold feet checks every deal past a booked discovery call — still a go, needs nurturing, or not pushing through.
               {canSearch ? ` 🌐 Research looks companies up on the web and tags them by industry.` : ""} Nothing changes until you press Apply.
             </div>
             <button onClick={startPipeline} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
@@ -26939,6 +27763,9 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             </button>
             <button onClick={startNurture} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
               {NURTURE_ASK}
+            </button>
+            <button data-deals-starter onClick={startDeals} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
+              {DEALS_ASK}
             </button>
             {AGENT_STARTERS.map((t) => (
               <button key={t} onClick={() => send(t)} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
@@ -28239,7 +29066,8 @@ const NS_PLAN_ACTIONS = new WeakMap();
 function nsPlanActions(pl, p) {
   let a = NS_PLAN_ACTIONS.get(pl);
   if (!a) {
-    a = nsActions(pl.actions, p.id, p.kind);
+    /* a deal's verdict may also end a nurture plan and leave a note */
+    a = nsActions(pl.actions, p.id, p.kind, pl.verdict ? DC_ACTION_TYPES : NS_ACTION_TYPES);
     NS_PLAN_ACTIONS.set(pl, a);
   }
   return a;
@@ -28284,9 +29112,14 @@ class Boundary extends Component {
 }
 const nsPill = (color) => ({ fontFamily: mono, fontSize: 9, fontWeight: 800, letterSpacing: "0.08em", color, border: `1px solid ${color}`, borderRadius: 999, padding: "2px 7px", whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1.3 });
 const NS_APPLY_BTN = (on) => ({ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 12px", borderRadius: 9, border: "none", background: on ? C.amber : C.panelEdge, color: "#141a12", opacity: on ? 1 : 0.5, cursor: on ? "pointer" : "default" });
-function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, applied, onUndo, onRedo, h, state }) {
+function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, applied, onUndo, onRedo, h, state, deals = false }) {
   const pr = nsPriority(plan?.priority);
-  const color = pr ? pr.color : C.panelEdge;
+  /* a deal check shows its verdict where next steps show the priority */
+  const vd = deals ? dcVerdict(plan?.verdict) : null;
+  const sure = deals ? dcSure(plan?.sure) : null;
+  /* a saved card is read back as written — only real quotes are drawn */
+  const evidence = deals && Array.isArray(plan?.evidence) ? plan.evidence.filter((e) => e && typeof e === "object" && typeof e.quote === "string" && e.quote) : [];
+  const color = deals ? vd?.color || C.panelEdge : pr ? pr.color : C.panelEdge;
   const [open, setOpen] = useState({});
   const [full, setFull] = useState(null);
   const nextCh = plan?.next?.channel || "";
@@ -28294,8 +29127,9 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
   const auto = { say: nextCh === "Phone call" || nextCh === "Meeting", obj: false, email: nextCh === "Cold email" };
   const isOpen = (k) => (k in open ? open[k] : auto[k]);
   const done = !!plan && !plan.partial && !live;
-  /* someone you didn't reach, or one to close out: the plan's first line until you open it */
-  const short = !p.reached || plan?.priority === "close";
+  /* someone you didn't reach, or one to close out: the plan's first line until
+     you open it — a deal's verdict is always shown whole, with why */
+  const short = !deals && (!p.reached || plan?.priority === "close");
   const compact = done && (full == null ? short : !full);
   const steps = plan ? [plan.next, ...(plan.then || [])].filter(Boolean) : [];
   const has = !!plan && !!(plan.headline || plan.read || steps.length);
@@ -28324,7 +29158,17 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           </RecordLink>
           <span style={{ color: C.muted }}> · {p.company || "?"}</span>
         </div>
-        {pr ? (
+        {deals ? (
+          vd ? (
+            <span data-dc-verdict={vd.key} style={nsPill(vd.color)}>
+              {vd.icon} {vd.label.toUpperCase()}
+              {/* not sure: the way it leans, as a question */}
+              {sure?.key === "unsure" ? "?" : ""}
+            </span>
+          ) : live ? (
+            <span style={nsPill(C.muted)}>…</span>
+          ) : null
+        ) : pr ? (
           <span data-ns-pri={pr.key} style={nsPill(pr.color)}>
             {pr.icon} {pr.label.toUpperCase()}
           </span>
@@ -28338,7 +29182,39 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           {plan.headline}
         </div>
       )}
-      {!compact && plan?.read && (
+      {deals && (sure || plan?.read || evidence.length > 0) && (
+        <>
+          <div style={{ ...NS_HEAD, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span>WHY</span>
+            {sure && (
+              <span data-dc-sure={sure.key} style={{ ...nsPill(sure.color), fontSize: 8.5, padding: "1px 6px" }}>
+                {sure.key === "unsure" ? "❓ " : ""}
+                {sure.label.toUpperCase()}
+              </span>
+            )}
+          </div>
+          {plan?.read && (
+            <div data-ns-read style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.55 }}>
+              {plan.read}
+            </div>
+          )}
+          {evidence.length > 0 && (
+            <div data-dc-evidence={evidence.length} style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 6 }}>
+              {evidence.map((e, k) => (
+                <div key={k} data-dc-quote={k} style={{ fontSize: 12.5, fontStyle: "italic", color: C.ink, lineHeight: 1.45, borderLeft: `2px solid ${color}`, paddingLeft: 8, overflowWrap: "anywhere" }}>
+                  “{e.quote}”{e.date && <span style={{ fontStyle: "normal", fontSize: 11, color: C.muted, whiteSpace: "nowrap" }}> · {dcDate(e.date)}</span>}
+                  {e.found === false && (
+                    <span data-dc-unverified title="Not word for word in your notes — check it before you rely on it" style={{ fontStyle: "normal", fontSize: 10.5, color: C.amber, whiteSpace: "nowrap" }}>
+                      {" "}· ≈ not word for word in your notes
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {!deals && !compact && plan?.read && (
         <>
           <div style={NS_HEAD}>WHERE THEY STAND</div>
           <div data-ns-read style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.55 }}>
@@ -28368,9 +29244,18 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           <div data-ns-steps style={{ marginTop: compact ? 7 : 0 }}>
             {(compact ? steps.slice(0, 1) : steps).map((s, k) => {
               const ch = nsChannel(s.channel);
+              /* another year's date keeps its year on a line of its own — "Mon Jan 18, 2027" ran into the step */
+              const [day, year] = nsDay(s.date).split(", ");
               return (
                 <div key={k} data-ns-step={k} style={{ display: "grid", gridTemplateColumns: "78px minmax(0, 1fr)", columnGap: 8, padding: "5px 0", borderTop: k ? `1px dashed ${C.panelEdge}` : "none" }}>
-                  <span style={{ fontFamily: mono, fontSize: 10.5, fontWeight: 800, color: k === 0 ? (pr ? color : C.ink) : C.muted, paddingTop: 2, whiteSpace: "nowrap" }}>{nsDay(s.date) || (live ? "" : "—")}</span>
+                  <span style={{ fontFamily: mono, fontSize: 10.5, fontWeight: 800, color: k === 0 ? (pr ? color : C.ink) : C.muted, paddingTop: 2, whiteSpace: "nowrap", minWidth: 0 }}>
+                    {day || (live ? "" : "—")}
+                    {year && (
+                      <>
+                        ,<span style={{ display: "block", fontSize: 9.5, fontWeight: 600, color: C.muted, marginTop: 1 }}>{year}</span>
+                      </>
+                    )}
+                  </span>
                   <span style={{ minWidth: 0, fontSize: 12.5, lineHeight: 1.45, color: C.ink, fontWeight: k === 0 ? 700 : 400 }}>
                     {ch && (
                       <>
@@ -28432,7 +29317,7 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           <span>{has ? "Writing…" : `Reading everything on ${String(p.name || "them").split(" ")[0]}…`}</span>
         </div>
       )}
-      {failed && !live && <div style={{ marginTop: 7, fontSize: 11.5, color: C.red, lineHeight: 1.45 }}>⚠ Couldn&apos;t plan this one{error ? ` — ${error}` : ""}. Carry on tries again.</div>}
+      {failed && !live && <div style={{ marginTop: 7, fontSize: 11.5, color: C.red, lineHeight: 1.45 }}>⚠ Couldn&apos;t {deals ? "check" : "plan"} this one{error ? ` — ${error}` : ""}. Carry on tries again.</div>}
       {done && (
         <div data-ns-changes style={{ marginTop: 10, paddingTop: 8, borderTop: `1px solid ${C.panelEdge}` }}>
           {changeRows.length > 0 && (
@@ -28469,7 +29354,7 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
               </button>
             )}
             {onRedo && (
-              <button type="button" data-ns-redo onClick={onRedo} title="Plan this one again, from the CRM as it is now" style={AGENT_SMALL_BTN}>
+              <button type="button" data-ns-redo onClick={onRedo} title={deals ? "Check this one again, from the CRM as it is now" : "Plan this one again, from the CRM as it is now"} style={AGENT_SMALL_BTN}>
                 ↻ Redo
               </button>
             )}
@@ -28481,6 +29366,10 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
 }
 function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
   const ns = m.ns || {};
+  /* the same card checks deals past a booked call: verdicts where next steps have priorities */
+  const deals = ns.mode === "deals";
+  const kinds = deals ? DC_VERDICTS : NS_PRIORITIES;
+  const kindOf = (pl) => (deals ? pl?.verdict : pl?.priority);
   const people = ns.people || [];
   const plans = ns.plans || {};
   const applied = ns.applied || {};
@@ -28513,7 +29402,8 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
     const sets = ps.map((p) => [p, chosenOf(p.id)]).filter(([, a]) => a.length);
     const all = sets.flatMap(([, a]) => a);
     if (!all.length) return;
-    h.onApply(all, sets.length === 1 ? `🧭 ${all.length} change${all.length === 1 ? "" : "s"} applied — ${sets[0][0].name}` : `🧭 ${all.length} changes applied for ${sets.length} people`);
+    const icon = deals ? "🧊" : "🧭";
+    h.onApply(all, sets.length === 1 ? `${icon} ${all.length} change${all.length === 1 ? "" : "s"} applied — ${sets[0][0].name}` : `${icon} ${all.length} changes applied for ${sets.length} people`);
     const frozen = {};
     sets.forEach(([p]) => {
       const rows = reviews[p.id] || [];
@@ -28531,8 +29421,8 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
     setApplied((a) => Object.fromEntries(Object.entries(a).filter(([k]) => !ids.includes(k))));
     setLast(null);
   };
-  const counts = Object.fromEntries(NS_PRIORITIES.map((pr) => [pr.key, done.filter((p) => plans[p.id].priority === pr.key).length]));
-  const shown = filter ? done.filter((p) => plans[p.id].priority === filter) : people.filter((p) => plans[p.id] || writing.has(p.id) || failed.has(p.id));
+  const counts = Object.fromEntries(kinds.map((pr) => [pr.key, done.filter((p) => kindOf(plans[p.id]) === pr.key).length]));
+  const shown = filter ? done.filter((p) => kindOf(plans[p.id]) === filter) : people.filter((p) => plans[p.id] || writing.has(p.id) || failed.has(p.id));
   const waiting = filter ? [] : people.filter((p) => !plans[p.id] && !writing.has(p.id) && !failed.has(p.id));
   const left = people.filter((p) => !isDone(p.id)).length;
   const pct = ns.total ? Math.round((100 * done.length) / ns.total) : 0;
@@ -28554,23 +29444,27 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
   return (
     <div data-ns-card={ns.status} style={{ whiteSpace: "normal" }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
-        <span style={{ minWidth: 0 }}>🧭 NEXT STEPS · {String(ns.label || "call run").toUpperCase()}</span>
+        <span style={{ minWidth: 0 }}>{deals ? `🧊 COLD FEET · ${String(ns.label || "deals").toUpperCase()}` : `🧭 NEXT STEPS · ${String(ns.label || "call run").toUpperCase()}`}</span>
         <span data-ns-status style={{ color: running ? C.green : ns.status === "error" ? C.red : C.muted, flexShrink: 0 }}>
-          {running ? `PLANNING ${done.length} OF ${ns.total}` : ns.status === "done" ? "DONE" : "STOPPED"}
+          {running ? `${deals ? "CHECKING" : "PLANNING"} ${done.length} OF ${ns.total}` : ns.status === "done" ? "DONE" : "STOPPED"}
         </span>
       </div>
-      <div role="progressbar" aria-label="Planning progress" aria-valuemin={0} aria-valuemax={ns.total} aria-valuenow={done.length} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
+      <div role="progressbar" aria-label={deals ? "Checking progress" : "Planning progress"} aria-valuemin={0} aria-valuemax={ns.total} aria-valuenow={done.length} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
         <div style={{ width: `${pct}%`, height: "100%", background: C.green, transition: "width 0.4s" }} />
       </div>
       <div style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
-        {running
+        {deals
+          ? running
+            ? `Each of the ${ns.total} on its own, proposals first — every verdict shows here as it's written.`
+            : `Still a go, needs nurturing, or not pushing through — each with the lines from your notes it rests on. Nothing changes until you press Apply.`
+          : running
           ? `A plan for each of the ${ns.total} on the run, most promising first — each one shows here as it's written.`
           : `Everyone on the run, most promising first. Nothing changes until you press Apply.`}
       </div>
       {done.length > 0 && (
         <div data-ns-filters style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {chip("", `All ${people.length}`, C.ink)}
-          {NS_PRIORITIES.filter((pr) => counts[pr.key] > 0).map((pr) => chip(pr.key, `${pr.icon} ${pr.label} ${counts[pr.key]}`, pr.color))}
+          {kinds.filter((pr) => counts[pr.key] > 0).map((pr) => chip(pr.key, `${pr.icon} ${pr.label} ${counts[pr.key]}`, pr.color))}
         </div>
       )}
       {pending.length > 1 && (
@@ -28598,13 +29492,14 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
           onRedo={!running && !busy && isDone(p.id) ? () => h.nsRedo(m, p.id) : null}
           h={h}
           state={state}
+          deals={deals}
         />
       ))}
-      {filter && !shown.length && <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>None of the plans so far are {nsPriority(filter)?.label.toLowerCase()}.</div>}
+      {filter && !shown.length && <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>None of the {deals ? "deals" : "plans"} so far are {(deals ? dcVerdict(filter) : nsPriority(filter))?.label.toLowerCase()}.</div>}
       {waiting.length > 0 && (
         <div data-ns-waiting style={{ marginTop: 10 }}>
           <div style={{ ...NS_HEAD, margin: "0 0 2px" }}>
-            {running ? "UP NEXT" : "NOT PLANNED YET"} · {waiting.length}
+            {running ? "UP NEXT" : deals ? "NOT CHECKED YET" : "NOT PLANNED YET"} · {waiting.length}
           </div>
           {(allWaiting ? waiting : waiting.slice(0, 4)).map((p) => (
             <div key={p.id} data-ns-queued={p.id} style={{ display: "flex", gap: 8, padding: "6px 2px", borderTop: `1px dashed ${C.panelEdge}`, fontSize: 12, lineHeight: 1.4 }}>
@@ -28634,8 +29529,155 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
             </Btn>
           )}
           <button type="button" data-ns-again onClick={() => h.nsAgain(m)} style={AGENT_SMALL_BTN}>
-            ↻ Plan everyone again
+            {deals ? "↻ Check them all again" : "↻ Plan everyone again"}
           </button>
+        </div>
+      )}
+    </div>
+  );
+}
+/* ---- notes searched by meaning ----
+   What it looked for, in plain words; who fits, by kind, each with their
+   words from the notes and the day they're back; then what to do with them —
+   call-backs on those days, the call run, or the list. */
+const nqShort = (label) => clip(String(label || "Other").split(/ or | — |, | - /)[0].trim(), 26);
+function NotesSearchCard({ m, state, busy, h, latest, canUndo }) {
+  const q = m.nq || {};
+  const running = q.status === "running" || q.status === "new";
+  const groups = Array.isArray(q.groups) ? q.groups : [];
+  const [filter, setFilter] = useState(null);
+  const [cbJust, setCbJust] = useState(false);
+  const t = today();
+  /* still in the CRM, newest note first */
+  const matches = (Array.isArray(q.matches) ? q.matches : []).filter((x) => x && x.id && locateRecord(state, x.id)).sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+  const gOf = (x) => (Number.isInteger(x.group) && x.group >= 0 && x.group < groups.length ? x.group : -1);
+  const sections = [...groups.map((_, i) => i), -1].map((g) => [g, matches.filter((x) => gOf(x) === g)]).filter(([, xs]) => xs.length);
+  const shown = filter == null ? sections : sections.filter(([g]) => g === filter);
+  const read = q.read || 0;
+  const total = q.total || 0;
+  const unread = (q.unread || []).length + (q.missing || []).length;
+  const restLeft = q.restQueued ? 0 : (q.rest || []).length;
+  const callbacks = nqCallbacks(state, matches);
+  const pct = total ? Math.round((100 * read) / total) : running ? 0 : 100;
+  const card = (x) => x.kind === "notesearch" && x.nq?.jobId === q.jobId;
+  const setCb = (cb) => h.commit(h.msgsRef.current.map((x) => (card(x) ? { ...x, nq: { ...x.nq, cb } } : x)));
+  const setCallbacks = () => {
+    if (!callbacks.length) return;
+    const n = h.onApply(callbacks, `📅 ${callbacks.length} call-back${callbacks.length === 1 ? "" : "s"} set — on the day each said`);
+    setCb({ n: n || callbacks.length, at: Date.now() });
+    setCbJust(true);
+  };
+  const undoCallbacks = () => {
+    h.onUndo();
+    setCb(null);
+    setCbJust(false);
+  };
+  const chip = (key, label, on) => (
+    <button
+      key={key}
+      type="button"
+      data-nq-filter={key}
+      aria-pressed={on}
+      onClick={() => setFilter(on || key === "all" ? null : Number(key))}
+      style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "4px 10px", borderRadius: 999, cursor: "pointer", border: `1px solid ${on ? C.ink : C.panelEdge}`, background: on ? "rgba(122,134,153,0.14)" : "transparent", color: on ? C.ink : C.muted }}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <div data-nq-card={q.status} style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        <span style={{ minWidth: 0 }}>🔎 YOUR NOTES · {String(q.label || "").toUpperCase()}</span>
+        <span data-nq-status style={{ color: running ? C.green : q.status === "error" ? C.red : C.muted, flexShrink: 0 }}>
+          {running ? `READING ${Math.min(read, total)} OF ${total}` : q.status === "done" ? "DONE" : "STOPPED"}
+        </span>
+      </div>
+      <div role="progressbar" aria-label="Reading progress" aria-valuemin={0} aria-valuemax={total} aria-valuenow={read} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
+        <div style={{ width: `${pct}%`, height: "100%", background: C.green, transition: "width 0.4s" }} />
+      </div>
+      <div data-nq-idea style={{ fontSize: 12, color: C.ink, lineHeight: 1.5 }}>
+        <span style={{ color: C.muted }}>Looking for: </span>
+        {q.idea}
+      </div>
+      <div data-nq-count style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.5, marginTop: 4 }}>
+        {total === 0 && !q.restQueued
+          ? "None of your notes put it any of the usual ways."
+          : `${matches.length} ${matches.length === 1 ? "fits" : "fit"} · read ${Math.min(read, total)} of the ${total} whose notes ${q.restQueued ? "you have" : "touch on it"}${running ? " — more as they're read" : ""}.`}
+      </div>
+      {sections.length > 1 && (
+        <div data-nq-filters style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 9 }}>
+          {chip("all", `All ${matches.length}`, filter == null)}
+          {sections.map(([g, xs]) => chip(String(g), `${nqShort(g >= 0 ? groups[g] : "Other")} ${xs.length}`, filter === g))}
+        </div>
+      )}
+      {shown.map(([g, xs]) => (
+        <div key={g} data-nq-group={g} style={{ marginTop: 10 }}>
+          <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 2 }}>
+            {String(g >= 0 ? groups[g] : "Other").toUpperCase()} · {xs.length}
+          </div>
+          {xs.map((x) => (
+            <div key={x.id} data-nq-row={x.id} style={{ padding: "8px 0", borderTop: `1px dashed ${C.panelEdge}`, minWidth: 0 }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
+                <div style={{ flex: 1, minWidth: 0, fontSize: 13, lineHeight: 1.35, overflowWrap: "anywhere" }}>
+                  <RecordLink id={x.id} onOpen={h.onOpenRecord}>
+                    {x.name}
+                  </RecordLink>
+                  <span style={{ color: C.muted }}> · {x.company || "?"}</span>
+                </div>
+                {x.until && (
+                  <span data-nq-until={x.until} style={{ fontFamily: mono, fontSize: 10, fontWeight: 700, color: x.until >= t ? C.amber : C.muted, whiteSpace: "nowrap", flexShrink: 0 }}>
+                    {x.until >= t ? `back ${nsDay(x.until)}` : `back since ${fmtShort(new Date(`${x.until}T12:00:00`))}`}
+                  </span>
+                )}
+              </div>
+              {x.quote && (
+                <div data-nq-quote style={{ fontSize: 12.5, fontStyle: "italic", color: C.ink, lineHeight: 1.45, marginTop: 3, overflowWrap: "anywhere" }}>
+                  “{x.quote}”{x.date && <span style={{ fontStyle: "normal", fontSize: 11, color: C.muted, whiteSpace: "nowrap" }}> · {fmtShort(new Date(`${x.date}T12:00:00`))}</span>}
+                </div>
+              )}
+              {(x.next || x.why) && <div style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.45, marginTop: 2 }}>{x.next ? `→ ${x.next}` : x.why}</div>}
+            </div>
+          ))}
+        </div>
+      ))}
+      {!running && total > 0 && !matches.length && q.status === "done" && <div style={{ fontSize: 12, color: C.muted, marginTop: 10 }}>Nobody fits — everyone it read is something else.</div>}
+      {matches.length > 0 && (
+        <div data-nq-actions style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 10, paddingTop: 9, borderTop: `1px solid ${C.panelEdge}` }}>
+          {q.cb ? (
+            <>
+              <span data-nq-cb-done={q.cb.n} style={{ fontSize: 11, color: C.green, fontWeight: 700 }}>
+                ✓ {q.cb.n} call-back{q.cb.n === 1 ? "" : "s"} set
+              </span>
+              {cbJust && canUndo && (
+                <button type="button" data-nq-cb-undo onClick={undoCallbacks} style={AGENT_SMALL_BTN}>
+                  ↩ Undo
+                </button>
+              )}
+            </>
+          ) : callbacks.length > 0 ? (
+            <button type="button" data-nq-callbacks={callbacks.length} onClick={setCallbacks} title="A call follow-up on the day each one said they're back (today if that's passed)" style={{ ...AGENT_SMALL_BTN, color: C.amber, borderColor: C.amber, fontWeight: 700 }}>
+              📅 Call back on the day they said · {callbacks.length}
+            </button>
+          ) : null}
+          <button type="button" data-nq-list onClick={() => h.nqShowList(m)} style={AGENT_SMALL_BTN}>
+            📋 Open as a list
+          </button>
+        </div>
+      )}
+      {matches.length > 0 && <RunAddBar ids={matches.map((x) => x.id)} state={state} onApply={(...a) => h.onApply(...a)} />}
+      {q.status === "error" && q.error && <div style={{ fontSize: 11, color: C.red, marginTop: 8 }}>⚠ {q.error}</div>}
+      {!running && !busy && latest && (unread > 0 || restLeft > 0) && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+          {unread > 0 && (
+            <Btn onClick={() => h.nqCarryOn(m)} style={{ padding: "6px 11px", fontSize: 11 }}>
+              ▶ Carry on ({unread} left)
+            </Btn>
+          )}
+          {restLeft > 0 && (
+            <button type="button" data-nq-rest={restLeft} onClick={() => h.nqReadRest(m)} title="People whose notes don't use any of the usual words — in case they put it differently" style={AGENT_SMALL_BTN}>
+              📖 {total ? `Also read the other ${restLeft} with notes` : `Read all ${restLeft} people with notes`}
+            </button>
+          )}
         </div>
       )}
     </div>
