@@ -598,7 +598,11 @@ const NURTURE_TRACKS = [
   { key: "90", label: "90-day nurture", short: "90d", schedule: [90, 7, 7], hint: "A quarter out, then three touches" },
   { key: "refresh", label: "Contact refresh", short: "Refresh", schedule: [3, 7, 14], hint: "Run the 3-7-14 sequence again, starting now" },
 ];
-const nurtureTrack = (k) => NURTURE_TRACKS.find((t) => t.key === k) || null;
+/* a sequence built for one contact — by the assistant, from what the user
+   asked or what their history calls for. Not in the picker: picking a plan
+   there replaces it with that plan, as it always has. */
+const CUSTOM_NURTURE = { key: "custom", label: "Custom nurture", short: "Custom", schedule: [], hint: "A sequence set up for this contact" };
+const nurtureTrack = (k) => NURTURE_TRACKS.find((t) => t.key === k) || (k === "custom" ? CUSTOM_NURTURE : null);
 /* Applications don't get a "nurture" status — the plan is an overlay on a
    status that's still pre-reply. Once they reply or close, the plan no longer
    applies, without anything needing to clear it. */
@@ -1749,6 +1753,9 @@ const CADENCES = [
   },
 ];
 const CADENCE_CH = { call: { icon: "☎", label: "call", channel: "Phone call" }, email: { icon: "✉", label: "email", channel: "Cold email" }, linkedin: { icon: "in", label: "LinkedIn", channel: "LinkedIn" } };
+/* why a cadence ends when they never picked up — read back to tell a cadence
+   that ran its course from one stopped for another reason */
+const CADENCE_FINISHED = "no answer after the whole cadence";
 const cadenceDef = (k) => CADENCES.find((x) => x.key === k) || null;
 const cadenceActive = (c) => !!(c?.cadence && c.cadence.key && !c.cadence.stoppedAt);
 const touchMatches = (t, ch) => (ch === "call" ? isOutboundCall(t) : ch === "email" ? /email/i.test(t?.channel || "") : ch === "linkedin" ? /linkedin/i.test(t?.channel || "") : false);
@@ -1898,7 +1905,7 @@ function cadenceSweepContact(c, acc, st) {
       cur.used = [...used].slice(-20);
       const date = hit.date || today();
       if (rest) {
-        cur = { ...cur, done: [...cur.done, { step: i, date }], stoppedAt: today(), reason: "no answer after the whole cadence" };
+        cur = { ...cur, done: [...cur.done, { step: i, date }], stoppedAt: today(), reason: CADENCE_FINISHED };
         break;
       }
       const half = ch === "call" ? halfOfDayFor(c, acc, hit.at) : "";
@@ -1971,7 +1978,10 @@ function buildDailyPlan(rows, { target = 40, now = new Date() } = {}) {
   return scored.sort((a, b) => a.rank - b.rank || (a.why === "new" ? 1 : 0) - (b.why === "new" ? 1 : 0));
 }
 const PLAN_TEMP_RANK = { hot: 3, warm: 2, cold: 1 };
-/* every call on a contact or a pipeline lead, with when it was in THEIR day */
+/* every call on a contact or a pipeline lead, with when it was in THEIR day.
+   An account contact's own pipeline row carries copies of the contact's
+   calls — those are the same calls, so they're left out (counting them made
+   25 dials read as 33). */
 function allCalls(st) {
   const out = [];
   (st.accounts || []).forEach((acc) =>
@@ -1982,11 +1992,13 @@ function allCalls(st) {
       })
     )
   );
-  (st.applications || []).forEach((a) =>
-    (a.touchpoints || []).forEach((t) => {
-      if (isCallTouch(t)) out.push({ t, c: a, acc: null, listIds: [], out: isOutboundCall(t), connected: callConnected(t), date: t.date || "", localHour: null });
-    })
-  );
+  (st.applications || [])
+    .filter((a) => !a.fromAccountContact)
+    .forEach((a) =>
+      (a.touchpoints || []).forEach((t) => {
+        if (isCallTouch(t)) out.push({ t, c: a, acc: null, listIds: [], out: isOutboundCall(t), connected: callConnected(t), date: t.date || "", localHour: null });
+      })
+    );
   return out;
 }
 function dialStats(st) {
@@ -5962,6 +5974,8 @@ export default function FlightDeck() {
   /* one person's card, opened from the pool or the call queue — app-level so
      both can reach it */
   const [contactCard, setContactCard] = useState(null); /* { contact, company, accountId } */
+  /* the sales-process editor, opened from the Dashboard's client projection */
+  const [processEditor, setProcessEditor] = useState(false);
   const [callQueueContact, setCallQueueContact] = useState(null); /* { contact, accountId, company } */
   const [standaloneHistory, setStandaloneHistory] = useState(null); /* opened outside the account modal */
 
@@ -6010,6 +6024,23 @@ export default function FlightDeck() {
       },
       `🌱 ${nurtureTrack(trackKey)?.label || "Nurture"} set`
     );
+
+  /* 📄 Proposal sent / 🏆 Won from the contact card — the tags the sales
+     process counts, and the contact's pipeline row picks them up */
+  const markDeal = (accountId, contactId, tag) => {
+    const had = tagsOf(((state.accounts || []).find((a) => a.id === accountId)?.contacts || []).find((c) => c.id === contactId)).map(normTag).includes(tag);
+    mutate(
+      (st) => {
+        const oldContacts = (st.accounts || []).find((a) => a.id === accountId)?.contacts || [];
+        const next = { ...st, accounts: (st.accounts || []).map((a) => (a.id !== accountId ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === contactId ? toggleDealTag(c, tag) : c)) })) };
+        return reconcileAccountApplications(next, accountId, oldContacts);
+      },
+      had ? `Removed #${tag}` : tag === CLIENT_TAG ? "🏆 Marked as won" : "📄 Proposal marked as sent"
+    );
+  };
+  /* the projection's what-ifs and the sales process, saved where the
+     assistant reads them too */
+  const saveProjection = (kind, patch) => mutate((st) => ({ ...st, settings: { ...(st.settings || {}), projection: applyProjectionPatch(st.settings?.projection, kind, patch) } }));
 
   /* Marks a contact as contacted from the card. Mirrors what the account
      modal's status control does — stamps the date and seeds the follow-up
@@ -9674,6 +9705,18 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       <div style={{ marginBottom: 14 }}>
         <Label>Funnel (auto from Pipeline)</Label>
         <div style={{ marginTop: 8 }}>{renderFunnelSection()}</div>
+      </div>
+
+      {/* ---- projections ----
+          What a client takes, from your own map of the sales process, and
+          separately what an offer takes — each a what-if you can type over */}
+      <div data-dash-proj="sales" style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
+        <Label>📈 Client projection</Label>
+        <ProjectionCard st={state} kind="sales" isDesktop={isDesktop} onSave={saveProjection} onEditProcess={() => setProcessEditor(true)} />
+      </div>
+      <div data-dash-proj="jobs" style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
+        <Label>📈 Job application projection</Label>
+        <ProjectionCard st={state} kind="jobs" isDesktop={isDesktop} onSave={saveProjection} />
       </div>
 
       {/* due follow-ups queue */}
@@ -14626,10 +14669,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             }, `📧 ${n} email follow-up${n === 1 ? "" : "s"} due today`);
           }}
           onAskAssistant={() => {
-            const sm = runSummary.summary;
-            agentControl.current?.ask(
-              `Here's my call run summary (${sm.counts.calls} calls, ${sm.counts.connected} connected, ${sm.counts.booked} booked). For each person, suggest the next step and propose the changes (follow-ups, temperature, tags, statuses). Calls: ${JSON.stringify(sm.calls.map((c) => ({ id: c.id, name: c.name, company: c.company, outcome: c.outcome, connected: c.connected, stage: c.stage, wantsEmail: c.wantsEmail, note: c.note, callback: c.callback })))}`
-            );
+            /* a plan per prospect, each streamed onto one card in the assistant */
+            if (agentControl.current?.busy) flash("The assistant is still on something — stop it or let it finish, then ask again");
+            else agentControl.current?.nextSteps(runSummary);
             setRunSummary(null);
             setAgentOpen(true);
           }}
@@ -14957,6 +14999,20 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           onGraduate={(accountId, contactId, kind) => {
             graduateContact(accountId, contactId, kind);
             setContactCard(null);
+          }}
+          onMark={markDeal}
+        />
+      )}
+      {processEditor && (
+        <SalesProcessEditor
+          st={state}
+          stages={projStages(state.settings?.projection)}
+          isDesktop={isDesktop}
+          onClose={() => setProcessEditor(false)}
+          onSave={(stages) => {
+            saveProjection("sales", { stages });
+            setProcessEditor(false);
+            flash("✎ Sales process saved");
           }}
         />
       )}
@@ -17957,7 +18013,8 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                           <button
                             onClick={() => {
                               const wasDone = !!fu.done;
-                              const ch = c.followUpChannel || modal.defaultTouchChannel || DEFAULT_TOUCH_CHANNEL;
+                              /* a nurture touch planned for a channel is logged on that one */
+                              const ch = (fu.fromNurture && fu.channel && fu.channel !== PHONE_TRACK ? fu.channel : "") || c.followUpChannel || modal.defaultTouchChannel || DEFAULT_TOUCH_CHANNEL;
                               setContact({
                                 followUps: fus.map((x, xi) => (xi === fi ? { ...x, done: !x.done, doneAt: !x.done ? today() : "" } : x)),
                                 touchpoints: wasDone
@@ -17966,7 +18023,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                                 history: wasDone ? c.history || [] : withLog(c, [logEntry("followup", `Follow-up #${n} sent via ${ch}`)]).history,
                               });
                             }}
-                            title={due ? `Due ${due}` : ""}
+                            title={`${due ? `Due ${due}` : ""}${fu.fromNurture && fu.channel ? ` · ${fu.channel}` : ""}`.replace(/^ · /, "")}
                             style={{
                               fontFamily: mono,
                               fontSize: 10,
@@ -17978,7 +18035,8 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                               cursor: "pointer",
                             }}
                           >
-                            {fu.done ? "✓" : "○"} {fu.days}d
+                            {fu.done ? "✓" : "○"} {fu.fromNurture && fu.channel ? `${channelIcon(fu.channel)} ` : ""}
+                            {fu.days}d
                           </button>
                           {onCopyDraft && (
                             <button
@@ -19460,6 +19518,416 @@ const fuDigest = (rec) => {
 };
 
 /* ============================================================
+   NURTURE PLANS AND CADENCES, IN DEPTH
+
+   The assistant reads a plan touch by touch — each one's date and channel,
+   what's been sent, how long since you last reached out — and can give
+   someone a plan, change the one they're on, or end it; likewise a cadence.
+   A plan is its touches in the follow-up schedule, each marked with the plan
+   it came from; a cadence is its own state on the contact. Changes go the
+   way the picker and the call log go, and every date goes through
+   datedFollowUps / regapFollowUps — so moving one touch, or giving it another
+   channel (which can move it onto the call track), never re-dates anything
+   else in the schedule.
+   ============================================================ */
+const NURTURE_MAX_STEPS = 8;
+const CHANNEL_ALIASES = { email: "Cold email", "cold email": "Cold email", call: "Phone call", phone: "Phone call", "phone call": "Phone call", linkedin: "LinkedIn", text: "Text/SMS", sms: "Text/SMS", "text/sms": "Text/SMS", facebook: "Facebook", instagram: "Instagram", "in person": "In person", meeting: "In person", other: "Other" };
+/* a channel as the assistant writes it → the app's own name; "" when none
+   was given, null when it isn't one */
+const toChannel = (v) => {
+  if (v == null || v === "") return "";
+  const s = String(v).trim();
+  if (TOUCHPOINT_CHANNELS.includes(s)) return s;
+  const k = s.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(CHANNEL_ALIASES, k) ? CHANNEL_ALIASES[k] : null;
+};
+/* a touch's channel in a word — "" for one with none set, which goes by
+   their usual follow-up channel */
+const stepChannelWord = (f) => (isPhoneFu(f) ? "call" : !f?.channel ? "" : f.channel === "Cold email" ? "email" : f.channel === "Text/SMS" ? "text" : f.channel);
+const shortDate = (d) => (d ? String(d).slice(5) : "no date");
+const stepWord = (x, date = shortDate(x.date)) => `${date}${stepChannelWord(x.f) ? ` ${stepChannelWord(x.f)}` : ""}`;
+const stepsLine = (steps) => (steps || []).map((x) => stepWord(x)).join(" · ") || "none";
+const dayDiff = (a, b) => Math.round((new Date(`${b}T00:00:00`) - new Date(`${a}T00:00:00`)) / 86400000);
+const byDateI = (a, b) => (a.date || "9999").localeCompare(b.date || "9999") || a.i - b.i;
+/* how long since you last reached out, by the nurture clock */
+const quietDaysOf = (c) => {
+  const d = lastOutreachDate(c);
+  return d ? daysSince(d) : null;
+};
+/* "quiet" (60–89 days), "cold" (90+) or "" — the line the app's own badges draw */
+const quietStateOf = (c) => {
+  const s = nurtureState(c);
+  return s === "stale" ? "cold" : s === "nurture" ? "quiet" : "";
+};
+const onNurturePlan = (c) => c?.status === "nurture" && !!nurtureTrack(c?.nurtureTrack);
+/* the plan's own touches, dated, in schedule order. Plans mark theirs; on an
+   older plan that didn't, every entry is one — except one ticked before the
+   plan began, which belongs to the cycle before. */
+function nurtureSteps(c) {
+  if (!c) return [];
+  const dated = datedFollowUps(c);
+  const marked = dated.filter((x) => x.f.fromNurture);
+  if (marked.length || !onNurturePlan(c)) return marked;
+  return dated.filter((x) => !x.f.done || !x.f.doneAt || !c.nurturedAt || x.f.doneAt >= c.nurturedAt);
+}
+/* the touches still to send, soonest first — touch 1 is the next one */
+const pendingPlanSteps = (c) => nurtureSteps(c).filter((x) => !x.f.done).sort(byDateI);
+/* "running" (something still ahead), "finished" (nothing ahead), "none" (in
+   nurture with no plan) or "" (not in nurture) */
+function planStateOf(c) {
+  if (c?.status !== "nurture") return "";
+  if (!nurtureTrack(c.nurtureTrack)) return "none";
+  return onActiveNurturePlan(c) ? "running" : "finished";
+}
+/* "active" (a step ahead), "due" (a step due now), "finished" (every step
+   done and never reached), "stopped" (ended another way) or "" (never on one) */
+function cadenceStateOf(c) {
+  const cad = c?.cadence;
+  if (!cad?.key) return "";
+  if (!cad.stoppedAt) return cadenceDue(c) ? "due" : "active";
+  return cad.reason === CADENCE_FINISHED ? "finished" : "stopped";
+}
+const isIsoDay = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || "")) && !isNaN(new Date(`${s}T00:00:00`));
+const hasDay = (s) => isIsoDay(s?.date) || (s?.inDays !== undefined && s?.inDays !== null && s?.inDays !== "");
+/* touches as the assistant writes them — a date, days from today, or days
+   after the touch before — → { steps: [{date, channel}] } soonest first, or
+   { error }. `after` is where "afterDays" on the first one counts from. */
+function resolveSteps(list, { after = "" } = {}) {
+  const items = Array.isArray(list) ? list : list && typeof list === "object" ? [list] : [];
+  if (!items.length) return { error: "no touches given" };
+  if (items.length > NURTURE_MAX_STEPS) return { error: `at most ${NURTURE_MAX_STEPS} touches` };
+  const t = today();
+  let prev = after && after > t ? after : t;
+  const out = [];
+  for (const s of items) {
+    if (!s || typeof s !== "object") return { error: "each touch needs a date, inDays or afterDays" };
+    if (s.date && !isIsoDay(s.date)) return { error: `“${s.date}” isn't a date (YYYY-MM-DD)` };
+    const gap = num(s.afterDays);
+    const date = hasDay(s) ? resolveFuDate(s) : gap != null ? addDays(prev, Math.max(0, Math.round(gap))) : "";
+    if (!date) return { error: "each touch needs a date, inDays or afterDays" };
+    if (date < t) return { error: `${date} is in the past` };
+    const channel = toChannel(s.channel);
+    if (channel === null) return { error: `“${s.channel}” isn't a channel` };
+    out.push({ date, channel, ord: out.length });
+    prev = date;
+  }
+  return { steps: out.sort((a, b) => a.date.localeCompare(b.date) || a.ord - b.ord).map(({ date, channel }) => ({ date, channel })) };
+}
+const planStep = (key, channel) => ({ days: 0, done: false, doneAt: "", fromNurture: key, ...(channel ? { channel } : {}) });
+/* the schedule rebuilt from dated entries, soonest first, every date kept */
+function rebuildSchedule(rec, entries) {
+  return regapFollowUps(
+    rec,
+    entries.map((x, ord) => ({ ...x, ord })).sort((a, b) => (a.date || "9999").localeCompare(b.date || "9999") || a.ord - b.ord)
+  );
+}
+/* a custom plan: a new cycle by the same rules as any plan, its touches on
+   the dates and channels given */
+function applyCustomNurture(c, steps) {
+  const started = applyNurtureTrack(c, "custom");
+  const rec = { ...started, followUps: rebuildSchedule(started, steps.map((s) => ({ f: planStep("custom", s.channel), date: s.date }))) };
+  return { ...rec, history: withLog(c, [logEntry("status", `🌱 Custom nurture (cycle ${rec.nurtureCycle}): ${stepsLine(pendingPlanSteps(rec))} (assistant)`)]).history };
+}
+/* channels for the plan's touches still to send: one for all, or one each in order */
+function withStepChannels(c, channels) {
+  const list = Array.isArray(channels) ? channels.map(toChannel) : null;
+  const all = list ? "" : toChannel(channels);
+  const want = new Map(pendingPlanSteps(c).map((x, j) => [x.i, (list ? list[j] : all) || ""]));
+  const dated = datedFollowUps(c).map((x) => (want.get(x.i) ? { ...x, f: { ...x.f, channel: want.get(x.i) } } : x));
+  return { ...c, followUps: rebuildSchedule(c, dated) };
+}
+/* a new plan, as the assistant asks for it — the picker's plans, with a
+   channel per touch if given, or a custom sequence */
+function assistantNurturePlan(c, a) {
+  const key = String(a.plan ?? "");
+  if (key === "custom") return applyCustomNurture(c, resolveSteps(a.steps).steps || []);
+  const n = applyNurtureTrack(c, key);
+  const chs = a.channels;
+  if (chs == null || chs === "" || (Array.isArray(chs) && !chs.length) || n === c) return n;
+  const w = withStepChannels(n, chs);
+  return { ...w, history: withLog(c, [logEntry("status", `🌱 ${nurtureTrack(key).label} (cycle ${w.nurtureCycle}): ${stepsLine(pendingPlanSteps(w))} (assistant)`)]).history };
+}
+/* Changes the plan they're on, in place: same cycle, same start, and every
+   follow-up that isn't one of its touches stays where it is. Touch numbers
+   are the ones still to send, soonest first (1 = the next one), as they
+   stand before the change. Adding or dropping touches makes it a custom plan;
+   new dates or channels leave it the plan it was.
+   → { rec, before, after, relabel } or { error } */
+function editNurturePlan(c, op = {}) {
+  if (!c || c.status !== "nurture") return { error: "isn't in nurture" };
+  const key = c.nurtureTrack;
+  const plan = nurtureTrack(key);
+  if (!plan) return { error: "is in nurture with no plan — give them one with set_nurture" };
+  const t = today();
+  const before = pendingPlanSteps(c);
+  const n = before.length;
+  const ints = (v) => (Array.isArray(v) ? v : v == null || v === "" ? [] : [v]).map((x) => Math.round(+x));
+  const remove = new Set(ints(op.remove));
+  for (const k of remove) if (!(k >= 1 && k <= n)) return { error: n ? `there's no touch ${k} — ${n} still to send` : "has no touches left to remove" };
+  const changes = Array.isArray(op.change) ? op.change : op.change && typeof op.change === "object" ? [op.change] : [];
+  const startGiven = (op.start != null && op.start !== "") || (op.startInDays != null && op.startInDays !== "");
+  const start = op.start != null && op.start !== "" ? (isIsoDay(op.start) ? String(op.start) : "") : startGiven ? resolveFuDate({ inDays: op.startInDays }) : "";
+  if (startGiven && !start) return { error: "start must be a date (YYYY-MM-DD) or startInDays a number" };
+  if (start && start < t) return { error: `${start} is in the past` };
+  const shift = num(op.shiftDays) || 0;
+  const all = toChannel(op.channel);
+  if (all === null) return { error: `“${op.channel}” isn't a channel` };
+  const adding = op.add != null && op.add !== "" && !(Array.isArray(op.add) && !op.add.length);
+  if (!remove.size && !changes.length && !start && !shift && !all && !adding) return { error: "nothing to change — give shiftDays, start, channel, change, add or remove" };
+  if (!n && !adding) return { error: "has no touches left to send — add some with \"add\", give them a new plan, or end this one" };
+  let left = before.map((x, j) => ({ f: x.f, i: x.i, date: x.date, num: j + 1, moved: false, own: false })).filter((x) => !remove.has(x.num));
+  /* the rest of the plan moves together, so its spacing holds; pushed later,
+     an overdue plan is pushed from today */
+  if ((start || shift) && left.length) {
+    const first = left[0].date || t;
+    const delta = start ? dayDiff(first, start) : shift > 0 ? shift + Math.max(0, dayDiff(first, t)) : shift;
+    if (delta) left = left.map((x) => ({ ...x, date: x.date ? addDays(x.date, delta) : x.date, moved: true }));
+  }
+  for (const ch of changes) {
+    const k = Math.round(+ch?.step);
+    const it = left.find((x) => x.num === k);
+    if (!it) return { error: remove.has(k) ? `touch ${k} is being removed too` : `there's no touch ${ch?.step} — ${n} still to send` };
+    const dated = hasDay(ch);
+    const chGiven = ch.channel != null && ch.channel !== "";
+    if (!dated && !chGiven) return { error: `touch ${k}: give it a date, inDays or channel` };
+    if (dated) {
+      if (ch.date && !isIsoDay(ch.date)) return { error: `touch ${k}: “${ch.date}” isn't a date (YYYY-MM-DD)` };
+      it.date = resolveFuDate(ch);
+      it.moved = true;
+    }
+    if (chGiven) {
+      const cc = toChannel(ch.channel);
+      if (cc === null) return { error: `“${ch.channel}” isn't a channel` };
+      it.f = { ...it.f, channel: cc };
+      it.own = true;
+    }
+  }
+  if (all) left = left.map((x) => (x.own ? x : { ...x, f: { ...x.f, channel: all } }));
+  for (const x of left) if (x.moved && x.date && x.date < t) return { error: `touch ${x.num} would land on ${x.date}, before today` };
+  const relabel = remove.size > 0 || adding;
+  const newKey = relabel ? "custom" : key;
+  let added = [];
+  if (adding) {
+    const r = resolveSteps(op.add, { after: left.map((x) => x.date).filter(Boolean).sort().pop() || "" });
+    if (r.error) return { error: r.error };
+    added = r.steps.map((s) => ({ f: planStep(newKey, s.channel || all), date: s.date }));
+  }
+  if (!left.length && !added.length) return { error: "that leaves no touches — use end_nurture to take them off the plan" };
+  if (left.length + added.length > NURTURE_MAX_STEPS) return { error: `at most ${NURTURE_MAX_STEPS} touches still to send` };
+  const gone = new Set(before.filter((_, j) => remove.has(j + 1)).map((x) => x.i));
+  const edited = new Map(left.map((x) => [x.i, x]));
+  /* an older plan's unmarked touches are marked here, so they stay its own */
+  const mine = new Set(nurtureSteps(c).map((x) => x.i));
+  const entries = datedFollowUps(c)
+    .filter((x) => !gone.has(x.i))
+    .map((x) => {
+      const e = edited.get(x.i);
+      const f = e ? e.f : x.f;
+      return { f: mine.has(x.i) && !f.fromNurture ? { ...f, fromNurture: key } : f, date: e ? e.date : x.date };
+    });
+  const base = { ...c, nurtureTrack: newKey };
+  const rec0 = { ...base, followUps: rebuildSchedule(base, [...entries, ...added]) };
+  const after = pendingPlanSteps(rec0);
+  const rec = { ...rec0, history: withLog(c, [logEntry("status", `🌱 ${plan.label} changed${relabel ? " (now a custom plan)" : ""}: ${nurtureEditWords(op)} — still to send ${stepsLine(after)} (assistant)`)]).history };
+  return { rec, before, after, relabel };
+}
+/* Takes them off their plan: its touches still to send go, everything else
+   in the schedule stays on its date. They stay in nurture with no plan — in
+   the For nurture list, and left alone by the daily auto-nurture — or move
+   to the status given. */
+function endNurturePlan(c, then = "nurture") {
+  const plan = nurtureTrack(c?.nurtureTrack);
+  const gone = c?.status === "nurture" ? pendingPlanSteps(c) : [];
+  const out = new Set(gone.map((x) => x.i));
+  let rec = { ...c, nurtureTrack: "", ...(c.autoNurturedAt ? { autoNurturedAt: "" } : {}), followUps: regapFollowUps(c, datedFollowUps(c).filter((x) => !out.has(x.i))) };
+  rec = { ...rec, history: withLog(c, [logEntry("status", `🌱 ${plan ? plan.label : "Nurture plan"} ended${gone.length ? ` — ${gone.length} planned touch${gone.length === 1 ? "" : "es"} cancelled (${stepsLine(gone)})` : ""} (assistant)`)]).history };
+  const to = then || "nurture";
+  if (to !== "nurture") rec = setContactStatusPure(rec, to);
+  return { rec, cancelled: gone };
+}
+/* Changes the cadence they're on: when its next step is due (and which half
+   of their day), skipping that step, or starting over from the first call —
+   which also brings back a cadence that ended. → { rec, words } or { error } */
+function editCadence(c, op = {}) {
+  const cad = c?.cadence;
+  const def = cad?.key ? cadenceDef(cad.key) : null;
+  if (!def) return { error: "has never been on a cadence — start one with set_cadence" };
+  const t = today();
+  const yes = (v) => v === true || v === "true";
+  if (op.date && !isIsoDay(op.date)) return { error: `“${op.date}” isn't a date (YYYY-MM-DD)` };
+  const due = hasDay(op) ? resolveFuDate(op) : "";
+  if (due && due < t) return { error: `${due} is in the past` };
+  const win = op.window == null ? null : String(op.window).toLowerCase();
+  if (win != null && !["am", "pm", ""].includes(win)) return { error: `window is "am" (their morning) or "pm" (their afternoon)` };
+  const restart = yes(op.restart);
+  const skip = yes(op.skip);
+  if (!restart && !skip && !due && win == null) return { error: "nothing to change — give date, inDays, window, skip or restart" };
+  const parts = [];
+  let next;
+  if (restart) {
+    if (!hasPhone(c)) return { error: "no number to call" };
+    /* calls made before the restart belong to before it */
+    const prior = (c.touchpoints || []).filter(isCallTouch).map((x) => x.id);
+    const n = startCadence({ ...c, cadence: undefined }, def.key, { due: due || t });
+    next = { ...n.cadence, used: prior.slice(-20), ...(win != null ? { window: win } : {}) };
+    parts.push(`start over from the first call, due ${next.due}${win ? ` (${halfLabel(win)}, their time)` : ""}`);
+  } else {
+    if (cad.stoppedAt) return { error: `their ${def.label} cadence has ended (${cad.reason || "stopped"}) — restart it instead` };
+    next = { ...cad, done: [...(cad.done || [])] };
+    if (skip) {
+      const i = next.step || 0;
+      const label = i >= def.steps.length ? `Last call — ${def.rest} days on` : def.steps[i].label;
+      next.done.push({ step: i, date: t, skipped: "skipped by you" });
+      if (i >= def.steps.length) next = { ...next, stoppedAt: t, reason: "last call skipped by you" };
+      else {
+        const nx = def.steps[i + 1];
+        const lh = next.lastHalf || "";
+        const flip = lh ? (lh === "am" ? "pm" : "am") : "";
+        /* the step after keeps its place in the cadence: counted from the day
+           the skipped one was due, or today if that's passed */
+        next = { ...next, step: i + 1, due: cadenceDueAfter(def, i, next.due && next.due > t ? next.due : t), window: nx ? (nx.flip ? flip : "") : flip };
+      }
+      parts.push(`skip “${label}”`);
+    }
+    if (!next.stoppedAt) {
+      if (due) {
+        next = { ...next, due };
+        parts.push(`next step on ${due}`);
+      }
+      if (win != null) {
+        next = { ...next, window: win };
+        parts.push(win ? `call in their ${halfLabel(win)}` : "any time of their day");
+      }
+    }
+  }
+  const rec = { ...c, cadence: next, history: withLog(c, [logEntry("status", `🔁 ${def.label} cadence: ${parts.join(", ")} (assistant)`)]).history };
+  return { rec, words: parts.join(", ") };
+}
+/* "1 day", "7 days" */
+const inDaysWord = (n) => `${n} day${Math.abs(+n) === 1 ? "" : "s"}`;
+function nurtureEditWords(a) {
+  const p = [];
+  if (a.start) p.push(`next touch on ${a.start}, the rest keep their spacing`);
+  else if (a.startInDays != null && a.startInDays !== "") p.push(`next touch in ${inDaysWord(a.startInDays)}, the rest keep their spacing`);
+  else if (num(a.shiftDays)) p.push(num(a.shiftDays) > 0 ? `push the rest ${inDaysWord(num(a.shiftDays))} later` : `bring the rest ${inDaysWord(-num(a.shiftDays))} sooner`);
+  (Array.isArray(a.change) ? a.change : a.change && typeof a.change === "object" ? [a.change] : []).forEach((x) =>
+    p.push(`touch ${x?.step}${x?.date ? ` → ${x.date}` : x?.inDays != null && x?.inDays !== "" ? ` → in ${inDaysWord(x.inDays)}` : ""}${x?.channel ? ` by ${toChannel(x.channel) || x.channel}` : ""}`)
+  );
+  if (a.channel) p.push(`every touch by ${toChannel(a.channel) || a.channel}`);
+  const adds = Array.isArray(a.add) ? a.add.length : a.add && typeof a.add === "object" ? 1 : 0;
+  if (adds) p.push(`add ${adds} touch${adds === 1 ? "" : "es"}`);
+  const rm = Array.isArray(a.remove) ? a.remove : a.remove != null && a.remove !== "" ? [a.remove] : [];
+  if (rm.length) p.push(`drop touch ${rm.join(", ")}`);
+  return p.join("; ") || "no change";
+}
+function cadenceEditWords(a) {
+  const yes = (v) => v === true || v === "true";
+  const p = [];
+  if (yes(a.restart)) p.push("start over from the first call");
+  if (yes(a.skip)) p.push("skip the step that's next");
+  if (hasDay(a)) p.push(`next step ${a.date ? `on ${a.date}` : `in ${inDaysWord(a.inDays)}`}`);
+  if (a.window != null) p.push(a.window ? `in their ${halfLabel(String(a.window).toLowerCase()) || a.window}` : "any time of their day");
+  return p.join(", ") || "no change";
+}
+/* the plan and the cadence in full — what the assistant reads before it
+   changes either */
+function nurtureDetail(c) {
+  if (!c) return [];
+  const lines = [];
+  const t = today();
+  const plan = nurtureTrack(c.nurtureTrack);
+  const inN = c.status === "nurture";
+  const q = quietStateOf(c);
+  const d = quietDaysOf(c);
+  const steps = nurtureSteps(c);
+  const past = c.pastFollowUps || [];
+  if (inN || q || steps.length || nurtureCycle(c)) {
+    const head = inN
+      ? plan
+        ? `${plan.label} (plan "${plan.key}"), cycle ${nurtureCycle(c)}, started ${c.nurturedAt || "-"}${c.autoNurturedAt && c.autoNurturedAt === c.nurturedAt ? " by the auto-nurture" : ""} — ${planStateOf(c) === "running" ? "running" : "FINISHED, nothing ahead"}`
+        : "in nurture with NO plan"
+      : `not in nurture${nurtureCycle(c) ? ` (nurtured ${nurtureCycle(c)}× before)` : ""}`;
+    lines.push(`nurture: ${head} | last reached out ${lastOutreachDate(c) || "never"}${d != null ? ` (${d} days ago)` : ""}${q ? ` — ${q === "cold" ? "GONE COLD" : "GOING QUIET"}` : ""}`);
+    if (steps.length) {
+      const sent = steps.filter((x) => x.f.done).sort(byDateI);
+      const pend = pendingPlanSteps(c);
+      lines.push(
+        `  plan touches — sent: ${sent.length ? sent.map((x) => `${stepWord(x)} (done ${x.f.doneAt ? shortDate(x.f.doneAt) : "?"})`).join(" · ") : "none"} | to send: ${
+          pend.length ? pend.map((x, j) => `#${j + 1} ${stepWord(x, x.date || "no date")}${x.date && x.date < t ? " OVERDUE" : x.date === t ? " DUE TODAY" : ""}`).join(" · ") : "none"
+        }${steps.some((x) => !stepChannelWord(x.f)) ? " (a touch with no channel goes by their usual follow-up channel)" : ""}`
+      );
+    } else if (onNurturePlan(c)) lines.push("  plan touches — none left in their schedule (cleared by hand, or never set)");
+    const mine = new Set(steps.map((x) => x.i));
+    const other = datedFollowUps(c).filter((x) => !x.f.done && !mine.has(x.i));
+    if (inN && other.length) lines.push(`  other follow-ups booked: ${other.map((x) => `${x.date || "no date"} ${FU_TRACK_NAME(x.f)}`).join(" · ")}`);
+    if (past.length) {
+      const by = new Map();
+      past.forEach((f) => {
+        const k = +f.cycle || 0;
+        const e = by.get(k) || { n: 0, last: "" };
+        e.n++;
+        if ((f.doneAt || "") > e.last) e.last = f.doneAt || "";
+        by.set(k, e);
+      });
+      lines.push(`  earlier cycles: ${[...by.entries()].sort((a, b) => a[0] - b[0]).map(([k, e]) => `${k ? `nurture cycle ${k}` : "first outreach"} ${e.n} touch${e.n === 1 ? "" : "es"}${e.last ? `, last ${e.last}` : ""}`).join(" · ")}`);
+    }
+  }
+  const cad = c.cadence;
+  const def = cad?.key ? cadenceDef(cad.key) : null;
+  if (def) {
+    const label = (i) => (i >= def.steps.length ? `last call (${def.rest} days on)` : def.steps[i]?.label || `step ${i + 1}`);
+    const n = cadenceNext(c);
+    if (n) lines.push(`cadence: ${def.label} (key "${def.key}"), started ${cad.startedAt || "-"} — step ${n.index + 1} of ${n.total} next: ${cadenceStepText(n, c)} — due ${n.due}${n.due <= t ? " (DUE)" : ""}${n.window ? `, ${halfLabel(n.window)} their time` : ""}`);
+    else lines.push(`cadence: ${def.label} (key "${def.key}"), started ${cad.startedAt || "-"} — ENDED ${cad.stoppedAt || ""}: ${cad.reason || "stopped"}`);
+    if ((cad.done || []).length) lines.push(`  cadence steps: ${cad.done.map((x) => `${x.date ? shortDate(x.date) : "?"} ${label(x.step)}${x.skipped ? ` — skipped (${x.skipped})` : ""}`).join(" · ")}`);
+  }
+  return lines;
+}
+/* the CRM data's nurture/cadence column — the plan and where it is, how
+   quiet they've gone, the cadence */
+function nurtureCol(c) {
+  const parts = [];
+  if (c.status === "nurture") {
+    const plan = nurtureTrack(c.nurtureTrack);
+    if (plan) {
+      const steps = nurtureSteps(c);
+      const next = pendingPlanSteps(c)[0];
+      parts.push(`plan ${plan.key} c${nurtureCycle(c)} ${steps.length ? `${steps.filter((x) => x.f.done).length}/${steps.length} ${next ? `next ${stepWord(next, next.date || "no date")}` : "finished"}` : "no touches left in the schedule"}`);
+    } else parts.push("no plan");
+  }
+  const q = quietStateOf(c);
+  const d = quietDaysOf(c);
+  if (q) parts.push(`${q} ${d}d`);
+  else if (c.status === "nurture" && !onActiveNurturePlan(c) && d != null) parts.push(`${d}d since outreach`);
+  const cs = cadenceStateOf(c);
+  const n = cs === "active" || cs === "due" ? cadenceNext(c) : null;
+  if (n) parts.push(`cad ${c.cadence.key} ${n.index + 1}/${n.total} ${n.ch} ${n.due}${n.window ? ` ${n.window}` : ""}`);
+  else if (cs) parts.push(`cad ${c.cadence.key} ${cs}${c.cadence.stoppedAt ? ` ${c.cadence.stoppedAt}` : ""}`);
+  return parts.join(", ") || "-";
+}
+/* one person's plan, quiet and cadence in a line, for the card */
+function nurtureBrief(c) {
+  const parts = [];
+  if (c.status === "nurture") {
+    const plan = nurtureTrack(c.nurtureTrack);
+    if (plan) {
+      const steps = nurtureSteps(c);
+      const next = pendingPlanSteps(c)[0];
+      parts.push(steps.length ? `${plan.label} · ${steps.filter((x) => x.f.done).length}/${steps.length} sent${next ? ` · next ${stepWord(next)}` : ""}` : `${plan.label} · no touches left in the schedule`);
+    } else parts.push("no plan");
+  }
+  const d = quietDaysOf(c);
+  if (d != null && (quietStateOf(c) || (c.status === "nurture" && !onActiveNurturePlan(c)))) parts.push(`${d}d since you reached out`);
+  const cs = cadenceStateOf(c);
+  const n = cs === "active" || cs === "due" ? cadenceNext(c) : null;
+  if (n) parts.push(`cadence step ${n.index + 1}/${n.total}${n.due <= today() ? " due" : ` ${shortDate(n.due)}`}`);
+  else if (cs === "finished") parts.push(`${cadenceDef(c.cadence.key)?.label || ""} cadence ran out ${shortDate(c.cadence.stoppedAt)}`.trim());
+  const cst = callStanding(c);
+  if (cst.count) parts.push(`${cst.count} call${cst.count === 1 ? "" : "s"}${cst.connectedCount ? `, ${cst.connectedCount} reached` : ", never reached"}`);
+  return parts.join(" · ");
+}
+
+/* ============================================================
    CALL RUN BY CRITERIA
 
    "Warm leads I've tried twice but never reached", "anyone who hung up after
@@ -19661,15 +20129,41 @@ function actionTargets(st, a) {
   const ids = Array.isArray(a.ids) ? a.ids : a.id ? [a.id] : [];
   return ids.map((id) => locateRecord(st, id)).filter((r) => r && r.kind !== "account");
 }
-const PERSON_ACTIONS = ["set_status", "set_nurture", "set_linkedin", "log_touchpoint", "tick_followup", "set_cadence"];
+const PERSON_ACTIONS = ["set_status", "set_nurture", "edit_nurture", "end_nurture", "set_linkedin", "log_touchpoint", "tick_followup", "set_cadence", "edit_cadence"];
 /* why this action can't apply to this person, or "" when it can */
 function personActionProblem(a, r) {
   const x = r.kind === "contact" ? r.c : r.app;
   switch (a.type) {
     case "set_status":
       return (r.kind === "contact" ? CONTACT_STATUSES : APP_STATUSES).includes(a.status ?? "") ? "" : `“${a.status}” isn't a ${r.kind === "contact" ? "contact" : "lead"} status`;
-    case "set_nurture":
-      return nurtureTrack(String(a.plan)) ? (r.kind === "contact" ? "" : "nurture plans are for account contacts here") : `“${a.plan}” isn't a plan (30, 60, 90 or refresh)`;
+    case "set_nurture": {
+      const key = String(a.plan ?? "");
+      if (!nurtureTrack(key)) return `“${a.plan}” isn't a plan (30, 60, 90, refresh or custom)`;
+      if (r.kind !== "contact") return "nurture plans are for account contacts here";
+      if (x.status === "closed") return "closed — reopen them before planning more touches";
+      if (!x.status) return "not contacted yet — a nurture plan is for someone you've already reached out to";
+      if (key === "custom") {
+        const s = resolveSteps(a.steps);
+        if (s.error) return `custom plan: ${s.error}`;
+      } else if (a.steps != null && a.steps !== "") return `touches of your own are a custom plan — use "plan":"custom"`;
+      const chs = a.channels == null || a.channels === "" ? [] : Array.isArray(a.channels) ? a.channels : [a.channels];
+      const badCh = chs.find((v) => toChannel(v) === null);
+      return badCh != null ? `“${badCh}” isn't a channel` : "";
+    }
+    case "edit_nurture":
+      return r.kind !== "contact" ? "nurture plans are for account contacts here" : editNurturePlan(x, a).error || "";
+    case "end_nurture": {
+      if (r.kind !== "contact") return "nurture plans are for account contacts here";
+      const then = a.then == null || a.then === "" ? "nurture" : String(a.then);
+      if (!CONTACT_STATUSES.includes(then) || !then) return `“${a.then}” isn't a status to move them to`;
+      return onNurturePlan(x) ? "" : x.status === "nurture" ? "is in nurture with no plan to end" : "isn't on a nurture plan";
+    }
+    case "edit_cadence": {
+      if (r.kind !== "contact") return "cadences are for account contacts";
+      const out = editCadence(x, a);
+      if (out.error) return out.error;
+      return (a.restart === true || a.restart === "true") && isDnc(x, r.acc) ? "tagged DNC" : "";
+    }
     case "set_cadence":
       if (r.kind !== "contact") return "cadences are for account contacts";
       if (a.cadence === "stop") return cadenceActive(x) ? "" : "isn't on a cadence";
@@ -19693,10 +20187,20 @@ function personActionWords(a) {
   switch (a.type) {
     case "set_status":
       return `status → ${a.status ? a.status : "not contacted"}`;
-    case "set_nurture":
-      return `🌱 ${nurtureTrack(String(a.plan))?.label || a.plan}`;
+    case "set_nurture": {
+      const chs = a.channels == null || a.channels === "" ? [] : Array.isArray(a.channels) ? a.channels : [a.channels];
+      const custom = String(a.plan) === "custom";
+      const n = custom ? (resolveSteps(a.steps).steps || []).length : 0;
+      return `🌱 ${nurtureTrack(String(a.plan))?.label || a.plan}${custom && n ? ` — ${n} touch${n === 1 ? "" : "es"}` : ""}${!custom && chs.length ? ` by ${chs.map((v) => toChannel(v) || v).join(", ")}` : ""}`;
+    }
+    case "edit_nurture":
+      return `🌱 change their nurture plan: ${nurtureEditWords(a)}`;
+    case "end_nurture":
+      return `🌱 end their nurture plan${a.then && a.then !== "nurture" ? ` and move them to ${contactStatusLabel(a.then)}` : " (they stay in nurture with no plan)"}`;
     case "set_cadence":
       return a.cadence === "stop" ? "⏹ stop their cadence" : `🔁 start the ${cadenceDef(a.cadence)?.label || a.cadence} cadence`;
+    case "edit_cadence":
+      return `🔁 change their cadence: ${cadenceEditWords(a)}`;
     case "set_linkedin":
       return `LinkedIn → ${LI_META(a.status).label}`;
     case "log_touchpoint":
@@ -19712,7 +20216,13 @@ function personActionApply(a, x, kind) {
     case "set_status":
       return kind === "contact" ? setContactStatusPure(x, a.status || "") : setLeadStatusPure(x, a.status || "");
     case "set_nurture":
-      return applyNurtureTrack(x, String(a.plan));
+      return assistantNurturePlan(x, a);
+    case "edit_nurture":
+      return editNurturePlan(x, a).rec || x;
+    case "end_nurture":
+      return endNurturePlan(x, a.then).rec;
+    case "edit_cadence":
+      return editCadence(x, a).rec || x;
     case "set_cadence": {
       if (a.cadence === "stop") return stopCadence(x, "stopped by you");
       /* picks up after their last call if they've had one */
@@ -19740,6 +20250,49 @@ function personActionApply(a, x, kind) {
     default:
       return x;
   }
+}
+/* What a plan or cadence change does to each person, read back before it
+   applies — the touches it books, moves or cancels, or the cadence's next
+   step — so a schedule is approved by its dates, not by its description.
+   Lines that come out the same for everyone are said once. */
+const PREVIEW_ACTIONS = ["set_nurture", "edit_nurture", "end_nurture", "set_cadence", "edit_cadence"];
+function personPreviewLine(a, r) {
+  const x = r.c;
+  switch (a.type) {
+    case "set_nurture":
+      return `touches ${stepsLine(pendingPlanSteps(assistantNurturePlan(x, a)))}`;
+    case "edit_nurture": {
+      const out = editNurturePlan(x, a);
+      return out.error || `${stepsLine(out.before)} → ${stepsLine(out.after)}${out.relabel ? " (now a custom plan)" : ""}`;
+    }
+    case "end_nurture": {
+      const out = endNurturePlan(x, a.then);
+      const after = out.rec;
+      /* back in outreach with nothing booked is exactly what the daily
+         auto-nurture looks for — said here rather than found out tomorrow */
+      const back = after.status === "outreach" && !(nextFollowUp(after)?.date > today()) && !cadenceActive(after) ? addDays(lastOutreachDate(after) || today(), AUTO_NURTURE_MIN_DAYS) : "";
+      return `${out.cancelled.length ? `cancels ${stepsLine(out.cancelled)}` : "no touches left to cancel"}${back ? ` — with nothing booked, the auto-nurture puts them back on a plan ${back <= today() ? "at its next daily check" : `from ${back}`}` : ""}`;
+    }
+    case "set_cadence":
+    case "edit_cadence": {
+      const after = personActionApply(a, x, "contact");
+      const n = cadenceNext(after);
+      return n ? `next: ${cadenceStepText(n, after)} — due ${n.due}${n.window ? `, ${halfLabel(n.window)} their time` : ""}` : after.cadence?.stoppedAt ? `the cadence ends (${after.cadence.reason || "stopped"})` : "";
+    }
+    default:
+      return "";
+  }
+}
+function personActionPreview(a, targets) {
+  if (!PREVIEW_ACTIONS.includes(a.type)) return "";
+  const contacts = targets.filter((r) => r.kind === "contact");
+  const rows = contacts
+    .slice(0, 60)
+    .map((r) => ({ r, line: personPreviewLine(a, r) }))
+    .filter((x) => x.line);
+  if (!rows.length) return "";
+  if (rows.length > 1 && contacts.length <= 60 && rows.every((x) => x.line === rows[0].line)) return `\n· each: ${rows[0].line}`;
+  return rows.slice(0, 4).map((x) => `\n· ${recordLabel(x.r)}: ${x.line}`).join("") + (targets.length > 4 ? `\n· +${targets.length - 4} more` : "");
 }
 /* ---- deleting call notes (the assistant, when you ask) ----
    A logged call's note is the app's line — the outcome, a couple of flags and
@@ -19933,6 +20486,1128 @@ function segmentPools(st, seg) {
 const peopleAt = (accs) => accs.flatMap((a) => liveContacts(a).filter((c) => c.status !== "closed").map((c) => c.id));
 
 /* ============================================================
+   PIPELINE ANALYTICS
+
+   The whole CRM as numbers, for the assistant to reason from. Eight hundred
+   accounts in a table are something a language model reads, not something
+   it can count: asked where the pipeline leaks, it would skim a few rows and
+   guess. So the counting happens here — stages, conversion, channels, weekly
+   pace, segments and gaps, from every record — with the definitions the rest
+   of the app already uses: a call connected when its log says so, the
+   furthest stage ever reached rather than only where someone sits today,
+   follow-ups due exactly as the DUE badge counts them, applications counted
+   the way the Dashboard funnel counts them. The model gets exact figures to
+   explain and act on. Every rate carries its counts, and the checks that
+   need a real sample wait until there is one.
+   ============================================================ */
+const DM_TITLE_RE = /\b(owner|co-?founder|founder|ceo|cto|coo|cfo|cmo|cio|cro|chief|president|director|head|vp|vice[- ]president|partner|principal|managing|gm|general manager|proprietor)\b/i;
+/* a LinkedIn status that means a request or message actually went out */
+const LI_SENT = ["requested", "connected", "declined", "withdrawn", "na", "blocked"];
+/* anything at all done toward them: a status, a LinkedIn request, any logged
+   touch (a call either way, an email, a message) — liking a post doesn't count */
+const contactWorked = (c) => !!c?.status || LI_SENT.includes(c?.liStatus || "") || (c?.touchpoints || []).some((t) => !isEngagementTouch(t));
+const meetingBookedOnCall = (c) => (c?.touchpoints || []).some((t) => isCallTouch(t) && callConnected(t) && callInfo(t).stage === "booked");
+/* contacted, still open, and nothing booked to happen next — no pending
+   follow-up, no cadence. Nurture has its own check: a plan is its next step. */
+const lacksNextStep = (c) => ["outreach", "replied", "discovery call", "ongoing"].includes(c?.status || "") && !nextFollowUp(c) && !cadenceActive(c);
+const nurtureWithoutPlan = (c) => c?.status === "nurture" && !onActiveNurturePlan(c);
+const PHONE_COUNTRY = [["+353", "IE"], ["+971", "AE"], ["+61", "AU"], ["+64", "NZ"], ["+44", "UK"], ["+63", "PH"], ["+65", "SG"], ["+27", "ZA"], ["+91", "IN"], ["+1", "US/CA"]];
+/* where they are: the number's country code, else their time zone's region */
+function countryOf(c, acc) {
+  const p = String(c?.phone || "").replace(/[^\d+]/g, "");
+  if (p.startsWith("+")) {
+    const hit = PHONE_COUNTRY.find(([cc]) => p.startsWith(cc));
+    if (hit) return hit[1];
+  }
+  const z = tzOf(c, acc)?.tz || "";
+  if (!z) return "unknown";
+  return z.startsWith("Australia/") ? "AU" : z === "Europe/London" ? "UK" : z === "Pacific/Auckland" ? "NZ" : z === "Asia/Manila" ? "PH" : z === "Asia/Singapore" ? "SG" : z.startsWith("America/") ? "US/CA" : z.split("/")[0];
+}
+const SIZE_BANDS = [[10, "1-10"], [50, "11-50"], [200, "51-200"], [500, "201-500"], [1000, "501-1000"], [Infinity, "1000+"]];
+function sizeBandOf(acc) {
+  const n = num(acc?.employees) ?? parseInt(String(acc?.headcount || "").replace(/,/g, ""), 10);
+  return Number.isFinite(n) && n > 0 ? SIZE_BANDS.find(([max]) => n <= max)[1] : "unknown";
+}
+const titleKindOf = (c) => (DM_TITLE_RE.test(c?.position || "") ? "decision-maker titles" : (c?.position || "").trim() ? "other titles" : "no title");
+/* one contact, read once for everything below */
+function contactFacts(acc, c) {
+  const tps = (c.touchpoints || []).filter((x) => !isEngagementTouch(x));
+  const calls = tps.filter(isCallTouch).map((x) => ({ t: x, out: isOutboundCall(x), ok: callConnected(x), info: callInfo(x) }));
+  let maxStage = -1;
+  calls.forEach((x) => {
+    if (x.ok) maxStage = Math.max(maxStage, callStageIdx(x.info.stage));
+  });
+  const status = c.status || "";
+  const late = status === "discovery call" || status === "ongoing";
+  return {
+    acc,
+    c,
+    status,
+    calls,
+    written: tps.filter((x) => !isCallTouch(x)),
+    dials: calls.filter((x) => x.out).length,
+    connects: calls.filter((x) => x.ok).length,
+    worked: contactWorked(c),
+    /* the furthest they've ever got — so a contact closed after a meeting
+       still counts as a meeting, and the funnel never runs backwards */
+    reached: calls.some((x) => x.ok) || contactHadReply(c),
+    interest: maxStage >= callStageIdx("interest") || late,
+    meeting: maxStage >= callStageIdx("booked") || late,
+    ongoing: status === "ongoing",
+    dnc: isDnc(c, acc),
+    phone: hasPhone(c),
+  };
+}
+/* "24% (84/343)", or a dash when there's nothing to divide by */
+const ratePart = (n, d) => (d > 0 ? `${Math.round((100 * n) / d)}% (${n}/${d})` : "—");
+const pctOf = (n, d) => (d > 0 ? `${Math.round((100 * n) / d)}%` : "—");
+const newSeg = () => ({ contacts: 0, accounts: new Set(), worked: 0, dials: 0, connects: 0, reached: 0, meetings: 0, ongoing: 0 });
+function addToSeg(map, key, f) {
+  const s = map.get(key) || newSeg();
+  map.set(key, s);
+  s.contacts++;
+  s.accounts.add(f.acc.id);
+  if (f.worked) s.worked++;
+  s.dials += f.dials;
+  s.connects += f.connects;
+  if (f.reached) s.reached++;
+  if (f.meeting) s.meetings++;
+  if (f.ongoing) s.ongoing++;
+}
+const segRows = (map) =>
+  [...map.entries()]
+    .map(([key, s]) => ({ key, contacts: s.contacts, accounts: s.accounts.size, worked: s.worked, dials: s.dials, connects: s.connects, reached: s.reached, meetings: s.meetings, ongoing: s.ongoing }))
+    .sort((a, b) => b.contacts - a.contacts);
+/* The gaps, each as find criteria — so the count on the card and the list
+   behind its Show button are the same search, and the assistant can hand
+   the same criteria to add_to_run_where, set_cadence or tag_where. */
+const PIPELINE_GAPS = [
+  { key: "statusBehind", tone: "warn", label: "had a meeting booked on a call, but their status is still before discovery call", criteria: { who: "contacts", meetingBooked: true, status: ["not contacted", "outreach", "nurture", "replied"] } },
+  { key: "promisedEmail", tone: "warn", label: "asked for an email on a call and haven't been sent one", criteria: { askedForEmail: true, emailedAfterAsk: false } },
+  { key: "overdue14", tone: "warn", label: "have a follow-up 14+ days overdue", criteria: { dueFollowUp: true, overdueMinDays: 14 } },
+  { key: "noNextStep", tone: "warn", label: "were contacted but have no next step booked (no follow-up, no cadence)", criteria: { who: "contacts", noNextStep: true } },
+  { key: "unreachedNoCadence", tone: "warn", label: "were called but never reached, and aren't on a cadence", criteria: { who: "contacts", attemptsMin: 1, connected: false, onCadence: false, hasPhone: true, dnc: false } },
+  { key: "liPending", tone: "warn", label: "LinkedIn requests pending 7+ days", criteria: { who: "contacts", liPendingMinDays: 7 } },
+  { key: "nurtureNoPlan", tone: "info", label: "in nurture with no plan running", criteria: { who: "contacts", nurtureNoPlan: true } },
+  { key: "liRetry", tone: "info", label: "withdrawn or declined on LinkedIn 21+ days ago — can be requested again", criteria: { who: "contacts", liRetryReady: true } },
+  { key: "neverCalled", tone: "info", label: "have a number but have never been called", criteria: { who: "contacts", hasPhone: true, attemptsMax: 0, dnc: false } },
+  { key: "untouchedAccounts", tone: "info", label: "people at accounts nobody has worked yet", criteria: { who: "contacts", accountNeverWorked: true, dnc: false } },
+  { key: "tzUnknown", tone: "info", label: "have a number but no known time zone", criteria: { who: "contacts", hasPhone: true, callWindow: "unknown", dnc: false } },
+  { key: "noNumber", tone: "info", label: "have no number to dial", criteria: { who: "contacts", hasPhone: false, dnc: false } },
+];
+/* The nurture picture's groups, each as find criteria — the card's count
+   and its Show list are the same search, and the assistant hands the same
+   criteria to set_nurture, end_nurture or edit_cadence. Someone in nurture
+   is counted by their plan, everyone else by how long they've gone quiet,
+   so the first four never overlap. */
+const NURTURE_GROUPS = [
+  { key: "cold", tone: "warn", label: "gone cold — 90+ days since you last reached out, no plan or cadence running", criteria: { who: "contacts", quietState: ["cold"], status: ["outreach", "replied"], onCadence: false } },
+  { key: "quiet", tone: "warn", label: "going quiet — 60–89 days since you last reached out, no plan or cadence running", criteria: { who: "contacts", quietState: ["quiet"], status: ["outreach", "replied"], onCadence: false } },
+  { key: "finished", tone: "warn", label: "finished their nurture plan — every touch sent, no reply, nothing booked", criteria: { who: "contacts", planState: ["finished"], nothingBooked: true } },
+  { key: "none", tone: "info", label: "in nurture with no plan picked", criteria: { who: "contacts", planState: ["none"], nothingBooked: true } },
+  { key: "cadenceDone", tone: "info", label: "ran a whole call cadence without being reached, and have nothing booked", criteria: { who: "contacts", cadenceState: ["finished"], nothingBooked: true } },
+  { key: "due", tone: "warn", label: "have a nurture touch due today or overdue", criteria: { who: "contacts", nurtureDue: true } },
+  { key: "upcoming", tone: "info", label: "have their next nurture touch in the next 14 days", criteria: { who: "contacts", nurtureUpcomingDays: 14 } },
+];
+/* longest quiet first; touches and cadences by the date that matters */
+function nurtureGroupSort(key, ppl) {
+  const val = (p) => (key === "due" || key === "upcoming" ? pendingPlanSteps(p.rec)[0]?.date || "9999" : key === "cadenceDone" ? p.rec.cadence?.stoppedAt || "9999" : lastOutreachDate(p.rec) || "0000");
+  return ppl
+    .map((p) => [val(p), p])
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map((x) => x[1]);
+}
+/* plans, quiet and cadences across the people in scope */
+function nurtureStats(st, people, inScope) {
+  const N = { inNurture: 0, running: 0, finished: 0, none: 0, byPlan: { 30: 0, 60: 0, 90: 0, refresh: 0, custom: 0 }, quiet: 0, cold: 0, everNurtured: 0, cycles: { one: 0, two: 0, more: 0 }, revived: 0, cadence: { active: 0, due: 0, finished: 0, stopped: 0, byKey: {} } };
+  people.forEach((f) => {
+    const c = f.c;
+    if (f.status === "nurture") {
+      N.inNurture++;
+      const s = planStateOf(c);
+      N[s]++;
+      if (s !== "none") N.byPlan[c.nurtureTrack] = (N.byPlan[c.nurtureTrack] || 0) + 1;
+    }
+    const q = quietStateOf(c);
+    if (q) N[q]++;
+    const cy = nurtureCycle(c);
+    if (cy > 0) {
+      N.everNurtured++;
+      N.cycles[cy === 1 ? "one" : cy === 2 ? "two" : "more"]++;
+      /* since the plan, they've answered and moved on */
+      if (["replied", "discovery call", "ongoing"].includes(f.status)) N.revived++;
+    }
+    const cs = cadenceStateOf(c);
+    if (cs) {
+      if (cs === "active" || cs === "due") N.cadence.active++;
+      if (cs === "due") N.cadence.due++;
+      if (cs === "finished") N.cadence.finished++;
+      if (cs === "stopped") N.cadence.stopped++;
+      N.cadence.byKey[c.cadence.key] = (N.cadence.byKey[c.cadence.key] || 0) + 1;
+    }
+  });
+  N.groups = NURTURE_GROUPS.map((g) => {
+    const ppl = findPeople(st, g.criteria).filter((p) => inScope(p.id));
+    return { key: g.key, tone: g.tone, label: g.label, criteria: g.criteria, n: ppl.length, ids: nurtureGroupSort(g.key, ppl).slice(0, 5).map((p) => p.id) };
+  });
+  return N;
+}
+/* Kept per version of the CRM (and per day, since "overdue" and "last 7
+   days" move with the date), so the prompt and the card can both ask for it
+   without counting twice. */
+const ANALYTICS_CACHE = new WeakMap();
+/* the whole CRM, or the people in `ids` (a segment, a list, a search) */
+function crmAnalytics(st, { ids = null, label = "", criteria = null } = {}) {
+  const cacheable = !ids && !!st.accounts;
+  const day = today();
+  if (cacheable) {
+    const hit = ANALYTICS_CACHE.get(st.accounts);
+    if (hit && hit.day === day && hit.apps === st.applications && hit.lists === st.accountLists && hit.funnel === st.funnel && hit.goal === st.goal && hit.content === st.content) return hit.out;
+  }
+  const out = computeAnalytics(st, ids, label, criteria);
+  if (cacheable) ANALYTICS_CACHE.set(st.accounts, { day, apps: st.applications, lists: st.accountLists, funnel: st.funnel, goal: st.goal, content: st.content, out });
+  return out;
+}
+function computeAnalytics(st, ids, label, criteria) {
+  const t = today();
+  const scope = ids ? new Set(ids) : null;
+  const inScope = (id) => !scope || scope.has(id);
+  const d7 = addDays(t, -6);
+  const d30 = addDays(t, -29);
+  const d60 = addDays(t, -59);
+  const A = { v: 1, at: new Date().toISOString(), today: t, scope: label || (scope ? "selected people" : "whole CRM"), scoped: !!scope, criteria: criteria || null };
+
+  /* ---- who's in it ---- */
+  const people = [];
+  const accRows = [];
+  (st.accounts || []).forEach((acc) => {
+    const live = liveContacts(acc);
+    const mine = scope ? live.filter((c) => scope.has(c.id)) : live;
+    if (scope && !mine.length) return;
+    const facts = mine.map((c) => contactFacts(acc, c));
+    people.push(...facts);
+    accRows.push({ acc, live, facts });
+  });
+  /* archived and even stripped-down (tombstoned) entries stay in: you sent
+     them, and the Dashboard keeps them in the denominator too */
+  const leadsAll = (st.applications || []).filter((a) => !a.fromAccountContact && inScope(a.id));
+
+  /* ---- accounts ---- */
+  const activeAccs = accRows.filter((r) => !r.acc.status);
+  const dialRows = accRows.filter((r) => r.facts.some((f) => f.phone && !f.dnc && f.status !== "closed"));
+  A.accounts = {
+    total: accRows.length,
+    active: activeAccs.length,
+    badFit: accRows.filter((r) => r.acc.status === "bad fit").length,
+    closed: accRows.filter((r) => r.acc.status === "closed").length,
+    noContacts: accRows.filter((r) => !r.live.length).length,
+    neverWorked: activeAccs.filter((r) => r.live.length && !r.live.some(contactWorked)).length,
+    withContacts: activeAccs.filter((r) => r.live.length).length,
+    noDecisionMaker: accRows.filter((r) => r.live.length && !r.live.some((c) => DM_TITLE_RE.test(c.position || ""))).length,
+    noIndustry: accRows.filter((r) => !(r.acc.industry || "").trim()).length,
+    noHeadcount: accRows.filter((r) => sizeBandOf(r.acc) === "unknown").length,
+    noWebsite: accRows.filter((r) => !(r.acc.website || "").trim()).length,
+    notInList: accRows.filter((r) => !(r.acc.listIds || []).some((id) => (st.accountLists || []).some((l) => l.id === id))).length,
+    dialable: dialRows.length,
+    tzUnknown: dialRows.filter((r) => !r.facts.some((f) => f.phone && tzOf(f.c, r.acc))).length,
+    tzGuessed: dialRows.filter((r) => {
+      const zs = r.facts.filter((f) => f.phone).map((f) => tzOf(f.c, r.acc)).filter(Boolean);
+      return zs.length && zs.every((z) => z.guess);
+    }).length,
+  };
+
+  /* ---- the outreach pipeline ---- */
+  const byStatus = {};
+  CONTACT_STATUSES.forEach((s) => (byStatus[s || "not contacted"] = 0));
+  people.forEach((f) => (byStatus[f.status || "not contacted"] = (byStatus[f.status || "not contacted"] || 0) + 1));
+  const lastOutcome = (f) => callStanding(f.c).lastOutcome;
+  A.outreach = {
+    contacts: people.length,
+    byStatus,
+    dnc: people.filter((f) => f.dnc).length,
+    worked: people.filter((f) => f.worked).length,
+    reached: people.filter((f) => f.reached).length,
+    interest: people.filter((f) => f.interest).length,
+    meeting: people.filter((f) => f.meeting).length,
+    ongoing: people.filter((f) => f.ongoing).length,
+    closed: people.filter((f) => f.status === "closed").length,
+    closedAfterTalk: people.filter((f) => f.status === "closed" && f.reached).length,
+    notInterested: people.filter((f) => ["notinterested", "qualified"].includes(lastOutcome(f))).length,
+    workedNoStatus: people.filter((f) => f.worked && !f.status).length,
+  };
+
+  /* ---- calls ---- */
+  const win = () => ({ dials: 0, connects: 0, meetings: 0 });
+  /* w7 / w30: the last 7 and 30 days · p30: the 30 before that · p28: the
+     four weeks before the last 7 days, for "is this week normal?" */
+  const d35 = addDays(t, -34);
+  const C = { dials: 0, connects: 0, people: 0, peopleReached: 0, w7: win(), w30: win(), p30: win(), p28: win(), outcomes: {}, stages: {}, tries: [0, 0, 0, 0, 0], never: { one: 0, few: 0, many: 0 }, hours: {} };
+  people.forEach((f) => {
+    if (!f.calls.length) return;
+    if (f.dials) C.people++;
+    if (f.connects) C.peopleReached++;
+    f.calls.forEach((x) => {
+      const d = x.t.date || "";
+      const booked = x.ok && x.info.stage === "booked";
+      [d >= d7 && d <= t ? C.w7 : null, d >= d30 && d <= t ? C.w30 : null, d >= d60 && d < d30 ? C.p30 : null, d >= d35 && d < d7 ? C.p28 : null].forEach((w) => {
+        if (!w) return;
+        if (x.out) w.dials++;
+        if (x.ok) w.connects++;
+        if (booked) w.meetings++;
+      });
+      if (x.out) {
+        C.dials++;
+        const o = x.info.outcome || "unrecorded";
+        C.outcomes[o] = (C.outcomes[o] || 0) + 1;
+        if (x.t.at) {
+          const z = tzOf(f.c, f.acc);
+          if (z) {
+            const h = Math.floor(callWindowAt(z.tz, new Date(x.t.at)).hour);
+            if (Number.isFinite(h)) {
+              const b = (C.hours[h] = C.hours[h] || { dials: 0, connects: 0 });
+              b.dials++;
+              if (x.ok) b.connects++;
+            }
+          }
+        }
+      }
+      if (x.ok) {
+        C.connects++;
+        const s = x.info.stage || "unrecorded";
+        C.stages[s] = (C.stages[s] || 0) + 1;
+      }
+    });
+    /* how many of YOUR calls it took to first reach them */
+    const ordered = f.calls.slice().sort((a, b) => (a.t.at || a.t.date || "").localeCompare(b.t.at || b.t.date || ""));
+    let tries = 0;
+    let reachedAt = 0;
+    for (const x of ordered) {
+      if (x.out) tries++;
+      if (x.ok) {
+        reachedAt = Math.max(1, tries);
+        break;
+      }
+    }
+    if (reachedAt) C.tries[Math.min(5, reachedAt) - 1]++;
+    else if (f.dials) C.never[f.dials === 1 ? "one" : f.dials <= 3 ? "few" : "many"]++;
+  });
+  const dialable = people.filter((f) => f.phone && !f.dnc && f.status !== "closed");
+  C.dialable = dialable.length;
+  C.neverCalled = dialable.filter((f) => !f.dials).length;
+  C.onCadence = people.filter((f) => cadenceActive(f.c)).length;
+  C.callDue = people.filter((f) => f.status !== "closed" && isCallDue(f.c)).length;
+  C.hourRows = Object.entries(C.hours)
+    .map(([h, v]) => ({ hour: +h, ...v }))
+    .filter((r) => r.dials >= 5)
+    .sort((a, b) => b.connects / b.dials - a.connects / a.dials || b.dials - a.dials);
+  delete C.hours;
+  A.calls = C;
+
+  /* ---- email & LinkedIn ---- */
+  const emailsOf = (f) => f.written.filter((x) => laneOf(x.channel) === "email");
+  A.email = {
+    sent: people.reduce((n, f) => n + emailsOf(f).length, 0),
+    sent30: people.reduce((n, f) => n + emailsOf(f).filter((x) => (x.date || "") >= d30).length, 0),
+    people: people.filter((f) => emailsOf(f).length).length,
+    withAddress: people.filter((f) => (f.c.email || "").trim()).length,
+    neverEmailed: people.filter((f) => (f.c.email || "").trim() && !emailsOf(f).length && f.status !== "closed").length,
+    asked: people.filter((f) => f.c.emailRequested || (f.c.touchpoints || []).some((x) => x.wantsEmail)).length,
+    waiting: people.filter((f) => emailRequestOpen(f.c)).length,
+  };
+  const li = {};
+  LI_STATUSES.forEach((s) => (li[s.key || "none"] = 0));
+  people.forEach((f) => (li[f.c.liStatus || "none"] = (li[f.c.liStatus || "none"] || 0) + 1));
+  const decided = li.connected + li.declined + li.withdrawn;
+  A.linkedin = {
+    byStatus: li,
+    decided,
+    pending7: people.filter((f) => liStaleDays(f.c) > 0).length,
+    retryReady: people.filter((f) => liRetryDays(f.c) > 0).length,
+    linkNotSent: people.filter((f) => (f.c.linkedin || "").trim() && !f.c.liStatus).length,
+    messages: people.reduce((n, f) => n + f.written.filter((x) => laneOf(x.channel) === "linkedin").length, 0),
+    noLink: people.filter((f) => !(f.c.linkedin || "").trim()).length,
+  };
+
+  /* ---- follow-ups and next steps ---- */
+  const due = dueFollowUpPeople(st).filter((d) => inScope(d.id));
+  const band = (lo, hi) => due.filter((x) => x.overdueDays >= lo && x.overdueDays <= hi).length;
+  A.followUps = {
+    due: due.length,
+    bands: { "0-6": band(0, 6), "7-13": band(7, 13), "14-29": band(14, 29), "30+": band(30, 1e9) },
+    noNextStep: people.filter((f) => lacksNextStep(f.c)).length,
+    nurture: people.filter((f) => f.status === "nurture").length,
+    nurtureNoPlan: people.filter((f) => nurtureWithoutPlan(f.c)).length,
+    stale30: people.filter((f) => ["outreach", "replied"].includes(f.status) && daysSince(lastActivityDate(f.c) || f.c.contacted || t) >= 30).length,
+  };
+
+  /* ---- data gaps on people: the open ones, since a closed contact's
+     missing email isn't anything to fix (and a DNC one needs no number) ---- */
+  const open = people.filter((f) => f.status !== "closed");
+  A.data = {
+    open: open.length,
+    noNumber: open.filter((f) => !f.dnc && !f.phone).length,
+    numberNotFound: open.filter((f) => !f.dnc && phoneNotFound(f.c)).length,
+    noEmail: open.filter((f) => !(f.c.email || "").trim()).length,
+    noLinkedIn: open.filter((f) => !(f.c.linkedin || "").trim()).length,
+    noTitle: open.filter((f) => !(f.c.position || "").trim()).length,
+  };
+
+  /* ---- segments ---- */
+  const lists = st.accountLists || [];
+  const byList = new Map();
+  const byIndustry = new Map();
+  const byCountry = new Map();
+  const bySize = new Map();
+  const byTitle = new Map();
+  people.forEach((f) => {
+    const ls = (f.acc.listIds || []).map((id) => lists.find((l) => l.id === id)).filter(Boolean);
+    (ls.length ? ls.map(listName) : ["not in a list"]).forEach((n) => addToSeg(byList, n, f));
+    addToSeg(byIndustry, (f.acc.industry || "").trim() || "no industry", f);
+    addToSeg(byCountry, countryOf(f.c, f.acc), f);
+    addToSeg(bySize, sizeBandOf(f.acc), f);
+    addToSeg(byTitle, titleKindOf(f.c), f);
+  });
+  const listRows = segRows(byList).map((r) => {
+    const l = lists.find((x) => listName(x) === r.key);
+    const accs = accRows.filter((a) => (l ? (a.acc.listIds || []).includes(l.id) : !(a.acc.listIds || []).some((id) => lists.some((x) => x.id === id))));
+    return { ...r, accounts: accs.length, neverWorked: accs.filter((a) => !a.acc.status && a.live.length && !a.live.some(contactWorked)).length };
+  });
+  A.segments = { list: listRows, industry: segRows(byIndustry), country: segRows(byCountry), size: segRows(bySize), title: segRows(byTitle) };
+
+  /* ---- job applications: counted the way the Dashboard funnel counts ---- */
+  const countedIds = new Set(collapseCountedEntries(st.applications || []).map((a) => a.id));
+  const counted = leadsAll.filter((a) => !isBlankStatus(a) && countedIds.has(a.id));
+  const offerOf = (a) => a.status === "offer" || (a.milestonesLogged || []).includes("offer");
+  const sourceOf = (a) => (a.tombstoned ? "archived 30+ days (details cleared)" : a.source === "Job board" ? a.jobBoardName || "Job board" : a.source || "source not set");
+  const bySource = new Map();
+  counted.forEach((a) => {
+    const s = bySource.get(sourceOf(a)) || { sent: 0, replies: 0, screens: 0, interviews: 0 };
+    bySource.set(sourceOf(a), s);
+    s.sent++;
+    if (reached(a, "replied")) s.replies++;
+    if (reached(a, "screening")) s.screens++;
+    if (reached(a, "interview")) s.interviews++;
+  });
+  const reasons = {};
+  counted.filter(isBadFit).forEach((a) => (a.badReasons || []).forEach((r) => (reasons[r] = (reasons[r] || 0) + 1)));
+  A.jobs = {
+    entries: leadsAll.length,
+    archived: leadsAll.filter((a) => a.archivedAt).length,
+    saved: leadsAll.filter((a) => isBlankStatus(a) && !a.archivedAt).length,
+    applied: counted.filter((a) => !isOutreach(a)).length,
+    outreach: counted.filter(isOutreach).length,
+    replies: counted.filter((a) => reached(a, "replied")).length,
+    screens: counted.filter((a) => reached(a, "screening")).length,
+    interviews: counted.filter((a) => reached(a, "interview")).length,
+    finals: counted.filter((a) => reached(a, "final round")).length,
+    offers: counted.filter(offerOf).length,
+    closedAfterReply: counted.filter(isRepliedThenRejected).length,
+    closedNoReply: counted.filter(isRejectedNoReply).length,
+    awaiting: leadsAll.filter((a) => !a.archivedAt && ["applied", "followed up", "outreach"].includes(a.status)).length,
+    inConversation: leadsAll.filter((a) => !a.archivedAt && ["replied", "screening", "interview", "final round"].includes(a.status)).length,
+    sent7: counted.filter((a) => (a.contacted || "") >= d7 && (a.contacted || "") <= t).length,
+    sent30: counted.filter((a) => (a.contacted || "") >= d30 && (a.contacted || "") <= t).length,
+    bySource: [...bySource.entries()].map(([key, s]) => ({ key, ...s })).sort((a, b) => b.sent - a.sent),
+    badFitReasons: Object.entries(reasons).sort((a, b) => b[1] - a[1]),
+  };
+  A.jobs.sent = A.jobs.applied + A.jobs.outreach;
+
+  /* ---- the Dashboard's own funnel, for the whole CRM ---- */
+  if (!scope) {
+    const dash = { sent: 0, replies: 0, screens: 0, interviews: 0, offers: 0, fromContacts: 0 };
+    (st.funnel || []).forEach((w) => {
+      dash.sent += (+w.outreach || 0) + (+w.apps || 0);
+      dash.replies += +w.replies || 0;
+      dash.screens += +w.screens || 0;
+      dash.interviews += +w.interviews || 0;
+      dash.offers += +w.offers || 0;
+    });
+    (st.applications || []).forEach((a) => {
+      if (isBlankStatus(a) || !countedIds.has(a.id)) return;
+      dash.sent++;
+      if (a.fromAccountContact) dash.fromContacts++;
+      if (reached(a, "replied")) dash.replies++;
+      if (reached(a, "screening")) dash.screens++;
+      if (reached(a, "interview")) dash.interviews++;
+      if (offerOf(a)) dash.offers++;
+    });
+    A.dashboard = dash;
+    const g = st.goal ? computeGoal(st.goal, st.applications || [], st) : null;
+    if (g) A.goal = { target: st.goal.target, done: g.actualTotal, expectedByNow: g.expectedByNow, pct: g.pctComplete, daysLeft: g.daysRemaining, deadline: g.deadline, onPace: g.onPace, weekTarget: g.thisWeeksTarget, weekDone: g.thisWeeksActual };
+    const content = st.content || [];
+    if (content.length) A.content = { published30: content.filter((c) => c.status === "published" && (c.date || "") >= d30).length, scheduled: content.filter((c) => c.status === "scheduled").length, ideas: content.filter((c) => (c.status || "idea") === "idea").length };
+  }
+
+  /* ---- week by week: is the work keeping pace? ---- */
+  const w0 = weekStartOfDate(t);
+  const weeks = Array.from({ length: 8 }, (_, i) => ({ start: addDays(w0, -7 * i), dials: 0, connects: 0, meetings: 0, emails: 0, linkedin: 0, newlyContacted: 0, jobs: 0 }));
+  const wk = new Map(weeks.map((w) => [w.start, w]));
+  const at = (d) => (d ? wk.get(weekStartOfDate(d)) : null);
+  const active = new Set();
+  const mark = (d) => {
+    if (d && d >= addDays(t, -13) && d <= t) active.add(d);
+  };
+  people.forEach((f) => {
+    f.calls.forEach((x) => {
+      const w = at(x.t.date);
+      mark(x.t.date);
+      if (!w) return;
+      if (x.out) w.dials++;
+      if (x.ok) w.connects++;
+      if (x.ok && x.info.stage === "booked") w.meetings++;
+    });
+    f.written.forEach((x) => {
+      mark(x.date);
+      const w = at(x.date);
+      if (!w) return;
+      if (laneOf(x.channel) === "email") w.emails++;
+      else if (laneOf(x.channel) === "linkedin") w.linkedin++;
+    });
+    const w = at(f.c.contacted);
+    if (w) w.newlyContacted++;
+  });
+  counted.forEach((a) => {
+    mark(a.contacted);
+    const w = at(a.contacted);
+    if (w) w.jobs++;
+  });
+  A.weeks = weeks;
+  A.activeDays14 = active.size;
+
+  /* ---- nurture plans and cadences ---- */
+  A.nurture = nurtureStats(st, people, inScope);
+
+  /* ---- the gaps, by the same searches the Show buttons run ---- */
+  A.gaps = PIPELINE_GAPS.map((g) => ({ key: g.key, tone: g.tone, label: g.label, criteria: g.criteria, n: findPeople(st, g.criteria).filter((p) => inScope(p.id)).length })).filter((g) => g.n > 0);
+  A.checks = analyticsChecks(A);
+  return A;
+}
+
+/* Things worth a look, each with its evidence. Gated on sample size, and
+   phrased as what the numbers show — never a cause the data can't see. */
+function analyticsChecks(A) {
+  const out = [];
+  const add = (tone, text) => out.push({ tone, text });
+  const O = A.outreach;
+  const C = A.calls;
+  const gap = (k) => A.gaps.find((g) => g.key === k)?.n || 0;
+  if (gap("statusBehind")) add("warn", `${gap("statusBehind")} contacts had a meeting booked on a call but their status still says they haven't reached discovery call — the pipeline and the Dashboard funnel don't count those meetings until it's updated.`);
+  if (gap("promisedEmail")) add("warn", `${gap("promisedEmail")} people asked for an email on a call and haven't had one yet.`);
+  if (gap("overdue14")) add("warn", `${gap("overdue14")} people have a follow-up 14+ days overdue (${A.followUps.due} due in all).`);
+  if (gap("noNextStep")) add("warn", `${gap("noNextStep")} contacted people have no next step booked — no follow-up and no cadence.`);
+  if (gap("unreachedNoCadence") >= 5) add("warn", `${gap("unreachedNoCadence")} people were called but never reached and aren't on a cadence (${C.never.one} were only tried once).`);
+  if (gap("liPending")) add("warn", `${gap("liPending")} LinkedIn requests have been pending 7+ days.`);
+  /* where conversations end */
+  const staged = Object.entries(C.stages).filter(([k]) => k !== "unrecorded");
+  const stagedN = staged.reduce((n, [, v]) => n + v, 0);
+  const at = (...ks) => ks.reduce((n, k) => n + (C.stages[k] || 0), 0);
+  if (stagedN >= 10 && at("nostart", "opener") / stagedN >= 0.5) add("warn", `${at("nostart", "opener")} of ${stagedN} conversations ended at the opener or before it — the first 20 seconds are where calls are lost.`);
+  else if (stagedN >= 10 && at("pitch", "objection") / stagedN >= 0.4) add("warn", `${at("pitch", "objection")} of ${stagedN} conversations ended at the pitch or an objection — they're lost after hearing the offer.`);
+  if (C.connects >= 10 && (C.stages.unrecorded || 0) / C.connects >= 0.3) add("info", `${C.stages.unrecorded} of ${C.connects} connected calls have no stage logged, so where they ended can't be read.`);
+  /* pace */
+  if (C.w30.dials >= 30 && C.p30.dials >= 30) {
+    const r1 = C.w30.connects / C.w30.dials;
+    const r0 = C.p30.connects / C.p30.dials;
+    if (r0 > 0 && Math.abs(r1 - r0) / r0 >= 0.3) add(r1 > r0 ? "good" : "warn", `Connect rate ${r1 > r0 ? "rose" : "fell"} to ${ratePart(C.w30.connects, C.w30.dials)} in the last 30 days, from ${ratePart(C.p30.connects, C.p30.dials)} the 30 days before.`);
+  }
+  /* the last 7 days against the 4 weeks before them — rolling, so a Monday
+     morning isn't read as a quiet week */
+  const weekly = C.p28.dials / 4;
+  if (weekly >= 10 && C.w7.dials < weekly / 2) add("warn", `${C.w7.dials} dials in the last 7 days, against ${Math.round(weekly)} a week over the 4 weeks before.`);
+  if (C.hourRows.length >= 2 && C.dials >= 30) {
+    const best = C.hourRows[0];
+    const overall = C.connects / C.dials;
+    if (best.dials >= 8 && overall > 0 && best.connects / best.dials >= overall * 1.5) add("good", `Calls at ${hourLabel(best.hour)} their time connect ${ratePart(best.connects, best.dials)} against ${ratePart(C.connects, C.dials)} overall.`);
+  }
+  /* segments that stand out */
+  const overall = C.dials ? C.connects / C.dials : 0;
+  [["list", A.segments.list], ["industry", A.segments.industry], ["country", A.segments.country]].forEach(([kind, rows]) =>
+    rows
+      .filter((r) => r.dials >= 20 && overall > 0)
+      .forEach((r) => {
+        const rr = r.connects / r.dials;
+        if (rr >= overall * 1.5) add("good", `${kind === "list" ? "List" : kind === "industry" ? "Industry" : "Country"} “${r.key}” connects ${ratePart(r.connects, r.dials)} — well above ${Math.round(overall * 100)}% overall.`);
+        else if (rr <= overall * 0.5) add("warn", `${kind === "list" ? "List" : kind === "industry" ? "Industry" : "Country"} “${r.key}” connects only ${ratePart(r.connects, r.dials)} against ${Math.round(overall * 100)}% overall.`);
+      })
+  );
+  A.segments.list
+    .filter((r) => r.key !== "not in a list" && r.accounts >= 10 && r.neverWorked / r.accounts >= 0.5)
+    .forEach((r) => add("info", `${r.neverWorked} of ${r.accounts} accounts in “${r.key}” haven't been worked yet.`));
+  if (O.worked >= 20 && O.reached === 0) add("warn", `${O.worked} people worked and nobody reached yet.`);
+  if (O.reached >= 10 && O.meeting === 0) add("warn", `${O.reached} people reached, no meetings yet.`);
+  if (O.meeting >= 3 && O.ongoing === 0) add("info", `${O.meeting} meetings, none moved to ongoing yet.`);
+  if (A.linkedin.decided >= 20) add("info", `LinkedIn acceptance is ${ratePart(A.linkedin.byStatus.connected, A.linkedin.decided)} of requests that got an answer or were withdrawn.`);
+  if (gap("tzUnknown") >= 5) add("info", `${gap("tzUnknown")} people with a number have no known time zone, so the run can't put them at the right hour.`);
+  if (gap("noNumber") >= 10) add("info", `${gap("noNumber")} people have no number to dial${A.data.numberNotFound ? ` (${A.data.numberNotFound} of them marked none found)` : ""}.`);
+  if (A.accounts.noDecisionMaker >= 10) add("info", `${A.accounts.noDecisionMaker} accounts have no contact with an owner, founder, director or head-of title.`);
+  /* applications, read the way the funnel diagnosis reads them */
+  const J = A.jobs;
+  if (J.applied >= 30 && J.replies === 0 && J.screens === 0) add("warn", `${J.applied} applications and no replies or screens yet — the stage that isn't converting is the application itself (resume, ATS, the opening message).`);
+  else if (J.sent >= 40 && J.replies / J.sent < 0.05) add("warn", `Applications get replies ${ratePart(J.replies, J.sent)} of the time.`);
+  if (J.interviews >= 3 && J.offers === 0) add("info", `${J.interviews} interviews so far and no offer yet — if that holds, interviews are the stage to work on.`);
+  if (J.closedNoReply + J.closedAfterReply >= 10) add("info", `Closed applications: ${J.closedNoReply} with no reply, ${J.closedAfterReply} after a reply.`);
+  /* sources worth comparing: ones with a real sample, and a source to name */
+  const src = J.bySource.filter((s) => s.sent >= 20 && !/details cleared|not set/.test(s.key));
+  if (src.length >= 2) {
+    const best = src.slice().sort((a, b) => b.replies / b.sent - a.replies / a.sent)[0];
+    const worst = src.slice().sort((a, b) => a.replies / a.sent - b.replies / b.sent)[0];
+    if (best !== worst && best.replies >= 3 && best.replies / best.sent >= 2 * (worst.replies / worst.sent)) add("good", `${best.key} applications get replies ${ratePart(best.replies, best.sent)}; ${worst.key} ${ratePart(worst.replies, worst.sent)}.`);
+  }
+  if (A.goal && !A.goal.onPace) add("warn", `Goal: ${A.goal.done} of ${A.goal.target} done, ${A.goal.expectedByNow} expected by now.`);
+  return out;
+}
+
+/* The numbers as text, for the model. Long on purpose: it replaces the
+   counting the model would otherwise do badly from the table. */
+function analyticsText(A) {
+  const O = A.outreach;
+  const C = A.calls;
+  const L = A.linkedin;
+  const J = A.jobs;
+  const fmtW = (w) => `${w.dials} dials, ${w.connects} connected (${w.dials ? Math.round((100 * w.connects) / w.dials) : 0}%), ${w.meetings} meetings booked`;
+  const segLine = (r) => `  ${r.key}: ${r.contacts} contacts at ${r.accounts} accounts | worked ${ratePart(r.worked, r.contacts)} | ${r.dials} dials, connect ${ratePart(r.connects, r.dials)} | reached ${r.reached} | meetings ${r.meetings} | ongoing ${r.ongoing}${r.neverWorked != null ? ` | accounts never worked ${r.neverWorked}` : ""}`;
+  const outcomeName = (k) => callOutcome(k)?.label.toLowerCase() || (k === "unrecorded" ? "outcome not logged" : k);
+  const stageName = (k) => callStage(k)?.label.toLowerCase() || (k === "unrecorded" ? "stage not logged" : k);
+  const lines = [];
+  lines.push(`CRM ANALYTICS — computed by the app from every record just now. Exact: quote these, never recount from the table. Scope: ${A.scope}. Today ${A.today}.`);
+  lines.push(`\nOUTREACH PIPELINE — ${O.contacts} contacts at ${A.accounts.total} accounts (${A.accounts.active} active${A.accounts.badFit ? `, ${A.accounts.badFit} bad fit` : ""}${A.accounts.closed ? `, ${A.accounts.closed} closed` : ""}).`);
+  lines.push(`  Where they sit now (status): ${Object.entries(O.byStatus).map(([k, v]) => `${k} ${v}`).join(" · ")} · tagged DNC ${O.dnc}${O.workedNoStatus ? ` · worked but still "not contacted" (calls nobody answered, LinkedIn requests) ${O.workedNoStatus}` : ""}`);
+  lines.push(`  Funnel, furthest each person ever got: worked ${O.worked} (${pctOf(O.worked, O.contacts)} of contacts) → reached ${O.reached}, a conversation or a reply (${pctOf(O.reached, O.worked)} of worked) → real interest ${O.interest} (${pctOf(O.interest, O.reached)} of reached) → meeting booked ${O.meeting} (${pctOf(O.meeting, O.interest)} of real interest) → ongoing ${O.ongoing} (${pctOf(O.ongoing, O.meeting)} of meetings)`);
+  lines.push(`  Lost: closed ${O.closed} (${O.closedAfterTalk} after a conversation) · last call "not interested" ${O.notInterested}`);
+  lines.push(`\nCALLS — ${C.dials} dials to ${C.people} people → ${C.connects} connected (${pctOf(C.connects, C.dials)}); ${C.peopleReached} people reached by phone.`);
+  lines.push(`  Last 7 days: ${fmtW(C.w7)} · last 30 days: ${fmtW(C.w30)} · the 30 days before that: ${fmtW(C.p30)} · a week on average over the 4 weeks before the last 7 days: ${Math.round(C.p28.dials / 4)} dials, ${Math.round(C.p28.connects / 4)} connected`);
+  lines.push(`  How your calls ended: ${Object.entries(C.outcomes).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${outcomeName(k)} ${v}`).join(" · ") || "none"}`);
+  lines.push(`  How far each connected call got: ${["nostart", "opener", "pitch", "objection", "interest", "booked", "unrecorded"].map((k) => `${stageName(k)} ${C.stages[k] || 0}`).join(" · ")}`);
+  lines.push(`  Calls it took to first reach someone: 1 → ${C.tries[0]} · 2 → ${C.tries[1]} · 3 → ${C.tries[2]} · 4 → ${C.tries[3]} · 5+ → ${C.tries[4]} · called but never reached: ${C.never.one + C.never.few + C.never.many} (after 1 call ${C.never.one}, 2–3 calls ${C.never.few}, 4+ calls ${C.never.many})`);
+  lines.push(`  Connect rate by the hour it was for them (5+ dials): ${C.hourRows.length ? C.hourRows.map((r) => `${hourLabel(r.hour)} ${ratePart(r.connects, r.dials)}`).join(" · ") : "not enough timed calls yet"}`);
+  lines.push(`  Dialable now (a number, open, not DNC): ${C.dialable} · never called: ${C.neverCalled} · on a cadence: ${C.onCadence} · call-backs due: ${C.callDue}`);
+  lines.push(`\nEMAIL — ${A.email.sent} emails logged to ${A.email.people} people (${A.email.sent30} in the last 30 days) · have an address ${A.email.withAddress}, never emailed ${A.email.neverEmailed} · asked for an email on a call ${A.email.asked}, still waiting for it ${A.email.waiting}`);
+  lines.push(`\nLINKEDIN — ${LI_STATUSES.map((s) => `${s.label.toLowerCase()} ${L.byStatus[s.key || "none"] || 0}`).join(" · ")}`);
+  lines.push(`  Accepted: ${ratePart(L.byStatus.connected || 0, L.decided)} of requests answered or withdrawn · pending 7+ days ${L.pending7} · can be re-requested (withdrawn/declined 21+ days ago) ${L.retryReady} · have a profile link but never requested ${L.linkNotSent} · no profile link ${L.noLink} · LinkedIn messages logged ${L.messages}`);
+  lines.push(`\nFOLLOW-UPS — due now ${A.followUps.due} (overdue 0–6 days ${A.followUps.bands["0-6"]} · 7–13 ${A.followUps.bands["7-13"]} · 14–29 ${A.followUps.bands["14-29"]} · 30+ ${A.followUps.bands["30+"]}) · contacted with no next step ${A.followUps.noNextStep} · in nurture ${A.followUps.nurture} (no plan running ${A.followUps.nurtureNoPlan}) · outreach/replied with nothing for 30+ days ${A.followUps.stale30}`);
+  const N = A.nurture;
+  if (N) {
+    const planName = (k) => nurtureTrack(k)?.label.replace(" nurture", "") || k;
+    lines.push(
+      `\nNURTURE & CADENCES — in nurture ${N.inNurture}: plan running ${N.running}, plan finished with nothing ahead ${N.finished}, no plan picked ${N.none}${N.running + N.finished ? ` · on a plan by type: ${Object.entries(N.byPlan).filter(([, v]) => v).map(([k, v]) => `${planName(k)} ${v}`).join(" · ")}` : ""} · going quiet (60–89 days since you last reached out, nothing running) ${N.quiet} · gone cold (90+ days) ${N.cold}`
+    );
+    lines.push(`  Ever put on a plan ${N.everNurtured} (once ${N.cycles.one}, twice ${N.cycles.two}, 3+ times ${N.cycles.more}) — since then replied, in discovery or ongoing: ${ratePart(N.revived, N.everNurtured)}`);
+    lines.push(`  Cadences: running ${N.cadence.active} (a step due now ${N.cadence.due}) · ran the whole cadence and never reached ${N.cadence.finished} · stopped another way ${N.cadence.stopped}${Object.keys(N.cadence.byKey).length ? ` · by cadence: ${Object.entries(N.cadence.byKey).map(([k, v]) => `${cadenceDef(k)?.label || k} ${v}`).join(", ")}` : ""}`);
+    lines.push(`  Who needs what — each with the find criteria for exactly those people (use them with set_nurture / end_nurture / set_cadence / edit_cadence, or the nurture tool to read their plans in full first):`);
+    if (!N.groups.some((g) => g.n)) lines.push("    (nobody)");
+    N.groups.filter((g) => g.n).forEach((g) => lines.push(`    ${g.n} ${g.label} — criteria ${JSON.stringify(g.criteria)}`));
+  }
+  lines.push(`\nWEEK BY WEEK (weeks start Monday, newest first; dials · connected · meetings · emails · LinkedIn msgs · newly contacted · job applications):`);
+  A.weeks.forEach((w, i) => lines.push(`  ${i === 0 ? "this week" : `week of ${w.start}`}: ${w.dials} · ${w.connects} · ${w.meetings} · ${w.emails} · ${w.linkedin} · ${w.newlyContacted} · ${w.jobs}`));
+  lines.push(`  Days with any logged activity in the last 14: ${A.activeDays14}`);
+  lines.push(`\nDATA — open contacts (${A.data.open}): no number to dial ${A.data.noNumber}${A.data.numberNotFound ? ` (${A.data.numberNotFound} of them marked none found)` : ""} · no email ${A.data.noEmail} · no LinkedIn link ${A.data.noLinkedIn} · no job title ${A.data.noTitle}`);
+  lines.push(`  Accounts: no contacts ${A.accounts.noContacts} · active with contacts but never worked ${A.accounts.neverWorked} of ${A.accounts.withContacts} · no owner/founder/director/head-level contact ${A.accounts.noDecisionMaker} · no industry ${A.accounts.noIndustry} · no headcount ${A.accounts.noHeadcount} · no website ${A.accounts.noWebsite} · not in a list ${A.accounts.notInList} · of ${A.accounts.dialable} with someone to call: time zone unknown ${A.accounts.tzUnknown}, only guessed ${A.accounts.tzGuessed}`);
+  lines.push(`\nSEGMENTS (contacts | worked | dials, connect | reached | meetings | ongoing):`);
+  [["By list", A.segments.list], ["By industry", A.segments.industry], ["By country", A.segments.country], ["By company size", A.segments.size], ["By title", A.segments.title]].forEach(([h, rows]) => {
+    lines.push(` ${h}:`);
+    rows.slice(0, 12).forEach((r) => lines.push(segLine(r)));
+    if (rows.length > 12) lines.push(`  …${rows.length - 12} more`);
+  });
+  lines.push(`\nJOB APPLICATIONS — pipeline leads that aren't account contacts: ${J.entries} entries (${J.archived} archived, ${J.saved} saved for later with no status).`);
+  lines.push(`  Funnel (counted like the Dashboard, archived included): sent ${J.sent} (${J.applied} applications + ${J.outreach} job outreach) → replied ${J.replies} (${ratePart(J.replies, J.sent)}) → screening ${J.screens} (${ratePart(J.screens, J.replies)} of replies) → interview ${J.interviews} → final round ${J.finals} → offer ${J.offers}`);
+  lines.push(`  Open now: awaiting a reply ${J.awaiting} · in conversation ${J.inConversation} · closed with no reply ${J.closedNoReply} · closed after a reply ${J.closedAfterReply}${J.badFitReasons.length ? ` · bad-fit reasons: ${J.badFitReasons.map(([k, v]) => `${k} ${v}`).join(", ")}` : ""}`);
+  lines.push(`  Sent in the last 7 days ${J.sent7} · last 30 days ${J.sent30}`);
+  if (J.bySource.length) lines.push(`  By source: ${J.bySource.map((s) => `${s.key} ${s.sent} sent → replies ${ratePart(s.replies, s.sent)}, screens ${s.screens}, interviews ${s.interviews}`).join(" · ")}`);
+  if (A.dashboard) lines.push(`\nDASHBOARD FUNNEL — exactly what the Dashboard shows (applications and outreached contacts together${A.dashboard.fromContacts ? `, ${A.dashboard.fromContacts} of them from account contacts` : ""}): ${A.dashboard.sent} sent → ${A.dashboard.replies} replies → ${A.dashboard.screens} screens → ${A.dashboard.interviews} interviews → ${A.dashboard.offers} offers`);
+  if (A.goal) lines.push(`GOAL — ${A.goal.done} of ${A.goal.target} (${A.goal.pct}%), ${A.goal.expectedByNow} expected by now, ${A.goal.daysLeft} days left (deadline ${A.goal.deadline}), ${A.goal.onPace ? "on pace" : "behind pace"}${A.goal.weekTarget != null ? `; this week ${A.goal.weekDone} of ${A.goal.weekTarget}` : ""}`);
+  if (A.content) lines.push(`CONTENT — published in the last 30 days ${A.content.published30} · scheduled ${A.content.scheduled} · ideas ${A.content.ideas}`);
+  lines.push(`\nGAPS — each with the find criteria that lists exactly those people (reuse them in find, add_to_run_where, set_cadence, set_status, tag_where):`);
+  if (!A.gaps.length) lines.push("  (none)");
+  A.gaps.forEach((g) => lines.push(`  ${g.n} ${g.label} — criteria ${JSON.stringify(g.criteria)}`));
+  lines.push(`\nCHECKS — what stands out (computed, with the evidence):`);
+  if (!A.checks.length) lines.push("  (nothing stands out yet)");
+  A.checks.forEach((x) => lines.push(`  ${x.tone === "good" ? "✓" : x.tone === "warn" ? "⚠" : "·"} ${x.text}`));
+  return lines.join("\n");
+}
+
+/* ============================================================
+   PROJECTIONS
+
+   "How many dials does a client take?", "when do I get there at this
+   pace?" — answered from the user's own map of their sales process. Each
+   stage says how the CRM counts it, so the rate between two stages is the
+   user's real one. Where a stage has no data yet it runs on an assumed rate,
+   and says so; any rate, the pace and the target can be set by hand to see a
+   what-if. Job applications get a projection of their own, on the
+   application funnel. The assistant reads the same numbers.
+
+   Saved in settings.projection. Stages carry `sid`, never `id`: a list of
+   records with ids is unioned when two devices sync, which would bring a
+   removed stage back.
+   ============================================================ */
+const PROJ_MEASURES = [
+  { kind: "dials", label: "Calls you made", unit: "calls", dated: true },
+  { kind: "connects", label: "Calls that connected", unit: "calls", dated: true },
+  { kind: "called", label: "People called", unit: "people", dated: true },
+  { kind: "worked", label: "People contacted (any channel)", unit: "people", dated: true },
+  { kind: "emails", label: "Emails sent", unit: "emails", dated: true },
+  { kind: "liRequested", label: "LinkedIn requests sent", unit: "people" },
+  { kind: "liConnected", label: "LinkedIn connections", unit: "people" },
+  { kind: "liMessages", label: "LinkedIn messages", unit: "messages", dated: true },
+  { kind: "reached", label: "People reached (a conversation or a reply)", unit: "people" },
+  { kind: "replied", label: "People who replied", unit: "people" },
+  { kind: "callStage", label: "Conversations that got to…", unit: "people", param: "stage" },
+  { kind: "meetings", label: "Meetings booked (on a call, or status discovery call / ongoing)", unit: "people" },
+  { kind: "status", label: "People with status…", unit: "people", param: "statuses" },
+  { kind: "tag", label: "People tagged…", unit: "people", param: "tag" },
+  { kind: "sent", label: "People sent…", unit: "people", param: "sent" },
+  { kind: "manual", label: "A number I enter", unit: "", param: "value" },
+];
+const projMeasure = (k) => PROJ_MEASURES.find((m) => m.kind === k) || null;
+/* the tags the 📄 Proposal sent and 🏆 Won buttons put on a contact */
+const PROPOSAL_TAG = "proposal";
+const CLIENT_TAG = "client";
+const PROJ_ASSUMED = 10;
+const PROJ_MAX_STAGES = 10;
+/* someone counts as still in play at a stage while anything has happened
+   with them in this many days — a meeting booked in June that went nowhere
+   isn't a deal waiting to close */
+const PROJ_OPEN_DAYS = 60;
+const NO_PROJ_CFG = {};
+const PROJ_PRESETS = [
+  {
+    key: "calls",
+    label: "Cold calls",
+    hint: "Dials → connects → meetings → proposals → clients",
+    stages: [
+      { sid: "dials", name: "Dials", measure: "dials" },
+      { sid: "connects", name: "Connects", measure: "connects", assumed: 10 },
+      { sid: "meetings", name: "Meetings booked", measure: "meetings", assumed: 15 },
+      { sid: "proposals", name: "Proposals sent", measure: "tag", tag: PROPOSAL_TAG, assumed: 40 },
+      { sid: "clients", name: "Clients won", measure: "tag", tag: CLIENT_TAG, assumed: 25 },
+    ],
+  },
+  { key: "simple", label: "Simple", hint: "Dials → clients", stages: [{ sid: "dials", name: "Dials", measure: "dials" }, { sid: "clients", name: "Clients won", measure: "tag", tag: CLIENT_TAG, assumed: 0.5 }] },
+  {
+    key: "linkedin",
+    label: "LinkedIn",
+    hint: "Requests → accepted → replies → meetings → clients",
+    stages: [
+      { sid: "requests", name: "Connection requests", measure: "liRequested" },
+      { sid: "accepted", name: "Accepted", measure: "liConnected", assumed: 30 },
+      { sid: "replies", name: "Replies", measure: "replied", assumed: 15 },
+      { sid: "meetings", name: "Meetings booked", measure: "meetings", assumed: 30 },
+      { sid: "clients", name: "Clients won", measure: "tag", tag: CLIENT_TAG, assumed: 20 },
+    ],
+  },
+  {
+    key: "detailed",
+    label: "Detailed calls",
+    hint: "Every step of a call, through to the proposal",
+    stages: [
+      { sid: "dials", name: "Dials", measure: "dials" },
+      { sid: "connects", name: "Connects", measure: "connects", assumed: 10 },
+      { sid: "pitch", name: "Got to the pitch", measure: "callStage", stage: "pitch", assumed: 50 },
+      { sid: "interest", name: "Real interest", measure: "callStage", stage: "interest", assumed: 30 },
+      { sid: "meetings", name: "Meetings booked", measure: "meetings", assumed: 50 },
+      { sid: "proposals", name: "Proposals sent", measure: "tag", tag: PROPOSAL_TAG, assumed: 40 },
+      { sid: "clients", name: "Clients won", measure: "tag", tag: CLIENT_TAG, assumed: 25 },
+    ],
+  },
+];
+const PROJ_DEFAULT_STAGES = PROJ_PRESETS[0].stages;
+/* contact statuses as a stage names them — "not contacted" for the blank one */
+const PROJ_STATUSES = CONTACT_STATUSES.map((s) => s || "not contacted");
+const clampPct = (v) => (num(v) == null ? null : Math.max(0, Math.min(100, +v)));
+/* one stage, made safe — or null when it can't be counted */
+function normStage(s, i) {
+  if (!s || typeof s !== "object") return null;
+  const m = projMeasure(s.measure);
+  if (!m) return null;
+  const out = { sid: String(s.sid || `s${i}_${uid()}`).slice(0, 40), name: String(s.name || "").trim().slice(0, 40) || m.label, measure: m.kind };
+  if (m.kind === "tag") {
+    out.tag = normTag(String(s.tag || "").replace(/^#/, ""));
+    if (!out.tag) return null;
+  }
+  if (m.kind === "status") {
+    out.statuses = arr(s.statuses).filter((x) => PROJ_STATUSES.includes(x));
+    if (!out.statuses.length) return null;
+  }
+  if (m.kind === "callStage") {
+    out.stage = callStage(s.stage) ? s.stage : "";
+    if (!out.stage) return null;
+  }
+  if (m.kind === "sent") {
+    out.sent = sentKind(s.sent) ? s.sent : "";
+    if (!out.sent) return null;
+  }
+  if (m.kind === "manual") out.value = Math.max(0, Math.round(num(s.value) || 0));
+  if (clampPct(s.assumed) != null) out.assumed = clampPct(s.assumed);
+  return out;
+}
+/* the stages as saved, or the default process when there's no usable map */
+function projStages(cfg) {
+  const raw = Array.isArray(cfg?.stages) ? cfg.stages : null;
+  const out = raw ? raw.map(normStage).filter(Boolean).slice(0, PROJ_MAX_STAGES) : [];
+  const seen = new Set();
+  const uniq = out.map((s) => (seen.has(s.sid) ? { ...s, sid: `${s.sid}_${seen.size}` } : (seen.add(s.sid), s)));
+  return uniq.length >= 2 ? uniq : PROJ_DEFAULT_STAGES.map((s, i) => normStage(s, i));
+}
+/* how a stage is counted, in words */
+function stageHow(s) {
+  switch (s.measure) {
+    case "tag":
+      return `people tagged #${s.tag}`;
+    case "status":
+      return `people with status ${s.statuses.join(" or ")}`;
+    case "callStage":
+      return `conversations that got to ${callStage(s.stage)?.label.toLowerCase() || s.stage} or further`;
+    case "sent":
+      return `people sent a ${sentKind(s.sent)?.label.toLowerCase() || s.sent}`;
+    case "manual":
+      return `entered by hand (${s.value})`;
+    default:
+      return (projMeasure(s.measure)?.label || s.measure).toLowerCase();
+  }
+}
+/* everyone, read once, for every stage */
+function projContext(st) {
+  const people = [];
+  (st.accounts || []).forEach((acc) => liveContacts(acc).forEach((c) => people.push(contactFacts(acc, c))));
+  const top = (f) => Math.max(callStageIdx(f.c.callStage || ""), ...f.calls.filter((x) => x.ok).map((x) => callStageIdx(x.info.stage)), -1);
+  return { people, top };
+}
+/* one stage's count, the people in it (so a later stage can tell who's
+   still open here), and the dates it happened on (for the pace) */
+function stageCount(s, ctx) {
+  const P = ctx.people;
+  const events = (pick) => {
+    const xs = P.flatMap(pick);
+    return { n: xs.length, dates: xs.map((x) => x.date || "").filter(Boolean) };
+  };
+  const people = (pred, firstDate) => {
+    const hit = P.filter(pred);
+    return { n: hit.length, ids: new Set(hit.map((f) => f.c.id)), dates: firstDate ? hit.map(firstDate).filter(Boolean) : null };
+  };
+  const firstOf = (xs) => xs.map((x) => x.date || "").filter(Boolean).sort()[0] || "";
+  switch (s.measure) {
+    case "dials":
+      return events((f) => f.calls.filter((x) => x.out).map((x) => x.t));
+    case "connects":
+      return events((f) => f.calls.filter((x) => x.ok).map((x) => x.t));
+    case "emails":
+      return events((f) => f.written.filter((x) => laneOf(x.channel) === "email"));
+    case "liMessages":
+      return events((f) => f.written.filter((x) => laneOf(x.channel) === "linkedin"));
+    case "called":
+      return people((f) => f.dials > 0, (f) => firstOf(f.calls.filter((x) => x.out).map((x) => x.t)));
+    case "worked":
+      return people((f) => f.worked, (f) => f.c.contacted || firstOf([...f.written, ...f.calls.map((x) => x.t)]));
+    case "liRequested":
+      return people((f) => ["requested", "connected", "declined", "withdrawn"].includes(f.c.liStatus || ""));
+    case "liConnected":
+      return people((f) => f.c.liStatus === "connected");
+    case "reached":
+      return people((f) => f.reached);
+    case "replied":
+      return people((f) => contactHadReply(f.c));
+    case "callStage": {
+      const idx = callStageIdx(s.stage);
+      return people((f) => ctx.top(f) >= idx || f.status === "discovery call" || f.status === "ongoing");
+    }
+    case "meetings":
+      return people((f) => f.meeting);
+    case "status":
+      return people((f) => s.statuses.includes(f.status || "not contacted"));
+    case "tag":
+      return people((f) => tagsOf(f.c).map(normTag).includes(s.tag));
+    case "sent":
+      return people((f) => hasSent(f.c, s.sent));
+    case "manual":
+      return { n: s.value || 0, manual: true };
+    default:
+      return { n: 0 };
+  }
+}
+/* first-stage events per week: the last 28 days, or since the first one if
+   that's sooner — counted over at least a week, so one busy day isn't
+   multiplied by seven */
+function weeklyPace(dates) {
+  if (!dates) return null;
+  if (!dates.length) return 0;
+  const t = today();
+  const first = dates.slice().sort()[0];
+  const span = Math.min(28, Math.max(7, dayDiff(first, t) + 1));
+  const from = addDays(t, -(span - 1));
+  return (dates.filter((d) => d >= from && d <= t).length / span) * 7;
+}
+/* The arithmetic, shared by the sales process and the job funnel. Each
+   stage's rate is the conversion INTO it from the stage before: the user's
+   own, or measured (once at least one has converted), or assumed. */
+function projectFunnel({ stages, counts, cfg, measuredPace, open = [] }) {
+  const t = today();
+  const K = stages.length;
+  const rows = stages.map((s, k) => {
+    const n = counts[k].n;
+    if (k === 0) return { ...s, n, rate: 1, src: "", measured: null, prevN: null };
+    const prevN = counts[k - 1].n;
+    const measured = prevN > 0 ? n / prevN : null;
+    const ov = clampPct(cfg.rates?.[s.sid]);
+    const src = ov != null ? "yours" : measured != null && n > 0 ? "measured" : "assumed";
+    const raw = src === "yours" ? ov / 100 : src === "measured" ? measured : (s.assumed ?? PROJ_ASSUMED) / 100;
+    return { ...s, n, prevN, measured, rate: Math.min(1, Math.max(0, raw)), src, small: src === "measured" && (prevN < 10 || n < 3), none: n === 0 && prevN > 0, over: measured != null && measured > 1 };
+  });
+  /* how many of each stage one final win takes */
+  const per = new Array(K).fill(1);
+  for (let k = K - 2; k >= 0; k--) per[k] = rows[k + 1].rate > 0 ? per[k + 1] / rows[k + 1].rate : Infinity;
+  /* what's already in play: people at a stage, past none of the later ones,
+     still moving — each worth the rest of the funnel from there */
+  let expected = 0;
+  rows.forEach((r, k) => {
+    const o = open[k] || 0;
+    r.open = o;
+    if (o && k < K - 1) expected += o / per[k];
+  });
+  const ovPace = num(cfg.pace);
+  const pace = ovPace != null && ovPace >= 0 ? ovPace : measuredPace ?? 0;
+  const paceSrc = ovPace != null && ovPace >= 0 ? "yours" : measuredPace != null ? "measured" : "unset";
+  const perWeek = [];
+  rows.forEach((r, k) => (perWeek[k] = k === 0 ? pace : perWeek[k - 1] * r.rate));
+  rows.forEach((r, k) => {
+    r.per = per[k];
+    r.perWeek = perWeek[k];
+    r.perMonth = (perWeek[k] * 52) / 12;
+  });
+  const targetN = num(cfg.target) != null && +cfg.target > 0 ? +cfg.target : 1;
+  const by = isIsoDay(cfg.by) ? cfg.by : "";
+  const remaining = Math.max(0, targetN - expected);
+  /* (0 when covered — never 0 × ∞ when a rate is set to 0%) */
+  const neededFirst = remaining > 0 ? remaining * per[0] : 0;
+  const weeksLeft = by ? dayDiff(t, by) / 7 : null;
+  const requiredPace = by && weeksLeft > 0 ? neededFirst / weeksLeft : null;
+  const weeks = pace > 0 && Number.isFinite(neededFirst) ? neededFirst / pace : Infinity;
+  const eta = Number.isFinite(weeks) ? addDays(t, Math.ceil(weeks * 7)) : "";
+  rows.forEach((r, k) => {
+    r.needed = targetN * per[k];
+    r.neededNew = remaining > 0 ? remaining * per[k] : 0;
+  });
+  /* the closing rate: from the stage where a meeting is booked to a win */
+  const b = rows.findIndex((r, k) => k < K - 1 && (r.measure === "meetings" || /meet|book|demo|discovery|appointment|interview/i.test(r.name)));
+  const closingFrom = b >= 0 ? b : K - 2;
+  const closingRate = rows.slice(closingFrom + 1).reduce((p, r) => p * r.rate, 1);
+  return {
+    rows,
+    overall: per[0],
+    pace,
+    paceSrc,
+    measuredPace,
+    target: { n: targetN, by, expected, remaining, neededFirst, weeksLeft, requiredPace, onPace: requiredPace == null ? null : pace >= requiredPace, weeks, eta },
+    booking: b,
+    closingFrom,
+    closingRate,
+    finalPerMonth: rows[K - 1].perMonth,
+    assumed: rows.filter((r) => r.src === "assumed").map((r) => r.name),
+  };
+}
+/* the client projection, from the user's map of their sales process */
+function salesProjection(st, cfg = {}) {
+  const stages = projStages(cfg);
+  const ctx = projContext(st);
+  const counts = stages.map((s) => stageCount(s, ctx));
+  /* open at a stage: in it, in none of the later ones, not closed, and
+     something has happened with them lately */
+  const live = new Map(ctx.people.map((f) => [f.c.id, f]));
+  const since = addDays(today(), -PROJ_OPEN_DAYS);
+  const open = counts.map((c, k) => {
+    if (!c.ids || k === stages.length - 1) return 0;
+    let n = 0;
+    c.ids.forEach((id) => {
+      const f = live.get(id);
+      if (!f || f.status === "closed" || (lastActivityDate(f.c) || "") < since) return;
+      if (counts.slice(k + 1).some((x) => x.ids && x.ids.has(id))) return;
+      n++;
+    });
+    return n;
+  });
+  const P = projectFunnel({ stages, counts, cfg, measuredPace: weeklyPace(counts[0].dates), open });
+  return { kind: "sales", unit: stages[0].name, final: stages[stages.length - 1].name, ...P };
+}
+const JOB_STAGES = [
+  { sid: "sent", name: "Applications sent", measure: "jobSent", how: "applications and job outreach sent" },
+  { sid: "replies", name: "Replies", measure: "jobReplied", how: "got a reply", assumed: 5 },
+  { sid: "screens", name: "Screening calls", measure: "jobScreening", how: "reached a screening call", assumed: 50 },
+  { sid: "interviews", name: "Interviews", measure: "jobInterview", how: "reached an interview", assumed: 50 },
+  { sid: "offers", name: "Offers", measure: "jobOffer", how: "got an offer", assumed: 20 },
+];
+/* the job-application projection: the funnel the Dashboard counts, minus
+   the account contacts that ride in it — those are the sales process */
+function jobProjection(st, cfg = {}) {
+  const apps = st.applications || [];
+  const countedIds = new Set(collapseCountedEntries(apps).map((a) => a.id));
+  const counted = apps.filter((a) => !a.fromAccountContact && !isBlankStatus(a) && countedIds.has(a.id));
+  const offerOf = (a) => a.status === "offer" || (a.milestonesLogged || []).includes("offer");
+  const hit = [() => true, (a) => reached(a, "replied"), (a) => reached(a, "screening"), (a) => reached(a, "interview"), offerOf];
+  const counts = hit.map((f) => ({ n: counted.filter(f).length }));
+  /* in play now: open, not archived, at a stage past the reply, and moving */
+  const since = addDays(today(), -PROJ_OPEN_DAYS);
+  const now = counted.filter((a) => !a.archivedAt && isOpenApp(a) && (lastActivityDate(a) || "") >= since);
+  const open = [0, now.filter((a) => a.status === "replied").length, now.filter((a) => a.status === "screening").length, now.filter((a) => ["interview", "final round"].includes(a.status)).length, 0];
+  const P = projectFunnel({ stages: JOB_STAGES, counts, cfg, measuredPace: weeklyPace(counted.map((a) => a.contacted || "").filter(Boolean)), open });
+  return { kind: "jobs", unit: "applications", final: "offers", ...P };
+}
+/* Both projections, kept per version of the CRM and the settings (and per
+   day — "the last 28 days" and "by Friday" move with the date). `what`
+   overrides the saved settings for a what-if, uncached. */
+const PROJ_CACHE = new WeakMap();
+function computeProjections(st, what = null) {
+  const cfg = st?.settings?.projection || NO_PROJ_CFG;
+  const day = today();
+  if (!what && st?.accounts) {
+    const hit = PROJ_CACHE.get(st.accounts);
+    if (hit && hit.day === day && hit.apps === st.applications && hit.cfg === cfg) return hit.out;
+  }
+  const c = what ? { ...cfg, ...what, jobs: { ...(cfg.jobs || {}), ...(what.jobs || {}) } } : cfg;
+  const out = { sales: salesProjection(st, c), jobs: jobProjection(st, c.jobs || {}) };
+  if (!what && st?.accounts) PROJ_CACHE.set(st.accounts, { day, apps: st.applications, cfg, out });
+  return out;
+}
+/* numbers as the projection says them: whole above ten, one decimal below */
+const fmtNeed = (x) => (!Number.isFinite(x) ? "∞" : x >= 10 ? Math.round(x).toLocaleString("en-US") : String(Math.round(x * 10) / 10));
+const fmtRate = (r) => {
+  if (r == null || !Number.isFinite(r)) return "—";
+  const p = r * 100;
+  return `${p > 0 && p < 10 ? Math.round(p * 10) / 10 : Math.round(p)}%`;
+};
+const fmtWeeks = (w) => {
+  if (!Number.isFinite(w)) return "never at this pace";
+  if (w < 1) return "under a week";
+  const n = w < 9 ? Math.round(w * 10) / 10 : Math.round(w);
+  return `${n} week${n === 1 ? "" : "s"}${w >= 9 ? ` (~${Math.round(w / 4.345)} months)` : ""}`;
+};
+/* one projection as text for the model — every figure exact */
+function projectionLines(P, label) {
+  const L = [];
+  const last = P.rows[P.rows.length - 1];
+  L.push(`${label} (stage → how it's counted → so far → conversion from the stage before → the rate the projection uses):`);
+  P.rows.forEach((r, k) => {
+    if (k === 0) return L.push(`  1. ${r.name} — ${r.how || stageHow(r)} — ${r.n}`);
+    const m = r.prevN > 0 ? `${fmtRate(r.measured)} (${r.n}/${r.prevN})` : "no data before it";
+    const why = r.src === "yours" ? "set by the user" : r.src === "measured" ? `measured${r.small ? ", small sample" : ""}` : `ASSUMED — ${r.none ? `0 of ${r.prevN} so far` : "no data yet"}`;
+    L.push(`  ${k + 1}. ${r.name} — ${r.how || stageHow(r)} — ${r.n} — ${m} — uses ${fmtRate(r.rate)} (${why})${r.over ? " ⚠ more than the stage before: check how the two are counted" : ""}`);
+  });
+  L.push(`  To get 1 (${last.name}): ${P.rows.map((r) => `${fmtNeed(r.per)} ${r.name.toLowerCase()}`).join(" → ")}. Overall: ${fmtNeed(P.overall)} ${P.rows[0].name.toLowerCase()} for each one.`);
+  L.push(`  ${P.kind === "jobs" ? "Offer rate" : "Closing rate"} (${P.rows[P.closingFrom].name} → ${last.name}): ${fmtRate(P.closingRate)}.`);
+  L.push(`  Pace: ${fmtNeed(P.pace)} ${P.rows[0].name.toLowerCase()} a week (${P.paceSrc === "yours" ? "set by the user" : P.paceSrc === "measured" ? "measured over the last 28 days" : "not measurable from the data — the user sets it"}). At that pace a month brings ${P.rows.slice(1).map((r) => `${fmtNeed(r.perMonth)} ${r.name.toLowerCase()}`).join(", ")}.`);
+  const T = P.target;
+  const inPlay = P.rows.filter((r) => r.open).map((r) => `${r.open} at ${r.name.toLowerCase()}`);
+  L.push(`  In play now: ${inPlay.length ? `${inPlay.join(", ")} → about ${fmtNeed(T.expected)} ${last.name.toLowerCase()} expected from them` : "nobody open past the first stage"}.`);
+  L.push(
+    T.remaining <= 0
+      ? `  Target: ${T.n} (${last.name})${T.by ? ` by ${T.by}` : ""} → what's in play could cover it (about ${fmtNeed(T.expected)} expected) if it converts at these rates — keep it moving; from scratch each one takes ${fmtNeed(P.overall)} ${P.rows[0].name.toLowerCase()}.`
+      : `  Target: ${T.n} (${last.name})${T.by ? ` by ${T.by}` : ""} → ${fmtNeed(T.neededFirst)} more ${P.rows[0].name.toLowerCase()} needed${T.expected > 0 ? ` after the ${fmtNeed(T.expected)} expected from what's in play` : ""}${
+          T.by ? (T.weeksLeft > 0 ? `, ${fmtNeed(T.requiredPace)} a week over ${fmtNeed(T.weeksLeft)} weeks — ${T.onPace ? "on pace" : `behind: ${fmtNeed(T.requiredPace - P.pace)} a week short`}` : " — that date has passed") : ""
+        }; at the current pace that's ${fmtWeeks(T.weeks)}${T.eta ? ` (about ${T.eta})` : ""}, plus however long ${P.kind === "jobs" ? "hiring takes" : "a deal takes to close"}.`
+  );
+  if (P.assumed.length) L.push(`  Runs on assumed rates for: ${P.assumed.join(", ")} — say so when quoting it.`);
+  return L;
+}
+/* A change to the saved projection settings — from the Dashboard card, the
+   process editor or the assistant. A cleared field is stored as null, not
+   removed: a key missing on one side of a sync is kept from the other, so a
+   removed override would come back. A new process clears the rates set for
+   the old one, which belonged to its stages. */
+function applyProjectionPatch(all, kind, patch = {}) {
+  const top = all || {};
+  const base = kind === "jobs" ? top.jobs || {} : top;
+  const out = { ...base };
+  if ("target" in patch) out.target = num(patch.target) != null && +patch.target > 0 ? Math.round(+patch.target * 10) / 10 : null;
+  if ("by" in patch) out.by = isIsoDay(patch.by) ? patch.by : null;
+  if ("pace" in patch) out.pace = num(patch.pace) != null && +patch.pace >= 0 ? Math.round(+patch.pace * 10) / 10 : null;
+  if (patch.rates && typeof patch.rates === "object") {
+    const r = { ...(base.rates || {}) };
+    Object.entries(patch.rates).forEach(([sid, v]) => (r[sid] = clampPct(v)));
+    out.rates = r;
+  }
+  const clearRates = () => Object.fromEntries(Object.keys(base.rates || {}).map((k) => [k, null]));
+  if (patch.reset) Object.assign(out, { target: null, by: null, pace: null, rates: clearRates() });
+  if (kind !== "jobs" && Array.isArray(patch.stages)) {
+    const stages = patch.stages.map(normStage).filter(Boolean);
+    if (stages.length >= 2) Object.assign(out, { stages: stages.slice(0, PROJ_MAX_STAGES), rates: { ...clearRates(), ...(patch.rates ? out.rates : {}) } });
+  }
+  return kind === "jobs" ? { ...top, jobs: out } : out;
+}
+/* The assistant's update_projection, checked: the settings it would save,
+   what changes in words, and anything it named that doesn't exist. */
+function projectionUpdate(st, a) {
+  const all = st?.settings?.projection || NO_PROJ_CFG;
+  const errors = [];
+  const words = [];
+  let next = all;
+  const given = (o, k) => o && Object.prototype.hasOwnProperty.call(o, k) && o[k] !== undefined;
+  const pctWord = (v) => (v == null ? "measured" : `${v}%`);
+  const side = (kind, src, label, stagesList) => {
+    if (!src || typeof src !== "object") return;
+    const base = kind === "jobs" ? all.jobs || {} : all;
+    const patch = {};
+    const pre = label ? `${label}: ` : "";
+    if (given(src, "target")) {
+      if (src.target !== null && !(num(src.target) > 0)) errors.push(`${pre}target must be a number above 0`);
+      else (patch.target = src.target), words.push(`${pre}target ${base.target ?? 1} → ${src.target ?? 1}`);
+    }
+    if (given(src, "by")) {
+      if (src.by !== null && src.by !== "" && !isIsoDay(src.by)) errors.push(`${pre}“${src.by}” isn't a date (YYYY-MM-DD)`);
+      else (patch.by = src.by || null), words.push(`${pre}by ${base.by || "no date"} → ${src.by || "no date"}`);
+    }
+    if (given(src, "pace")) {
+      if (src.pace !== null && !(num(src.pace) >= 0)) errors.push(`${pre}pace must be a number`);
+      else (patch.pace = src.pace), words.push(`${pre}pace ${base.pace ?? "measured"} → ${src.pace ?? "measured"} a week`);
+    }
+    if (src.rates && typeof src.rates === "object") {
+      const r = {};
+      Object.entries(src.rates).forEach(([k, v]) => {
+        const key = String(k).trim().toLowerCase();
+        const s = stagesList.find((x) => x.sid.toLowerCase() === key || x.name.toLowerCase() === key);
+        if (!s) return errors.push(`${pre}no stage called “${k}” (${stagesList.map((x) => x.name).join(", ")})`);
+        if (s === stagesList[0]) return errors.push(`${pre}${s.name} is the top of the funnel — it has a pace, not a rate`);
+        if (v !== null && clampPct(v) == null) return errors.push(`${pre}${s.name}: “${v}” isn't a percentage`);
+        r[s.sid] = v;
+        words.push(`${pre}${s.name} rate ${pctWord(base.rates?.[s.sid])} → ${pctWord(clampPct(v))}`);
+      });
+      patch.rates = r;
+    }
+    if (src.reset === true || src.reset === "true") {
+      patch.reset = true;
+      words.push(`${pre}every target, pace and rate set by hand back to measured`);
+    }
+    if (kind === "sales" && Array.isArray(src.stages)) {
+      const norm = src.stages.map((s, i) => normStage({ ...s, sid: s?.sid || String(s?.name || `s${i}`).toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 30) }, i));
+      const bad = norm.findIndex((x) => !x);
+      if (bad !== -1) errors.push(`stage ${bad + 1} can't be counted — measure must be one of ${PROJ_MEASURES.map((m) => m.kind).join(", ")}, with its tag / statuses / stage / sent / value`);
+      else if (norm.length < 2) errors.push("a sales process needs at least two stages");
+      else (patch.stages = norm), words.push(`sales process → ${norm.map((x) => x.name).join(" → ")}`);
+    }
+    if (Object.keys(patch).length) next = applyProjectionPatch(next, kind, patch);
+  };
+  side("sales", a, "", projStages(all));
+  side("jobs", a.jobs, "job applications", JOB_STAGES);
+  return { next, words, errors };
+}
+/* is anything here set by hand? */
+const projHasOverrides = (c) => !!c && (c.target != null || c.by != null || c.pace != null || Object.values(c.rates || {}).some((v) => v != null));
+/* 📄 Proposal sent / 🏆 Won on a contact: the tag the process counts, and a
+   line in their history saying when */
+function toggleDealTag(c, tag) {
+  const has = tagsOf(c).map(normTag).includes(tag);
+  const what = tag === CLIENT_TAG ? "🏆 Won — now a client" : tag === PROPOSAL_TAG ? "📄 Proposal sent" : `#${tag}`;
+  const next = has ? { ...c, tags: tagsOf(c).filter((t) => normTag(t) !== tag) } : withTags(c, [tag], []);
+  return { ...next, history: withLog(c, [logEntry("status", has ? `${what} — undone` : what)]).history };
+}
+/* the word for one win: client, offer, deal — or just "win" */
+const finalNoun = (name) => (/client/i.test(name || "") ? "client" : /offer/i.test(name || "") ? "offer" : /deal|sale/i.test(name || "") ? "deal" : "win");
+function projectionText(PR) {
+  return [
+    `PROJECTIONS — computed by the app from the user's own sales process map and settings. Exact: quote them; for any what-if (another target, pace or rate) call the projection tool, never work it out yourself.`,
+    ...projectionLines(PR.sales, "CLIENTS — the user's sales process"),
+    ...projectionLines(PR.jobs, "JOB APPLICATIONS — separate from clients"),
+  ].join("\n");
+}
+
+/* ============================================================
    READ TOOLS
 
    The assistant's way to LOOK before it answers. A digest of the CRM fits
@@ -19942,7 +21617,31 @@ const peopleAt = (accs) => accs.flatMap((a) => liveContacts(a).filter((c) => c.s
    and gets them back in full, then answers. Up to five rounds per question.
    These only read; nothing here changes the CRM.
    ============================================================ */
-const READ_TOOLS = ["query", "get", "stats"];
+const READ_TOOLS = ["query", "get", "stats", "analytics", "nurture", "projection"];
+/* a what-if as the assistant writes it → the settings it overrides. Rates
+   may name a stage by its id or its name. */
+function projWhatIf(st, tc = {}) {
+  const stages = projStages(st?.settings?.projection);
+  const sidOf = (list, k) => {
+    const key = String(k).trim().toLowerCase();
+    return list.find((s) => s.sid.toLowerCase() === key || s.name.toLowerCase() === key)?.sid || null;
+  };
+  const rates = (list, r) => {
+    if (!r || typeof r !== "object") return { rates: {}, unknown: [] };
+    const out = {};
+    const unknown = [];
+    Object.entries(r).forEach(([k, v]) => {
+      const sid = sidOf(list, k);
+      if (sid) out[sid] = v;
+      else unknown.push(k);
+    });
+    return { rates: out, unknown };
+  };
+  const pick = (o) => Object.fromEntries(["target", "by", "pace"].filter((k) => o && o[k] !== undefined && o[k] !== "").map((k) => [k, o[k]]));
+  const s = rates(stages, tc.rates);
+  const j = rates(JOB_STAGES, tc.jobs?.rates);
+  return { sales: { ...pick(tc), rates: s.rates }, jobs: { ...pick(tc.jobs), rates: j.rates }, unknown: [...s.unknown, ...j.unknown], stages };
+}
 const READ_TOOL_DOC = `READ TOOLS — use these to look at records before answering. Reply with {"progress": "…", "matches": [ids], "next": "…", "tool_calls":[ … ]} and you'll get the results back, then answer or call more tools (max 5 rounds).
 EVERY tool round must show the user something — they see it straight away, not at the end:
 - "matches": ids of the people (or leads/accounts) you have ALREADY confirmed answer their question, from the results you've seen so far. Only new ones each round; [] if none yet.
@@ -19951,7 +21650,10 @@ EVERY tool round must show the user something — they see it straight away, not
 Don't repeat a query you've already run, and stop calling tools as soon as you can answer.
 - {"tool":"query","criteria":{ same as find },"limit":40}   → full detail (notes, every recent touch point with its note, calls and what was said, follow-ups, email requests) for everyone matching, plus the total count
 - {"tool":"get","ids":["<contact, lead or account id>"]}   → the same full detail for specific records (an account returns its notes and each contact)
-- {"tool":"stats","criteria":{ same as find },"by":"status"|"temperature"|"lastOutcome"|"lastStage"|"company"|"industry"|"list"|"timezone"|"callWindow"|"tag"}   → counts per group`;
+- {"tool":"stats","criteria":{ same as find },"by":"status"|"temperature"|"lastOutcome"|"lastStage"|"company"|"industry"|"list"|"timezone"|"callWindow"|"tag"|"nurturePlan"|"quietState"|"cadence"}   → counts per group
+- {"tool":"projection","target":2,"by":"YYYY-MM-DD","pace":120,"rates":{"<stage id or name>":12},"jobs":{"target":1,"by":"YYYY-MM-DD","pace":15,"rates":{"interviews":40}}}   → a WHAT-IF on top of the user's saved projection (any field optional; rates in %; pace = top-of-funnel units a week): what one win takes, the closing rate, a month at that pace, the target date. Nothing is saved. Use it for every "what if I…", "how many dials to get 2 clients by March", "if my connect rate were 15%" — never work projections out yourself.
+- {"tool":"nurture","criteria":{ same as find — leave it out for everyone going quiet, gone cold, in nurture or done with a cadence },"limit":40}   → each person's whole nurture and cadence picture: the plan, its cycle and start, every touch (date, channel, sent or still to send — numbered #1, #2… for edit_nurture), how long since you last reached out, earlier cycles, every cadence step done or skipped and the next one — plus their notes and recent touches. Read this before changing anyone's plan or cadence.
+- {"tool":"analytics","scope":{ same as find }}   → the full CRM ANALYTICS for just those people — a list, an industry, a country (phonePrefix), a tag, a status — to break one part down or compare parts side by side (one call per part). The whole-CRM analytics are already in the data; don't call this for them.`;
 function accountDetail(st, acc) {
   const lists = (acc.listIds || []).map((id) => (st.accountLists || []).find((l) => l.id === id)).filter(Boolean).map(listName);
   return [
@@ -19987,9 +21689,29 @@ function groupValue(st, p, by) {
       return p.kind === "contact" ? callWindowOf(c, p.acc).window : "unknown";
     case "tag":
       return tagsOf(c).join(", ") || "untagged";
+    case "nurturePlan":
+      return p.kind !== "contact" ? "lead (no plans)" : c.status !== "nurture" ? "not in nurture" : nurtureTrack(c.nurtureTrack) ? `${nurtureTrack(c.nurtureTrack).label} — ${planStateOf(c)}` : "in nurture, no plan";
+    case "quietState":
+      return p.kind !== "contact" ? "lead" : quietStateOf(p.rec) === "cold" ? "gone cold (90+ days)" : quietStateOf(p.rec) === "quiet" ? "going quiet (60–89 days)" : "neither";
+    case "cadence":
+      return p.kind !== "contact" ? "lead" : cadenceStateOf(c) ? `${cadenceDef(c.cadence.key)?.label || c.cadence.key} — ${cadenceStateOf(c)}` : "never on one";
     default:
       return "all";
   }
+}
+/* everyone the nurture picture is about, its most pressing groups first —
+   what the nurture tool reads when it's given no criteria */
+function nurturePeople(st) {
+  const seen = new Set();
+  const out = [];
+  NURTURE_GROUPS.forEach((g) =>
+    findPeople(st, g.criteria).forEach((p) => {
+      if (seen.has(p.id)) return;
+      seen.add(p.id);
+      out.push({ ...p, group: g.key });
+    })
+  );
+  return out;
 }
 /* one tool call → { label for the chat, text for the model } */
 function runReadTool(st, tc) {
@@ -20012,6 +21734,34 @@ function runReadTool(st, tc) {
     });
     return { label: `📄 Read ${ids.length} record${ids.length === 1 ? "" : "s"} in full`, text: `get ${JSON.stringify(ids)}:\n${blocks.join("\n\n") || "(nothing asked for)"}` };
   }
+  if (tool === "projection") {
+    /* a what-if on top of the user's saved numbers — nothing is saved */
+    const w = projWhatIf(st, tc);
+    const cfg = st?.settings?.projection || NO_PROJ_CFG;
+    const salesCfg = { ...cfg, ...w.sales, rates: { ...(cfg.rates || {}), ...w.sales.rates } };
+    const jobsCfg = { ...(cfg.jobs || {}), ...w.jobs, rates: { ...(cfg.jobs?.rates || {}), ...w.jobs.rates } };
+    const S = salesProjection(st, salesCfg);
+    const J = jobProjection(st, jobsCfg);
+    const asked = [w.sales.target != null && `${w.sales.target} ${finalNoun(S.final)}${+w.sales.target === 1 ? "" : "s"}`, w.sales.by && `by ${w.sales.by}`, w.sales.pace != null && `${w.sales.pace} ${S.rows[0].name.toLowerCase()}/week`, Object.keys(w.sales.rates).length && `${Object.keys(w.sales.rates).length} rate${Object.keys(w.sales.rates).length === 1 ? "" : "s"} changed`]
+      .filter(Boolean)
+      .join(", ");
+    return {
+      label: `📈 Ran a what-if projection${asked ? ` — ${asked}` : ""}${tc.jobs ? " (and job applications)" : ""}`,
+      text: [`projection what-if ${JSON.stringify({ ...tc, tool: undefined })} — computed on top of the user's saved numbers; nothing was saved${w.unknown.length ? `; no stage called ${w.unknown.map((x) => `“${x}”`).join(", ")} (stages: ${w.stages.map((x) => `${x.sid} = ${x.name}`).join(", ")})` : ""}:`, ...projectionLines(S, "CLIENTS (what-if)"), ...(tc.jobs ? projectionLines(J, "JOB APPLICATIONS (what-if)") : [])].join("\n"),
+    };
+  }
+  if (tool === "nurture") {
+    const crit = tc.criteria && typeof tc.criteria === "object" && Object.keys(tc.criteria).length ? tc.criteria : null;
+    const ppl = crit ? findPeople(st, { who: "contacts", ...crit }) : nurturePeople(st);
+    const lim = Math.max(1, Math.min(60, Math.round(num(tc.limit) || 40)));
+    const shown = ppl.slice(0, lim);
+    const label = crit ? findSummary(crit, st) : "everyone going quiet, gone cold, in nurture or done with a cadence";
+    const group = (p) => (p.group ? `[${NURTURE_GROUPS.find((g) => g.key === p.group)?.label || p.group}]\n` : "");
+    return {
+      label: `🌱 Read the nurture & cadence detail — ${label} → ${ppl.length} ${ppl.length === 1 ? "person" : "people"}${ppl.length > shown.length ? ` (the first ${shown.length})` : ""}`,
+      text: `nurture ${JSON.stringify(crit || {})} → ${ppl.length} matching${ppl.length > shown.length ? `, showing ${shown.length} — narrow the criteria for the rest` : ""}. Touch numbers (#1, #2…) are the ones edit_nurture's "step" means.\n${shown.map((p) => `${group(p)}${prospectDetail(st, p.id, { touches: 6, notes: 300 })}`).join("\n\n") || "(none)"}`,
+    };
+  }
   if (tool === "stats") {
     const ppl = findPeople(st, { includeClosed: true, ...(tc.criteria || {}) });
     const by = String(tc.by || "status");
@@ -20026,7 +21776,17 @@ function runReadTool(st, tc) {
       text: `stats by ${by} over ${ppl.length} people (${findSummary(tc.criteria || {}, st)}):\n${rows.map(([kk, v]) => `${kk}: ${v}`).join("\n") || "(none)"}`,
     };
   }
-  return { label: `⚠ Unknown tool ${tool}`, text: `Unknown tool "${tool}". Use query, get or stats.` };
+  if (tool === "analytics") {
+    const scope = tc.scope && typeof tc.scope === "object" ? tc.scope : tc.criteria && typeof tc.criteria === "object" ? tc.criteria : {};
+    const label = findSummary(scope, st);
+    if (!Object.keys(scope).length) return { label: "📊 Read the analytics for the whole CRM", text: analyticsText(crmAnalytics(st)) };
+    const ppl = findPeople(st, { includeClosed: true, ...scope, limit: undefined });
+    return {
+      label: `📊 Analysed ${ppl.length} ${ppl.length === 1 ? "person" : "people"} — ${label}`,
+      text: ppl.length ? analyticsText(crmAnalytics(st, { ids: ppl.map((p) => p.id), label, criteria: scope })) : `analytics ${JSON.stringify(scope)}: nobody matches (${label}).`,
+    };
+  }
+  return { label: `⚠ Unknown tool ${tool}`, text: `Unknown tool "${tool}". Use query, get, stats or analytics.` };
 }
 
 /* ============================================================
@@ -20058,6 +21818,8 @@ const FIND_DOC = `{"type":"find","criteria":{ ...any of these, all must match...
   overdueMinDays / overdueMaxDays: N  (their oldest due follow-up was due at least / at most N days ago; implies dueFollowUp)
   who: "contacts" | "leads" | "all" (default all)   includeClosed: true (default false)
   plus any add_to_run_where criteria: temperature, attemptsMin/Max, connected, lastOutcome, lastStage, callDue, touchesMin/Max, sent, wantsEmail, qualified, status, tags, lists, industry
+  account contacts only: onCadence: true|false · dnc: true|false (tagged do-not-call, on them or their company) · liStatus: ["requested","connected","declined","withdrawn","na","blocked","none"] · liPendingMinDays: N (LinkedIn request pending N+ days; 7 = the app's "Pending 7d+") · liRetryReady: true (withdrawn/declined 21+ days ago, can be requested again) · meetingBooked: true|false (a meeting was booked on a call) · noNextStep: true (contacted, open, no pending follow-up and no cadence) · nurtureNoPlan: true (in nurture, no plan running) · neverWorked: true (nothing done toward them yet) · accountNeverWorked: true (nobody at their account has been worked)
+  nurture & cadences (account contacts): quietState: ["quiet","cold"] (going quiet = 60–89 days since you last reached out, gone cold = 90+, with no plan running — the app's own badges) · quietMinDays / quietMaxDays: N (days since you last reached out, any status) · nurturePlan: ["30","60","90","refresh","custom","none","any"] (in nurture on that plan; "none" = in nurture with no plan) · planState: ["running","finished","none"] (finished = every touch sent, nothing ahead) · nurtureDue: true (a plan touch due today or overdue) · nurtureUpcomingDays: N (next plan touch within N days) · nurtureCycleMin: N (put on a plan N+ times) · cadence: ["standard","highvalue","quick","none","any"] (none = never on one) · cadenceState: ["active","due","finished","stopped"] (finished = ran the whole cadence, never reached) · nothingBooked: true|false (no follow-up ahead or due and no cadence running)
   limit: N`;
 const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"tag","id":"<contact or lead id>","add":["tag"],"remove":["tag"]}
@@ -20078,6 +21840,12 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"note","id":"<account, contact or lead id>","text":"short note"}
 - {"type":"draft_emails","ids":["<contact or lead id>"],"criteria":{ same as find — instead of ids },"purpose":"followup"|"outreach"|"reconnect"|"other","reference":"ask"|"none"|"best"|"<Copy library email title>","instructions":"anything the user said about tone, length or what to mention"}
   Drafts one email per person from their call notes and history. Changes nothing — the user copies, edits and sends. reference: "ask" (default) lets the user choose whether to base them on an email from their Copy library; "none" if they said not to use one; "best" or a title if they said which. Use it for "draft emails for the people who asked for one", "write Ana a follow-up from my call notes".
+- {"type":"pipeline_report","scope":{ optional — same as find, for one part of the CRM },"label":"short heading for that part"}   (shows the pipeline numbers as a card under your reply — the funnel, channels, weekly dials, applications, lists, and what's missing with a button that lists each gap's people. Changes nothing.)
+- {"type":"projection_report","show":"clients"|"jobs"|"both"}   (shows the projection as the card the Dashboard has — what one win takes, the closing rate, a month at the current pace, the target. Changes nothing.)
+- {"type":"update_projection","target":2,"by":"YYYY-MM-DD","pace":120,"rates":{"<stage id or name>":12},"stages":[ … ],"jobs":{"target":1,"by":"YYYY-MM-DD","pace":15,"rates":{"interviews":40}},"reset":true}
+  SAVES the user's projection (any field optional; null puts one back to measured; "reset": true clears every target, pace and rate they set by hand). Only when the user asks to change their target, pace, rates or sales process — for a what-if, use the projection tool instead. "stages" replaces the whole sales process, top of the funnel first: [{"name":"Dials","measure":"dials"},{"name":"Connects","measure":"connects","assumed":10},{"name":"Proposals sent","measure":"tag","tag":"proposal","assumed":40}]. measure: dials, connects, called, worked, emails, liRequested, liConnected, liMessages, reached, replied, meetings, callStage (+"stage": pitch|objection|interest|booked), status (+"statuses":["discovery call",…]), tag (+"tag"), sent (+"sent": video|voicenote|content), manual (+"value": N for anything the CRM can't see). "assumed" = the % used until there's data.
+- {"type":"start_next_steps","run":"<run id from PAST CALL RUNS>"|"latest"}   (NEXT STEPS AFTER A CALL RUN — "what should I do with everyone from today's run?", "next steps for my last run": plans each person on that run one by one, on its own card — where they stand, the next step and the ones after it with dates and channels, what to say, the objections, the email if one is due, and the CRM changes to approve. Use it rather than planning a run's people yourself.)
+- {"type":"nurture_report","scope":{ optional — same as find },"label":"short heading"}   (shows the nurture & cadence card under your reply — plans by type, who's going quiet or gone cold, plans finished with no reply, cadences that ran out, touches due — each group with a button that lists its people. Changes nothing.)
 ${READ_TOOL_DOC}
 CALL RUN (positions as numbered on the Calls page, listed under CALL RUN in the data):
 - {"type":"remove_from_run","positions":"31-36"}  or  {"type":"remove_from_run","contactIds":["<id>"]}   (positions also as [31,32,33] or "31,33")
@@ -20086,13 +21854,18 @@ CALL RUN (positions as numbered on the Calls page, listed under CALL RUN in the 
 - {"type":"order_run","by":"due"|"hottest"|"fewest_attempts"|"longest_since_call"|"company"|"callable_now"}   (callable_now: in business hours first, then after hours, closed last)
 PEOPLE — each takes "id", or "ids":[…], or "criteria":{ same as find } for everyone matching:
 - {"type":"set_status","id":"…","status":"outreach"}   contacts: "" (not contacted), outreach, nurture, replied, discovery call, ongoing, closed · leads: "", outreach, applied, followed up, replied, screening, interview, final round, offer, rejected, bad fit
-- {"type":"set_nurture","id":"…","plan":"30"|"60"|"90"|"refresh"}   (account contacts; restarts their follow-ups on that plan)
+- {"type":"set_nurture","id":"…","plan":"30"|"60"|"90"|"refresh","channels":["Cold email","LinkedIn","Phone call"]}   (account contacts you've already reached out to. Starts a new nurture cycle today and replaces their pending follow-ups: 30/60/90 = that many days of space, then 3 touches a week apart; refresh = the 3-7-14 sequence again. "channels" is optional: one channel for every touch, or one per touch in order)
+  A sequence of your own: {"type":"set_nurture","id":"…","plan":"custom","steps":[{"inDays":21,"channel":"LinkedIn"},{"afterDays":7,"channel":"Cold email"},{"afterDays":10,"channel":"Phone call"}]}   (each touch: "date":"YYYY-MM-DD", "inDays" from today, or "afterDays" after the touch before; 1–8 touches, none in the past; a touch with no channel goes by their usual follow-up channel)
+- {"type":"edit_nurture","id":"…", then any of: "shiftDays":14 (move the rest of the plan later, negative = sooner; an overdue plan is pushed from today) · "start":"YYYY-MM-DD" or "startInDays":N (the next touch on that day, the rest keep their spacing) · "channel":"LinkedIn" (every touch still to send) · "change":[{"step":2,"date":"YYYY-MM-DD" or "inDays":N,"channel":"Phone call"}] · "add":[{"date"|"inDays"|"afterDays":7,"channel":"…"}] (afterDays counts from their last touch) · "remove":[3] }
+  Changes the plan they're on, in place — same cycle, and nothing else in their schedule moves. "step" numbers are the touches still to send, soonest first (1 = the next one), as the nurture tool numbers them (#1, #2…). Adding or removing touches makes it a custom plan.
+- {"type":"end_nurture","id":"…","then":"nurture"|"outreach"|"replied"|"closed"}   (takes them off their plan and cancels the touches it still had to send; their other follow-ups stay. "nurture" (default) leaves them in nurture with no plan, in the For nurture list; "closed" when they're not worth more touches)
 - {"type":"set_linkedin","id":"…","status":"requested"|"connected"|"declined"|"withdrawn"|"na"|"blocked"|""}
 - {"type":"log_touchpoint","id":"…","channel":"Cold email","note":"…","date":"YYYY-MM-DD (default today)","sent":["video"|"voicenote"|"content"]}   (something the user already did)
 - {"type":"tick_followup","id":"…","track":"email"|"call"}   (marks the next pending follow-up done today — only when the user says they did it)
 - {"type":"delete_call_notes","id":"…","which":"all"|"logged"|"mine","last":true,"date":"YYYY-MM-DD","contains":"text","touchIds":["<call id from get>"]}
   Deletes notes from LOGGED CALLS — only when the user asks you to delete, remove or clear call notes. "logged" = what they typed when they logged the call; "mine" = their own sticky note on it; "all" (default) = both. Narrow it to exactly what they asked: last (their latest call with that person), date, contains (only notes containing that text) or touchIds (call ids from get). The calls themselves stay — date, outcome, how far it got — so call counts and stats don't change. Say in reply which notes will go; the user approves before anything is deleted.
-- {"type":"set_cadence","id":"…","cadence":"standard"|"highvalue"|"quick"|"stop"}   (puts someone not yet reached on a call cadence — calls on set days at the other half of their day, a voicemail, LinkedIn and emails — or stops it. Ends by itself on a connected call or reply)
+- {"type":"set_cadence","id":"…","cadence":"standard"|"highvalue"|"quick"|"stop"}   (puts someone not yet reached on a call cadence — calls on set days at the other half of their day, a voicemail, LinkedIn and emails — switches them to another, or stops it. Ends by itself on a connected call or reply)
+- {"type":"edit_cadence","id":"…","date":"YYYY-MM-DD" or "inDays":N,"window":"am"|"pm","skip":true,"restart":true}   (the cadence they're on: "date"/"inDays" = when its next step is due · "window" = which half of THEIR day to call · "skip" = skip the step that's next (skipping the last call ends the cadence) · "restart" = start it over from the first call — also brings back a cadence that ended; "date" then sets when that first call is due)
 - {"type":"temperature","criteria":{…},"value":"hot"} also works in bulk
 ACCOUNTS & CONTACTS:
 - {"type":"create_account","company":"Acme","website":"acme.com","industry":"SaaS","lists":["list"]}
@@ -20178,7 +21951,17 @@ function crmDigest(st) {
   lines.push(`\nCALL RUN (${run.length}, in calling order — pos | contact id | name | company):`);
   if (!run.length) lines.push("(empty)");
   run.forEach((r) => lines.push(`${r.pos} | ${r.id} | ${r.c.name || "?"} | ${r.acc.company || "?"}`));
-  lines.push(`\nACCOUNTS (id | company | industry | lists | status) with their contacts indented (id | name | position | status | contacted | temp | tags | phone | email | calls(connected) last-outcome last-stage | touches | sent | wants-email | last touch | fu | linkedin | nurture | tz, their local time now, window):`);
+  /* the runs start_next_steps can plan */
+  const pastRuns = (st.callRuns || []).filter((r) => r?.startedAt).slice(0, 5);
+  if (pastRuns.length) {
+    lines.push(`\nPAST CALL RUNS (latest first — run id | started | dials | people | connected | booked):`);
+    pastRuns.forEach((r) => {
+      const k = r.summary?.counts || {};
+      lines.push(`${r.id} | ${nsRunLabel(r).replace(/ call run$/, "")} ${nsClock(r.startedAt)} | ${k.calls || 0} | ${k.people || 0} | ${k.connected || 0} | ${k.booked || 0}`);
+    });
+  }
+  lines.push(`\nACCOUNTS (id | company | industry | lists | status) with their contacts indented (id | name | position | status | contacted | temp | tags | phone | email | calls(connected) last-outcome last-stage | touches | sent | wants-email | last touch | fu | linkedin | nurture/cadence | tz, their local time now, window):`);
+  lines.push(`  nurture/cadence reads: "plan 60 c2 1/3 next 2027-01-29 email" = on the 60-day plan, cycle 2, 1 of 3 touches sent, next one then · "no plan" = in nurture with none · "quiet 74d" / "cold 120d" = going quiet / gone cold, days since you last reached out · "cad standard 3/8 call 2026-12-01 pm" = cadence step 3 of 8 next, a call due then in their afternoon · "cad quick finished" = ran the whole cadence, never reached. The nurture tool has the full detail.`);
   (st.accounts || []).forEach((acc) => {
     const ln = (acc.listIds || []).map((id) => lists.find((l) => l.id === id)).filter(Boolean).map(listName);
     lines.push(`${acc.id} | ${acc.company || "?"} | ${acc.industry || "-"} | ${ln.join(", ") || "-"} | ${acc.status || "open"}${acc.timezone ? ` | tz ${acc.timezone}${hoursOf(acc) ? ` open ${hoursOf(acc).open}-${hoursOf(acc).close}` : ""}` : ""}`);
@@ -20188,7 +21971,7 @@ function crmDigest(st) {
         const cs = callStanding(c);
         const last = [...(c.touchpoints || [])].map((t) => t.date).sort().pop() || "-";
         lines.push(
-          `  ${c.id} | ${c.name || "?"} | ${c.position || "-"} | ${c.status || "not contacted"} | ${c.contacted || "-"} | ${c.temperature || "-"} | ${tagsOf(c).join(",") || "-"} | ${hasPhone(c) ? "yes" : "no"} | ${c.email ? "yes" : "no"} | ${cs.count}(${cs.connectedCount}) ${cs.lastOutcome || "-"} ${cs.talkStage || "-"} | ${(c.touchpoints || []).filter((t) => !t.engage).length} | ${sentKindsOf(c).join(",") || "-"} | ${emailRequestOpen(c) ? "yes" : "-"} | ${last} | ${fuDigest(c)} | ${c.liStatus || "-"} | ${c.status === "nurture" ? c.nurtureTrack || "no plan" : "-"} | ${(() => {
+          `  ${c.id} | ${c.name || "?"} | ${c.position || "-"} | ${c.status || "not contacted"} | ${c.contacted || "-"} | ${c.temperature || "-"} | ${tagsOf(c).join(",") || "-"} | ${hasPhone(c) ? "yes" : "no"} | ${c.email ? "yes" : "no"} | ${cs.count}(${cs.connectedCount}) ${cs.lastOutcome || "-"} ${cs.talkStage || "-"} | ${(c.touchpoints || []).filter((t) => !t.engage).length} | ${sentKindsOf(c).join(",") || "-"} | ${emailRequestOpen(c) ? "yes" : "-"} | ${last} | ${fuDigest(c)} | ${c.liStatus || "-"} | ${nurtureCol(c)} | ${(() => {
             const w = callWindowOf(c, acc);
             return w.tz ? `${w.tz}${w.guess ? "?" : ""} ${w.local} ${w.window}` : "tz unknown";
           })()}`
@@ -20292,6 +22075,24 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       if (!callable.length) return bad(dnc.length && !noNum ? `Call run: ${dnc.length === 1 ? "that contact is" : "those contacts are"} tagged DNC — not added (${notes.join("; ")})` : `Call run: none of those contacts can be added${notes.length ? ` (${notes.join("; ")})` : ""}`);
       return { ok: true, text: `☎ Add ${callable.length} to the call run: ${callable.slice(0, 6).map(recordLabel).join(", ")}${callable.length > 6 ? ` +${callable.length - 6} more` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}` };
     }
+    case "update_projection": {
+      const u = projectionUpdate(st, a);
+      if (u.errors.length) return bad(`📈 Projection: ${u.errors.join("; ")}`);
+      if (!u.words.length) return bad("📈 Projection: nothing to change");
+      /* what it does to the headline numbers, so the change is approved on them */
+      const st2 = { ...st, settings: { ...(st.settings || {}), projection: u.next } };
+      const b0 = computeProjections(st);
+      const b1 = computeProjections(st2, u.next);
+      const line = (P0, P1) => {
+        const noun = finalNoun(P1.final);
+        const first = P1.rows[0].name.toLowerCase();
+        const eta = (P) => (P.target.remaining <= 0 ? "covered by what's in play" : Number.isFinite(P.target.weeks) ? `${fmtWeeks(P.target.weeks)} to the target` : "the target can't be reached at this pace");
+        return `${fmtNeed(P0.overall)} → ${fmtNeed(P1.overall)} ${first} per ${noun} · ${fmtNeed(P0.finalPerMonth)} → ${fmtNeed(P1.finalPerMonth)} ${noun}s a month · ${eta(P1)}`;
+      };
+      const jobsTouched = a.jobs && typeof a.jobs === "object";
+      const salesTouched = u.words.some((w) => !w.startsWith("job applications:"));
+      return { ok: true, text: `📈 Projection: ${u.words.join("; ")}${salesTouched ? `\n· clients: ${line(b0.sales, b1.sales)}` : ""}${jobsTouched ? `\n· job applications: ${line(b0.jobs, b1.jobs)}` : ""}` };
+    }
     case "remove_followups_where": {
       const opts = { scope: a.scope === "all_pending" ? "all_pending" : "due", track: ["email", "call"].includes(a.track) ? a.track : "any", olderThanDays: a.olderThanDays };
       const hits = findPeople(st, { ...a.criteria, includeClosed: true })
@@ -20325,16 +22126,22 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
     }
     case "set_status":
     case "set_nurture":
+    case "edit_nurture":
+    case "end_nurture":
     case "set_linkedin":
     case "log_touchpoint":
     case "set_cadence":
+    case "edit_cadence":
     case "tick_followup": {
       const targets = actionTargets(st, a);
       if (!targets.length) return bad(`${personActionWords(a)}: ${a.criteria ? `nobody matches ${findSummary(a.criteria, st)}` : `no contact or lead with id ${a.id || (a.ids || []).join(", ")}`}`);
       const okT = targets.filter((r) => !personActionProblem(a, r));
-      if (!okT.length) return bad(`${personActionWords(a)}: ${personActionProblem(a, targets[0])}`);
+      if (!okT.length) return bad(`${targets.length === 1 ? `${recordLabel(targets[0])}: ` : ""}${personActionWords(a)}: ${personActionProblem(a, targets[0])}`);
       const skipped = targets.length - okT.length;
-      return { ok: true, text: `${okT.length === 1 ? recordLabel(okT[0]) : `${okT.length} people`}: ${personActionWords(a)}${okT.length > 1 ? ` — ${okT.slice(0, 6).map(recordLabel).join(", ")}${okT.length > 6 ? ` +${okT.length - 6} more` : ""}` : ""}${skipped ? ` (${skipped} skipped: ${personActionProblem(a, targets.find((r) => personActionProblem(a, r)))})` : ""}` };
+      return {
+        ok: true,
+        text: `${okT.length === 1 ? recordLabel(okT[0]) : `${okT.length} people`}: ${personActionWords(a)}${okT.length > 1 ? ` — ${okT.slice(0, 6).map(recordLabel).join(", ")}${okT.length > 6 ? ` +${okT.length - 6} more` : ""}` : ""}${skipped ? ` (${skipped} skipped: ${personActionProblem(a, targets.find((r) => personActionProblem(a, r)))})` : ""}${personActionPreview(a, okT)}`,
+      };
     }
     case "delete_call_notes": {
       const targets = actionTargets(st, a);
@@ -20506,9 +22313,12 @@ function runAgentActions(st0, reviewed) {
         break;
       case "set_status":
       case "set_nurture":
+      case "edit_nurture":
+      case "end_nurture":
       case "set_linkedin":
       case "log_touchpoint":
       case "set_cadence":
+      case "edit_cadence":
       case "tick_followup":
         actionTargets(st, a)
           .filter((t) => !personActionProblem(a, t))
@@ -20558,6 +22368,9 @@ function runAgentActions(st0, reviewed) {
         st = withCallRun(st, ids);
         break;
       }
+      case "update_projection":
+        st = { ...st, settings: { ...(st.settings || {}), projection: projectionUpdate(st, a).next } };
+        break;
       case "create_account": {
         const acc = { id: uid(), company: String(a.company).trim(), website: String(a.website || "").trim(), industry: String(a.industry || "").trim(), status: "", notes: "", contacts: [], listIds: [] };
         st = { ...st, accounts: [acc, ...(st.accounts || [])] };
@@ -22081,13 +23894,19 @@ function parseAgentReply(raw) {
         /* LeadOcean: a search runs only while it's switched on; "add them" becomes a change to approve */
         const leadocean = all.find((x) => x?.type === "leadocean_search" || x?.type === "leadocean_lookup") || null;
         const loAdd = all.find((x) => x?.type === "leadocean_add") || null;
+        /* the pipeline numbers as a card — shown, not a change to approve */
+        const report = all.find((x) => x?.type === "pipeline_report") || null;
+        const nurtureReport = all.find((x) => x?.type === "nurture_report") || null;
+        const projReport = all.find((x) => x?.type === "projection_report") || null;
+        /* a plan for everyone on a call run, on its own card */
+        const nextSteps = all.find((x) => x?.type === "start_next_steps") || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "start_next_steps", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}) };
+        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}) };
       }
     } catch (e) {
       /* fall through to plain text */
@@ -22122,11 +23941,24 @@ Rules:
 - A written follow-up needs the person to have been contacted already ("contacted" date or a status other than "not contacted"); a call follow-up doesn't.
 - To organise lists: create lists, rename them, set their industry, delete empty or redundant ones, and fill them with add_to_list_where (by industry, segment, temperature…). Propose a whole reorganisation in one reply so the user approves it at once.
 - "Their local time" is worked out from THIS device's clock converted into each person's time zone. The tz column in the data gives each contact's zone, their local time now and the window (business / after / closed / unknown). For "who can I call now", use criteria callWindow:"callable". For companies whose zone is unknown or a guess, use start_research — it finds HQ location, time zone and opening hours.
-- You can change statuses, nurture plans, LinkedIn status, contact details, call-run order, log what the user did, and create accounts and contacts. Only log or tick something the user says actually happened.
+- You can change statuses, nurture plans (give one, change it, end it), call cadences (start, change, switch, stop), LinkedIn status, contact details, call-run order, log what the user did, and create accounts and contacts. Only log or tick something the user says actually happened.
 - You cannot delete or archive accounts, contacts or leads, or change Settings. If asked, say the user needs to do that themselves.
 - When the user names a number ("30 leads", "my top 10"), give exactly that many: "limit" on find, "count" on leadocean_search. If fewer exist, say so plainly with the real number — never pad the list or round up.
 - In a person's touches, "MY NOTE:" is what the user wrote about that touch point — what was said, what was agreed. Treat it as their own first-hand account, and weigh it at least as heavily as the logged line before it.
 - The LEADOCEAN line says whether you may search LeadOcean for new people; follow it exactly.
+- PIPELINE & PERFORMANCE — how the pipeline, outreach, calling, LinkedIn or applications are doing; conversion between stages; where it leaks; what's missing; what to improve; how lists, industries, countries or company sizes compare: answer from CRM ANALYTICS. Its numbers are exact — quote them, never recount from the table or estimate one, and give every rate with its counts ("41% — 141 of 343 dials"). For a breakdown, use this order, in short lines:
+  1. At a glance — each stage with its count and the conversion to the next, outreach and applications separately.
+  2. Where it leaks — the biggest drop, with its numbers, and what that kind of drop usually points to (calls ending at the opener → the opener; meetings that don't move on → follow-through; applications with no replies → the application itself; few reached after one call → retries).
+  3. What's missing — process gaps (overdue follow-ups, promised emails, no next step, unworked accounts, pending LinkedIn, statuses not updated) and data gaps (numbers, time zones, decision makers), each with its count.
+  4. What to improve — 3 to 5 moves, biggest impact first, each tied to a number. Propose the ones the app can do as actions in the same reply, with the criteria from GAPS (add_to_run_where, set_cadence or set_status with criteria, set_nurture, start_review, start_research for time zones or industries, a find to show who) — the user approves each.
+  Add {"type":"pipeline_report"} (with "scope" for one part) so the numbers show as a card — unless one was just shown for the same scope. For one list, industry or country, or to compare parts, call the analytics tool with that scope first. Say plainly when a sample is too small to judge (under 10). Typical industry ranges may be mentioned only as "typical", never as the user's own targets. Describe what the numbers show and what's worth checking, not causes the data can't see. Never suggest lowering the user's salary floor or applying below it: a slow funnel is fixed at the stage that leaks. A breakdown can run 15–25 short lines.
+- PROJECTIONS — "how many dials do I need to get a client", "when will I land one at this pace", projected bookings, the closing rate, what a target takes, and the same for job applications: answer from PROJECTIONS, which runs on the user's own map of their sales process and the rates, pace and target they set. Quote its numbers exactly; give the overall top-of-funnel number per win and the stage-by-stage chain. Say plainly which rates are ASSUMED (no data yet) and which are small samples. For any what-if, call the projection tool — never compute one yourself. Keep clients and job applications separate. Propose update_projection only when the user wants their saved target, pace, rates or process changed, and projection_report when they want to see the card. When a stage has no data because nothing is tagged yet, say how to start recording it (📄 Proposal sent / 🏆 Won on a contact card, or tag_where). Never suggest lowering the salary floor to hit a target.
+- NURTURE & CADENCES — for anyone going quiet or gone cold, in nurture, or done with a cadence. NURTURE & CADENCES in the analytics has the counts and each group's criteria; the nurture/cadence column has each person's plan; the nurture tool has the full picture (every touch's date and channel, what was sent, the cadence's steps). Read the nurture tool for the people involved BEFORE proposing changes to their plans — a plan is chosen from their history, not from a rule of thumb. Then:
+  1. Quiet or cold with no plan → set_nurture. Fit it to them: never reached or barely engaged → 60 or 90 (space first); had a real conversation or replied, then stalled → 30, or a custom sequence led by the channel that got answers; the first sequence never really ran (one or two touches) → refresh. Say why in a few words each.
+  2. Plan finished with no reply → a longer plan, a different channel (a custom sequence), or end_nurture with "then":"closed" when they've had 2+ cycles and nothing back.
+  3. On a plan → edit_nurture to move it, change channels, add or drop a touch; end_nurture to take them off it. set_nurture starts a new cycle and replaces the plan — only when the user wants a fresh start or a different plan.
+  4. Cadences → set_cadence to start, switch or stop one; edit_cadence to move the next step, skip it or start over. Someone who ran a whole cadence and was never reached usually wants a nurture plan on a written channel next, not the same cadence again.
+  For a whole group use criteria ({"quietState":["cold"],"status":["outreach","replied"]} from the groups); for individuals, ids — one action per person when each gets something different. Leave anyone mid-conversation (replied, discovery call, ongoing, unless they've gone quiet) alone unless the user asks. Add {"type":"nurture_report"} when the user wants the overview — unless the card was just shown. Every change waits for the user's approval.
 - Keep replies tight. For lists of people, one line each: name (company) — the specific thing from their notes. If more than 25, give the count and the most relevant 25.`;
 
 /* ---- finding people ----
@@ -22180,7 +24012,53 @@ function findPeople(st, crit = {}) {
   const callOk = needCall ? new Set(matchCallCriteria({ ...st, callSession: [] }, callCrit, { anyone: true }).map((r) => r.c.id)) : null;
   const wantDue = yes(k.dueFollowUp) || num(k.overdueMinDays) != null || num(k.overdueMaxDays) != null;
   const dueMap = wantDue ? new Map(dueFollowUpPeople(st).map((d) => [d.id, d])) : null;
+  const given = (v) => v !== undefined && v !== "" && v !== null;
+  const liStatuses = arr(k.liStatus).map((s) => (s === "not sent" ? "none" : s));
+  const quietStates = arr(k.quietState).map((s) => (s === "stale" || s === "gone cold" ? "cold" : s === "nurture" || s === "going quiet" ? "quiet" : s));
+  const plans = arr(k.nurturePlan).map((s) => s.replace(/[\s-]*(days?|d)$/, ""));
+  const planStates = arr(k.planState);
+  const cadKeys = arr(k.cadence).map((s) => (s === "high-value" || s === "high value" ? "highvalue" : s));
+  const cadStates = arr(k.cadenceState);
   let out = people.filter((p) => {
+    /* the pipeline's own checks — account contacts only, since cadences,
+       LinkedIn status and call stages live there */
+    const contact = p.kind === "contact";
+    if (given(k.onCadence) && (!contact || cadenceActive(p.rec) !== yes(k.onCadence))) return false;
+    if (given(k.dnc) && (contact ? isDnc(p.rec, p.acc) : tagsOf(p.rec).some(isDncTag)) !== yes(k.dnc)) return false;
+    if (liStatuses.length && (!contact || !liStatuses.includes(p.rec.liStatus || "none"))) return false;
+    if (num(k.liPendingMinDays) != null && (!contact || p.rec.liStatus !== "requested" || !p.rec.linkedin || !p.rec.liStatusAt || daysSince(p.rec.liStatusAt) < num(k.liPendingMinDays))) return false;
+    if (yes(k.liRetryReady) && (!contact || !(liRetryDays(p.rec) > 0))) return false;
+    if (given(k.meetingBooked) && (!contact || meetingBookedOnCall(p.rec) !== yes(k.meetingBooked))) return false;
+    if (yes(k.noNextStep) && (!contact || !lacksNextStep(p.rec))) return false;
+    if (yes(k.nurtureNoPlan) && (!contact || !nurtureWithoutPlan(p.rec))) return false;
+    /* nurture plans and cadences, read the way the app reads them */
+    if (quietStates.length && (!contact || !quietStates.includes(quietStateOf(p.rec)))) return false;
+    if (num(k.quietMinDays) != null || num(k.quietMaxDays) != null) {
+      const d = contact ? quietDaysOf(p.rec) : null;
+      if (d == null || (num(k.quietMinDays) != null && d < num(k.quietMinDays)) || (num(k.quietMaxDays) != null && d > num(k.quietMaxDays))) return false;
+    }
+    if (plans.length) {
+      const pk = !contact || p.rec.status !== "nurture" ? "" : nurtureTrack(p.rec.nurtureTrack) ? p.rec.nurtureTrack : "none";
+      if (!(plans.includes(pk) || (plans.includes("any") && pk && pk !== "none"))) return false;
+    }
+    if (planStates.length && (!contact || !planStates.includes(planStateOf(p.rec)))) return false;
+    if (yes(k.nurtureDue) || num(k.nurtureUpcomingDays) != null) {
+      const next = contact && p.rec.status === "nurture" ? pendingPlanSteps(p.rec)[0]?.date || "" : "";
+      if (yes(k.nurtureDue) && !(next && next <= today())) return false;
+      if (num(k.nurtureUpcomingDays) != null && !(next && next > today() && next <= addDays(today(), num(k.nurtureUpcomingDays)))) return false;
+    }
+    if (num(k.nurtureCycleMin) != null && (!contact || nurtureCycle(p.rec) < num(k.nurtureCycleMin))) return false;
+    if (cadKeys.length) {
+      const ck = contact ? p.rec.cadence?.key || "none" : "";
+      if (!(cadKeys.includes(ck) || (cadKeys.includes("any") && ck && ck !== "none"))) return false;
+    }
+    if (cadStates.length) {
+      const cs = contact ? cadenceStateOf(p.rec) : "";
+      if (!(cadStates.includes(cs) || (cadStates.includes("active") && cs === "due"))) return false;
+    }
+    if (given(k.nothingBooked) && (!contact || (!nextFollowUp(p.rec) && !cadenceActive(p.rec)) !== yes(k.nothingBooked))) return false;
+    if (yes(k.neverWorked) && (!contact || contactWorked(p.rec))) return false;
+    if (yes(k.accountNeverWorked) && (!contact || p.acc.status || liveContacts(p.acc).some(contactWorked))) return false;
     if (k.callWindow || k.timezone) {
       const w = p.kind === "contact" ? callWindowOf(p.rec, p.acc) : callWindowOf({ phone: p.phone }, null);
       if (k.callWindow && !windowMatches(w.window, String(k.callWindow))) return false;
@@ -22292,6 +24170,28 @@ function findSummary(crit = {}, st = { accountLists: [] }) {
   if (num(k.notTouchedForDays) != null) parts.push(`not touched for ${num(k.notTouchedForDays)}+ days`);
   if (num(k.overdueMinDays) != null || num(k.overdueMaxDays) != null)
     parts.push(num(k.overdueMaxDays) == null ? `overdue ${num(k.overdueMinDays)}+ days` : `overdue ${num(k.overdueMinDays) ?? 0}–${num(k.overdueMaxDays)} days`);
+  const flag = (v) => (v === true || v === "true" ? true : v === false || v === "false" ? false : null);
+  if (flag(k.meetingBooked) !== null) parts.push(flag(k.meetingBooked) ? "meeting booked on a call" : "no meeting booked");
+  if (flag(k.noNextStep)) parts.push("no next step booked");
+  if (flag(k.nurtureNoPlan)) parts.push("in nurture with no plan");
+  if (arr(k.quietState).length) parts.push(arr(k.quietState).map((s) => (["cold", "stale", "gone cold"].includes(s) ? "gone cold (90+ days)" : ["quiet", "nurture", "going quiet"].includes(s) ? "going quiet (60–89 days)" : s)).join(" or "));
+  if (num(k.quietMinDays) != null || num(k.quietMaxDays) != null)
+    parts.push(num(k.quietMaxDays) == null ? `no outreach for ${num(k.quietMinDays)}+ days` : `no outreach for ${num(k.quietMinDays) ?? 0}–${num(k.quietMaxDays)} days`);
+  if (arr(k.nurturePlan).length) parts.push(`nurture plan: ${arr(k.nurturePlan).map((s) => (s === "none" ? "none picked" : s === "any" ? "any" : nurtureTrack(s.replace(/[\s-]*(days?|d)$/, ""))?.label || s)).join(" / ")}`);
+  if (arr(k.planState).length) parts.push(`plan ${arr(k.planState).map((s) => (s === "none" ? "not picked" : s === "finished" ? "finished, nothing ahead" : s)).join(" / ")}`);
+  if (flag(k.nurtureDue)) parts.push("a nurture touch due");
+  if (num(k.nurtureUpcomingDays) != null) parts.push(`next nurture touch in the next ${num(k.nurtureUpcomingDays)} days`);
+  if (num(k.nurtureCycleMin) != null) parts.push(`nurtured ${num(k.nurtureCycleMin)}+ times`);
+  if (arr(k.cadence).length) parts.push(`cadence: ${arr(k.cadence).map((s) => (s === "none" ? "never on one" : s === "any" ? "any" : cadenceDef(s)?.label || s)).join(" / ")}`);
+  if (arr(k.cadenceState).length) parts.push(`cadence ${arr(k.cadenceState).map((s) => (s === "finished" ? "ran out, never reached" : s === "due" ? "step due" : s)).join(" / ")}`);
+  if (flag(k.nothingBooked) !== null) parts.push(flag(k.nothingBooked) ? "nothing booked" : "something booked");
+  if (flag(k.neverWorked)) parts.push("never worked");
+  if (flag(k.accountNeverWorked)) parts.push("at accounts nobody has worked");
+  if (arr(k.liStatus).length) parts.push(`LinkedIn ${arr(k.liStatus).map((s) => (s === "none" || s === "not sent" ? "not sent" : LI_META(s).label.toLowerCase())).join(" / ")}`);
+  if (num(k.liPendingMinDays) != null) parts.push(`LinkedIn request pending ${num(k.liPendingMinDays)}+ days`);
+  if (flag(k.liRetryReady)) parts.push("LinkedIn can be re-requested");
+  if (flag(k.onCadence) !== null) parts.push(flag(k.onCadence) ? "on a cadence" : "not on a cadence");
+  if (flag(k.dnc) !== null) parts.push(flag(k.dnc) ? "tagged DNC" : "not DNC");
   const rest = criteriaSummary(st, { ...k, text: undefined, search: undefined });
   if (rest !== "anyone callable") parts.push(rest);
   return parts.join(", ") || "everyone";
@@ -22735,7 +24635,7 @@ function reviewPool(st, scope = {}) {
     .map((r) => r.id);
 }
 /* everything written about one prospect, as a block the model can read */
-function prospectDetail(st, id) {
+function prospectDetail(st, id, { touches = 12, notes = 500 } = {}) {
   const r = locateRecord(st, id);
   if (!r || r.kind === "account") return "";
   const x = r.kind === "contact" ? r.c : r.app;
@@ -22749,11 +24649,13 @@ function prospectDetail(st, id) {
     head,
     `status: ${x.status || "not contacted"} | contacted: ${x.contacted || "-"} | temp: ${x.temperature || "-"} | tags: ${tagsOf(x).join(", ") || "-"}${lists.length ? ` | lists: ${lists.join(", ")}` : ""} | replied: ${x.gotReply ? "yes" : "no"}${x.qualifiedAt ? ` | qualified ${x.qualifiedAt}` : ""}${emailRequestOpen(x) ? ` | asked for email ${x.emailRequested}` : ""}`,
     `calls: ${cs.count} (${cs.connectedCount} connected)${cs.lastOutcome ? `, last: ${cs.lastOutcome}` : ""}${cs.talkStage ? `, last talk got to: ${cs.talkStage}` : ""} | follow-ups: ${fuDigest(x)}`,
+    /* the plan and the cadence, when there's one to speak of */
+    ...(r.kind === "contact" ? nurtureDetail(x) : []),
   ];
-  if ((x.notes || "").trim()) lines.push(`my notes: ${clip(x.notes, 500)}`);
-  if (r.kind === "contact" && (r.acc.notes || "").trim()) lines.push(`account notes: ${clip(r.acc.notes, 300)}`);
+  if ((x.notes || "").trim()) lines.push(`my notes: ${clip(x.notes, notes)}`);
+  if (r.kind === "contact" && (r.acc.notes || "").trim()) lines.push(`account notes: ${clip(r.acc.notes, Math.min(300, notes))}`);
   if (r.kind === "contact" && (x.hook || "").trim()) lines.push(`hook: ${clip(x.hook, 160)}`);
-  const tps = [...(x.touchpoints || [])].sort((a, b) => (a.at || a.date || "").localeCompare(b.at || b.date || "")).slice(-12);
+  const tps = [...(x.touchpoints || [])].sort((a, b) => (a.at || a.date || "").localeCompare(b.at || b.date || "")).slice(-touches);
   if (tps.length)
     lines.push(
       `touches (oldest→newest): ${tps
@@ -23042,6 +24944,475 @@ async function withRetry(fn, { tries = 3, onAttempt, signal } = {}) {
   throw last;
 }
 
+/* ============================================================
+   NEXT STEPS AFTER A CALL RUN
+
+   "Ask the assistant for next steps" on a run's summary. Everyone on the
+   run gets a plan of their own: where they stand, the next step and the
+   ones after it (dates, channels, the time in THEIR day), what to say, the
+   objections to be ready for, the email when the next step is one, and the
+   CRM changes it needs, to approve. One request per prospect, so each is
+   read in full; most promising first, two at a time, and each one streamed
+   onto the card as it's written.
+   ============================================================ */
+const NS_LANES = 2;
+const NS_PRIORITIES = [
+  { key: "today", icon: "🔥", label: "Today", color: C.amber },
+  { key: "soon", icon: "📅", label: "This week", color: C.blue },
+  { key: "later", icon: "🌱", label: "Later", color: C.green },
+  { key: "close", icon: "✖", label: "Close out", color: C.red },
+];
+const nsPriority = (k) => NS_PRIORITIES.find((p) => p.key === k) || null;
+/* how a person's calls on the run went, most promising first: the order
+   they're planned in (each plan still sets its own priority) */
+const NS_TIERS = [
+  { key: "booked", test: (cs) => cs.some((c) => c.stage === "booked") },
+  { key: "returned", test: (cs) => cs.some((c) => c.inbound) },
+  { key: "interest", test: (cs) => cs.some((c) => c.stage === "interest") },
+  { key: "email", test: (cs) => cs.some((c) => c.wantsEmail) },
+  { key: "pitched", test: (cs) => cs.some((c) => (c.stage === "pitch" || c.stage === "objection") && !["notinterested", "qualified"].includes(c.outcome)) },
+  { key: "callback", test: (cs) => cs.some((c) => c.outcome === "callback") },
+  { key: "qualified", test: (cs) => cs.some((c) => c.outcome === "qualified") },
+  { key: "early", test: (cs) => cs.some((c) => c.connected && c.outcome !== "notinterested") },
+  { key: "no", test: (cs) => cs.some((c) => c.outcome === "notinterested") },
+  { key: "unreached", test: (cs) => cs.some((c) => !c.connected && !["wrongnumber", "cannotcontact"].includes(c.outcome)) },
+  { key: "dead", test: () => true },
+];
+/* "1:58pm" on your clock */
+const nsClock = (iso) => {
+  const d = new Date(iso);
+  if (!Number.isFinite(+d)) return "";
+  const h = d.getHours();
+  return `${h % 12 || 12}:${String(d.getMinutes()).padStart(2, "0")}${h < 12 ? "am" : "pm"}`;
+};
+/* "Today", "Tomorrow", "Thu Dec 3" */
+const nsDay = (iso) => {
+  if (!isIsoDay(iso)) return "";
+  const t = today();
+  if (iso === t) return "Today";
+  if (iso === addDays(t, 1)) return "Tomorrow";
+  const d = new Date(`${iso}T12:00:00`);
+  return `${WEEKDAYS[(d.getDay() + 6) % 7]} ${fmtShort(d)}${iso.slice(0, 4) !== t.slice(0, 4) ? `, ${iso.slice(0, 4)}` : ""}`;
+};
+const nsRunLabel = (run) => {
+  const d = new Date(run?.startedAt || "");
+  return Number.isFinite(+d) ? `${d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })} call run` : "call run";
+};
+/* one line on how the run went with them */
+function nsRunLine(calls) {
+  const out = calls.filter((c) => !c.inbound).length;
+  const back = calls.length - out;
+  const talk = calls.filter((c) => c.connected);
+  const best = talk.reduce((b, c) => (!b || callStageIdx(c.stage) > callStageIdx(b.stage) ? c : b), null);
+  const bits = [out ? `☎ ${out} call${out === 1 ? "" : "s"}` : "", back ? (back === 1 ? "↩ called you back" : `↩ ${back} call-backs`) : ""].filter(Boolean);
+  if (best) {
+    bits.push(`spoke ${nsClock(best.at)}`);
+    if (callStage(best.stage)) bits.push(callStage(best.stage).label);
+    const o = callOutcome(best.outcome);
+    if (o && o.key !== "spoke") bits.push(o.label);
+  } else {
+    const n = {};
+    calls.forEach((c) => {
+      const l = callOutcome(c.outcome)?.label || "Not reached";
+      n[l] = (n[l] || 0) + 1;
+    });
+    bits.push(Object.entries(n).map(([l, k]) => `${l}${k > 1 ? ` ×${k}` : ""}`).join(", "));
+  }
+  if (calls.some((c) => c.wantsEmail)) bits.push("📧 asked for an email");
+  const temp = leadTemp([...calls].reverse().find((c) => c.temperature)?.temperature);
+  if (temp) bits.push(`${temp.icon} ${temp.label.toLowerCase()}`);
+  return bits.join(" · ");
+}
+/* the run's calls as its summary shows them — read again from the CRM, so a
+   call-back that came in after the run counts, but never fewer than saved */
+function runCallsOf(st, run) {
+  const saved = run?.summary?.calls || [];
+  if (!run?.startedAt || !run?.endedAt) return saved;
+  const live = summarizeCallRun(st, run, run.endedAt).calls;
+  return live.length >= saved.length ? live : saved;
+}
+/* everyone on the run who's still in the CRM, with their calls on it —
+   most promising first, then the keenest, then the order you called them */
+function nsPeople(st, run) {
+  const by = new Map();
+  runCallsOf(st, run).forEach((c) => {
+    if (!c?.id) return;
+    if (!by.has(c.id)) by.set(c.id, { id: c.id, kind: c.kind === "lead" ? "lead" : "contact", name: c.name || "Unnamed", company: c.company || "", calls: [] });
+    by.get(c.id).calls.push({ at: c.at, outcome: c.outcome || "", connected: !!c.connected, stage: c.stage || "", wantsEmail: !!c.wantsEmail, temperature: c.temperature || "", inbound: !!c.inbound, note: clip(c.note, 400) });
+  });
+  const keen = (p) => {
+    const r = locateRecord(st, p.id);
+    return TEMP_RANK[(r?.kind === "contact" ? r.c : r?.app)?.temperature] ?? 1.5;
+  };
+  return [...by.values()]
+    .filter((p) => locateRecord(st, p.id))
+    .map((p) => {
+      const calls = p.calls.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+      const rank = NS_TIERS.findIndex((t) => t.test(calls));
+      return { ...p, calls, rank, tier: NS_TIERS[rank].key, reached: calls.some((c) => c.connected), line: nsRunLine(calls) };
+    })
+    .sort((a, b) => a.rank - b.rank || keen(a) - keen(b) || String(a.calls[0].at).localeCompare(String(b.calls[0].at)))
+    .map(({ rank, ...p }) => p);
+}
+/* the channels a plan's steps go by, from however the model names them */
+const NS_CHANNELS = [
+  { key: "Meeting", icon: "📅", word: "Meeting", re: /meet|zoom|teams|demo|discovery|in person|video/i },
+  { key: "LinkedIn", icon: "", word: "LinkedIn", re: /linked/i },
+  { key: "Cold email", icon: "✉", word: "Email", re: /mail/i },
+  { key: "Text/SMS", icon: "▭", word: "Text", re: /sms|text|whatsapp/i },
+  { key: "Phone call", icon: "☎", word: "Call", re: /call|phone|ring|dial|voicemail/i },
+];
+const nsChannel = (c) => NS_CHANNELS.find((x) => x.key === c) || (String(c || "").trim() ? NS_CHANNELS.find((x) => x.re.test(String(c))) : null) || null;
+/* like clip, but an email keeps its paragraphs */
+const keepClip = (t, n) => {
+  const x = String(t || "").replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return x.length > n ? `${x.slice(0, n - 1)}…` : x;
+};
+const NS_SYSTEM = `You are the sales coach inside Flight Deck, the CRM the user runs their outreach from — cold calls, email and LinkedIn — to win clients. After a call run you plan what to do next with ONE prospect, from what is written down: the calls on the run, their notes, touch points, follow-ups, plan or cadence, and history. Judge only from what is written — never invent what was said, names, numbers, prices, meetings or promises. Be specific and practical: real dates, channels, the words to use. Reply with ONE JSON object only — no markdown, nothing before or after it.`;
+/* one prospect's request: everything written about them, the run, how and
+   when they can be reached, who else is at the company — and the plan to
+   write, its keys in the order the card shows them */
+function nsPrompt(st, p, job) {
+  const r = locateRecord(st, p.id);
+  if (!r || r.kind === "account") return "";
+  const contact = r.kind === "contact";
+  const x = contact ? r.c : r.app;
+  const set = st.settings || {};
+  const t = today();
+  const myName = String(set.aiSenderName || "").trim();
+  const me = `${myName ? `${myName} — ` : ""}${String(set.aiPitch || "").trim() || "a freelancer offering design and creative services"}`;
+  const calls = (p.calls || []).map(
+    (c) =>
+      `- ${nsClock(c.at)} ${c.inbound ? "↩ they called you back" : "☎ you called"} · ${callOutcome(c.outcome)?.label || (c.connected ? "Spoke with them" : "Not reached")}${c.connected && callStage(c.stage) ? ` · got to: ${callStage(c.stage).label}` : ""}${c.wantsEmail ? " · ASKED FOR AN EMAIL" : ""}${leadTemp(c.temperature) ? ` · you set them ${c.temperature}` : ""}${c.note ? ` · your note: "${c.note}"` : ""}`
+  );
+  const phone = contact ? x.phone : x.contactPhone;
+  const email = contact ? x.email : x.contactEmail || x.email;
+  const li = !contact ? "-" : x.liStatus === "connected" ? "connected" : x.liStatus === "requested" ? `request pending since ${x.liStatusAt || "?"}` : x.linkedin ? `profile on file, not connected${x.liStatus ? ` (${x.liStatus})` : ""}` : "no profile on file";
+  const w = contact ? callWindowOf(x, r.acc) : null;
+  const hours = w?.hours ? `${w.hours.open}:00–${w.hours.close}:00 ${w.hours.days.join("/")}` : "9:00–17:00 Mon–Fri (assumed)";
+  const others = contact
+    ? liveContacts(r.acc)
+        .filter((c) => c.id !== x.id)
+        .slice(0, 6)
+        .map((c) => {
+          const cs = callStanding(c);
+          return `${c.name || "?"} (${c.position || "-"}; ${c.status || "not contacted"}${cs.count ? `; called ${cs.count}×, ${cs.connectedCount} connected` : ""})`;
+        })
+    : [];
+  /* someone you spoke to may get an email: your best follow-up from the Copy library to model it on */
+  const lib = (st.copyDrafts || []).filter((d) => String(d.body || "").trim());
+  const refDoc = p.reached ? bestCopyFor(lib, "followup:1") || lib.filter((d) => String(d.purpose || "").startsWith("followup")).sort(rankCopy)[0] || null : null;
+  const statuses = contact ? "outreach | nurture | replied | discovery call | ongoing | closed" : "outreach | followed up | replied | screening | interview | final round | offer | rejected | bad fit";
+  const id = p.id;
+  return `TODAY: ${t} (${new Date(`${t}T12:00:00`).toLocaleDateString("en-US", { weekday: "long" })}) · your time now ${nsClock(new Date().toISOString())}
+ME: ${me}
+MY SALES PROCESS: ${projStages(set.projection).map((s) => s.name).join(" → ")}. A proposal sent is tagged #${PROPOSAL_TAG}, a win #${CLIENT_TAG}.
+
+THE CALL RUN: ${job.label}. This prospect on it, oldest first:
+${calls.join("\n") || "- (no calls)"}
+
+REACHABLE BY: ${hasPhone({ phone }) ? `phone ${phone}` : "no phone number"} · ${email ? `email ${email}` : "no email address"} · LinkedIn: ${li}${
+    contact ? `\nTHEIR TIME: ${w.tz ? `now ${w.local} (${w.tz}${w.guess ? ", a guess" : `, from ${w.source}`}) · open ${hours}` : "time zone unknown — give call times in my time"}` : ""
+  }${others.length ? `\nALSO AT ${r.acc.company || "the company"}: ${others.join(" · ")}` : ""}
+
+THEIR FULL RECORD:
+${prospectDetail(st, id, { touches: 20, notes: 900 })}${
+    refDoc
+      ? `
+
+REFERENCE EMAIL from my Copy library ("${refDoc.title || "untitled"}"). If you write an email, model it on this one's tone, structure and length — written for this person, from the call:
+---
+${keepClip(refDoc.body, 1500)}
+---`
+      : ""
+  }
+
+WRITE THE PLAN as ONE JSON object with these keys, in this order — I watch it appear as you write it:
+{"priority": "today" | "soon" | "later" | "close",
+ "headline": "the one thing to do next, under 12 words",
+ "read": "2–3 sentences: where they stand and why, from what was said and written",
+ "signals": ["what's promising, from the notes — up to 4, under 12 words each"],
+ "risks": ["what could stall it — an objection heard, a gatekeeper, timing, budget — up to 3, under 12 words each"],
+ "next": {"what": "the next step, concrete, under 25 words", "channel": "Phone call" | "Cold email" | "LinkedIn" | "Text/SMS" | "Meeting", "date": "YYYY-MM-DD", "time": "calls and meetings: when in THEIR day, e.g. 10:00am their time"},
+ "then": [{"date": "YYYY-MM-DD", "channel": "…", "what": "under 20 words"}],
+ "say": ["for the next conversation: how to open, what to ask, what to offer — up to 4 lines, as you'd say them"],
+ "objections": [{"they": "an objection they raised, or the likely one", "you": "how to answer it, in one or two sentences"}],
+ "email": {"subject": "…", "body": "…"},
+ "actions": [ … ]}
+
+PRIORITY — today: a meeting is booked, they asked for something (an email, pricing, a proposal), they called back, or they're hot · soon: this week — real interest, asked to be called back, heard the pitch without a no · later: worth keeping, not now — "not now", qualified, hung up early, or never reached after several tries · close: no realistic prospect — a firm no, the wrong fit, or a wrong number with no other way in.
+
+RULES
+- Every line comes from what's written. If the notes don't say it, don't claim it — say what to find out instead.
+- "next" and "then" are one sequence of real dates from today: nothing in the past, calls on their working days inside their hours, sensible gaps; 0–3 steps in "then".
+- They asked for an email → "next" is sending it, today, and "email" is that email: 60–140 words, opening from the actual call, delivering exactly what they asked for, one clear next step, signed as me — no "I hope this finds you well", no buzzwords. Otherwise write "email" only when "next" is an email; null when it isn't.
+- Never reached on this run → keep it short: "read" in one sentence, "next" is when and how to try again (or another way in if calls keep failing), "say" only a voicemail line if leaving one is the plan, no "objections".
+- A meeting booked → "next" is confirming and preparing for it; "say" is the agenda and the questions to ask in it.
+- "actions" are the CRM changes this plan needs, for me to approve. Use the id "${id}" exactly, and only these:
+  {"type":"add_followup","id":"${id}","date":"YYYY-MM-DD","channel":"Phone call"|"Cold email"|"LinkedIn"|"Text/SMS"} — a step of the plan on their follow-ups (not one already pending — see follow-ups in their record)
+  {"type":"temperature","id":"${id}","value":"cold"|"warm"|"hot"} — only if the call changed how keen they are
+  {"type":"set_status","id":"${id}","status":"${statuses}"} — e.g. discovery call once a meeting is booked, closed on a firm no
+  {"type":"tag","id":"${id}","add":["…"]} — rarely; #${PROPOSAL_TAG} only once a proposal has been SENT${
+    contact
+      ? `
+  {"type":"set_nurture","id":"${id}","plan":"30"|"60"|"90"} — a "later" one you've spoken to
+  {"type":"set_cadence","id":"${id}","cadence":"standard"|"quick"|"highvalue"} — never reached and not on a cadence yet
+  {"type":"edit_cadence","id":"${id}","date":"YYYY-MM-DD","window":"am"|"pm"} — moves their cadence's next call
+  {"type":"add_to_run","contactIds":["${id}"]} — call them on the next run`
+      : ""
+  }
+  {"type":"remove_followups","id":"${id}","scope":"all_pending"} — only with a firm no, before closing them
+  Leave out anything that's already true; [] is fine.`;
+}
+/* A JSON object that's still arriving, read as far as it goes: a string
+   still being written is kept as written so far, arrays and objects are
+   closed where the text stops, and a key with no value yet is left out.
+   Anything before the first { (a fence, "Here's the plan:") is skipped.
+   `writing` is the top-level key being written when the text stops. */
+function parsePartialJson(text) {
+  const s = String(text || "");
+  let i = s.indexOf("{");
+  if (i === -1) return null;
+  const ws = () => {
+    while (i < s.length && /\s/.test(s[i])) i++;
+  };
+  const str = () => {
+    i++;
+    let out = "";
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === '"') {
+        i++;
+        return { v: out, done: true };
+      }
+      if (ch === "\\") {
+        const e = s[i + 1];
+        if (e === undefined) break;
+        if (e === "u") {
+          const hex = s.slice(i + 2, i + 6);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) break;
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 6;
+        } else {
+          out += { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f" }[e] ?? e;
+          i += 2;
+        }
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    i = s.length;
+    return { v: out, done: false };
+  };
+  let val;
+  const obj = () => {
+    i++;
+    const o = {};
+    for (;;) {
+      ws();
+      if (i >= s.length) return { v: o, done: false };
+      if (s[i] === "}") {
+        i++;
+        return { v: o, done: true };
+      }
+      if (s[i] === ",") {
+        i++;
+        continue;
+      }
+      if (s[i] !== '"') return { v: o, done: false };
+      const k = str();
+      if (!k.done) return { v: o, done: false };
+      ws();
+      if (s[i] !== ":") return { v: o, done: false };
+      i++;
+      const v = val();
+      if (v.v !== undefined) o[k.v] = v.v;
+      if (!v.done) return { v: o, done: false, at: k.v };
+    }
+  };
+  const list = () => {
+    i++;
+    const a = [];
+    for (;;) {
+      ws();
+      if (i >= s.length) return { v: a, done: false };
+      if (s[i] === "]") {
+        i++;
+        return { v: a, done: true };
+      }
+      if (s[i] === ",") {
+        i++;
+        continue;
+      }
+      const v = val();
+      if (v.v !== undefined) a.push(v.v);
+      if (!v.done) return { v: a, done: false };
+    }
+  };
+  val = () => {
+    ws();
+    if (i >= s.length) return { v: undefined, done: false };
+    const ch = s[i];
+    if (ch === '"') return str();
+    if (ch === "{") return obj();
+    if (ch === "[") return list();
+    const m = /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(s.slice(i, i + 40));
+    /* a word cut off, or a number that may still be growing */
+    if (!m || i + m[0].length >= s.length) {
+      i = s.length;
+      return { v: undefined, done: false };
+    }
+    i += m[0].length;
+    return { v: JSON.parse(m[0]), done: true };
+  };
+  const out = obj();
+  return { value: out.v, done: out.done, writing: out.done ? "" : out.at || "" };
+}
+/* one step of a plan, made safe: a date in the past comes forward to today */
+function nsStep(s) {
+  if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+  const what = clip(s.what || s.step || s.action, 240);
+  if (!what) return null;
+  const t = today();
+  let date = isIsoDay(s.date) ? s.date : num(s.inDays) != null ? addDays(t, Math.max(0, Math.round(+s.inDays))) : "";
+  if (date && date < t) date = t;
+  return { what, channel: nsChannel(s.channel)?.key || "", date, time: clip(s.time, 60) };
+}
+/* the changes a plan may propose — about this person only, whatever id it wrote */
+const NS_ACTION_TYPES = ["add_followup", "temperature", "set_status", "tag", "set_nurture", "set_cadence", "edit_cadence", "add_to_run", "remove_followups"];
+const NS_CONTACT_ONLY = ["set_nurture", "set_cadence", "edit_cadence", "add_to_run"];
+function nsActions(list, id, kind) {
+  const seen = new Set();
+  return (Array.isArray(list) ? list : [])
+    .filter((a) => a && typeof a === "object" && NS_ACTION_TYPES.includes(a.type) && (kind === "contact" || !NS_CONTACT_ONLY.includes(a.type)))
+    .map((a) => {
+      if (a.type === "add_to_run") return { type: "add_to_run", contactIds: [id] };
+      const { ids, criteria, contactIds, id: _given, type, ...rest } = a;
+      return { type, id, ...rest };
+    })
+    .filter((a) => {
+      const k = JSON.stringify(Object.keys(a).sort().map((x) => [x, a[x]]));
+      return !seen.has(k) && seen.add(k);
+    })
+    .slice(0, 8);
+}
+/* a plan as the model wrote it — whole, or as far as it's got */
+function cleanPlan(raw, id, kind, partial = false) {
+  const j = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const lines = (v, n, max) =>
+    (Array.isArray(v) ? v : [])
+      .map((x) => clip(typeof x === "string" ? x : x?.text || x?.what || "", max))
+      .filter(Boolean)
+      .slice(0, n);
+  const email = j.email && typeof j.email === "object" && String(j.email.body || "").trim() ? { subject: clip(j.email.subject, 160), body: keepClip(j.email.body, 2400) } : null;
+  return {
+    id,
+    priority: nsPriority(j.priority) ? j.priority : partial ? "" : "soon",
+    headline: clip(j.headline, 160),
+    read: clip(j.read, 800),
+    signals: lines(j.signals, 4, 160),
+    risks: lines(j.risks, 3, 160),
+    next: nsStep(j.next),
+    then: (Array.isArray(j.then) ? j.then : []).map(nsStep).filter(Boolean).slice(0, 4),
+    say: lines(j.say, 5, 300),
+    objections: (Array.isArray(j.objections) ? j.objections : [])
+      .map((o) => (o && typeof o === "object" ? { they: clip(o.they || o.objection, 220), you: clip(o.you || o.reply || o.answer, 420) } : null))
+      .filter((o) => o && o.they && o.you)
+      .slice(0, 3),
+    email,
+    actions: partial ? [] : nsActions(j.actions, id, kind),
+    ...(partial ? { partial: true } : {}),
+  };
+}
+/* a finished reply → its plan, or null when it isn't one */
+function parsePlanReply(raw, p) {
+  const pj = parsePartialJson(raw);
+  if (!pj?.value) return null;
+  const plan = cleanPlan(pj.value, p.id, p.kind);
+  return plan.headline && plan.next ? plan : null;
+}
+/* ---- the job behind a card ---- */
+function nsNewJob(st, run) {
+  const people = nsPeople(st, run);
+  return { id: uid(), runId: run?.id || "", runAt: run?.startedAt || "", label: nsRunLabel(run), people, total: people.length, queue: people.map((p) => p.id), plans: new Map(), drafts: new Map(), raw: new Map(), fresh: new Set(), failed: [], status: "new", error: "", startedAt: Date.now() };
+}
+/* a card back into a job: the plans it has, and everyone still to plan in
+   the run's order — the ones being written or failed when it stopped too.
+   `redo` plans just that one person again. */
+function nsJobFrom(m, { redo = null } = {}) {
+  const ns = m?.ns || {};
+  const people = Array.isArray(ns.people) ? ns.people : [];
+  const plans = new Map(Object.entries(ns.plans || {}).filter(([id, pl]) => pl && !pl.partial && id !== redo));
+  return {
+    id: ns.jobId || uid(),
+    runId: ns.runId || "",
+    runAt: ns.runAt || "",
+    label: ns.label || "call run",
+    people,
+    total: people.length,
+    queue: redo ? [redo] : people.map((p) => p.id).filter((id) => !plans.has(id)),
+    plans,
+    drafts: new Map(),
+    raw: new Map(),
+    fresh: new Set(),
+    failed: redo ? (ns.failed || []).filter((id) => id !== redo) : [],
+    status: "new",
+    error: "",
+    startedAt: m?.at || Date.now(),
+  };
+}
+const nsLeft = (job) => job.people.filter((p) => !job.plans.has(p.id)).length;
+function nsText(job) {
+  const n = job.plans.size;
+  const who = `the ${job.total} ${job.total === 1 ? "person" : "people"} on the ${job.label}`;
+  const done = job.people.filter((p) => job.plans.has(p.id));
+  const lines = done.slice(0, 12).map((p) => {
+    const pl = job.plans.get(p.id);
+    return `${p.name} (${p.company || "?"}) — ${nsPriority(pl.priority)?.label.toLowerCase() || "?"}: ${pl.headline}`;
+  });
+  const head =
+    job.status === "running" || job.status === "new"
+      ? `🧭 Planning next steps for ${who} — ${n} done so far`
+      : job.status === "stopped"
+      ? `■ Next steps stopped after ${n} of ${job.total} (${job.label})`
+      : job.status === "error"
+      ? `⚠ Next steps stopped after ${n} of ${job.total} — ${job.error || "the AI provider didn't answer"}`
+      : `🧭 Next steps for ${who}`;
+  return `${head}${lines.length ? `: ${lines.join("; ")}${n > 12 ? `; +${n - 12} more` : ""}` : "."}`;
+}
+const nsBusy = (job) => `Planning next steps — ${job.plans.size} of ${job.total} done…`;
+/* the card's snapshot of a job; `applied` is what's been approved on it */
+function nsMessage(job, applied = {}) {
+  const plans = {};
+  job.people.forEach((p) => {
+    const pl = job.plans.get(p.id) || job.drafts.get(p.id);
+    if (pl) plans[p.id] = pl;
+  });
+  return {
+    role: "assistant",
+    kind: "nextsteps",
+    text: nsText(job),
+    ns: { v: 1, jobId: job.id, runId: job.runId, runAt: job.runAt, label: job.label, people: job.people, plans, writing: [...job.drafts.keys()], failed: [...job.failed], status: job.status, error: job.error, total: job.total, done: job.plans.size, applied, finishedAt: job.finishedAt || null },
+    at: job.startedAt,
+  };
+}
+/* a change as a plan lists it — without the person's name, which the plan
+   already shows */
+function nsChangeText(row, rec) {
+  const a = row?.action || {};
+  const label = rec ? recordLabel(rec) : "";
+  let t = String(row?.text || "");
+  if (label && t.startsWith(`${label}: `)) t = t.slice(label.length + 2);
+  else if (label && t.startsWith(`${label} → `)) t = `Temperature → ${t.slice(label.length + 3)}`;
+  if (row?.ok && a.type === "add_followup") {
+    const ch = nsChannel(a.channel || "Cold email");
+    t = `${ch?.icon ? `${ch.icon} ` : ""}${ch?.word || "Email"} follow-up · ${nsDay(resolveFuDate(a))}`;
+  }
+  if (row?.ok && a.type === "add_to_run") t = "☎ Add to the call run";
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
 const AGENT_STORE = "fd-agent-chat";
 const readAgentChat = () => {
   try {
@@ -23058,7 +25429,11 @@ const writeAgentChat = (msgs) => {
     /* chat history is a convenience — losing it is fine */
   }
 };
+const PIPELINE_ASK = "📊 Break down my pipeline — where it leaks, what's missing, and what to improve";
+const NURTURE_ASK = "🌱 Go through my nurture plans and cadences — who's going quiet or cold, and what should each of them get next?";
 const AGENT_STARTERS = [
+  "How many dials does it take me to land a client — and when will I get there at my pace?",
+  "Which of my lists converts best, and where should I put more effort?",
   "Tag everyone I've sent a video to as #video",
   "Make a list of my SaaS accounts",
   "Who are my hot leads?",
@@ -23114,6 +25489,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
   const onUndo = fn("onUndo");
   const setPicks = fn("setPicks");
   const msgsRef = h.msgsRef;
+  const lastNsIdx = msgs.map((x) => x.kind === "nextsteps").lastIndexOf(true);
   return (
     <>
       {start > 0 && (
@@ -23142,7 +25518,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
         <div key={i} style={{ display: "flex", justifyContent: mine ? "flex-end" : "flex-start", marginBottom: 10 }}>
           <div
             style={{
-              maxWidth: m.kind === "review" || m.kind === "leadocean" ? "100%" : "88%",
+              maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "projection" || m.kind === "nextsteps" ? "100%" : "88%",
+              ...(m.kind === "nextsteps" ? { width: "100%", boxSizing: "border-box" } : {}),
               background: mine ? "rgba(125,176,247,0.12)" : C.panel,
               border: `1px solid ${mine ? C.blue : m.error ? C.red : C.panelEdge}`,
               borderRadius: 12,
@@ -23159,7 +25536,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 REVIEWED {rv.offset + 1}–{rv.offset + (rv.size || 0)} OF {rv.poolIds.length}
               </div>
             )}
-            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.text}
+            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === lastNsIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.text}
             {(m.error || m.stopped) && m.retry && i === msgs.length - 1 && (
               <div style={{ marginTop: 6 }}>
                 <button onClick={() => retry(i)} disabled={!!busy} style={{ ...smallBtn, color: C.amber, borderColor: C.amber }}>
@@ -23398,7 +25775,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                       onChange={() => setPicks({ ...picks, [i]: sel.map((v, x) => (x === k ? !v : v)) })}
                       style={{ marginTop: 2 }}
                     />
-                    <span style={{ textDecoration: r.ok ? "none" : "line-through" }}>{r.text}</span>
+                    {/* pre-line: a plan change reads back one person per line */}
+                    <span style={{ textDecoration: r.ok ? "none" : "line-through", whiteSpace: "pre-line" }}>{r.text}</span>
                   </label>
                 ))}
                 {m.applied ? (
@@ -23499,7 +25877,7 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       push(null, { role: "user", text: label || `✍ Draft emails for ${ids.length} ${ids.length === 1 ? "person" : "people"} from my call notes` });
       await setupDrafts({ ids, purpose: "followup", reference: "ask" });
     });
-  if (controlRef) controlRef.current = { stop, researchRunHours, busy: !!busy, ask: (text) => send(text), draftEmails: draftEmailsFor };
+  if (controlRef) controlRef.current = { stop, researchRunHours, busy: !!busy, ask: (text) => send(text), draftEmails: draftEmailsFor, nextSteps: (run) => nextStepsFor(run) };
   /* Follows new messages and a card filling in — unless you've scrolled up
      to read something, which is left alone until you scroll back down. */
   const stickRef = useRef(true);
@@ -23622,11 +26000,23 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
   };
   /* a search or review that was running when the app closed can't still be running */
   useEffect(() => {
-    const cut = (m) => (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")) || (m.kind === "review" && m.review?.v === 2 && (m.review.status === "running" || m.review.status === "new"));
+    const cut = (m) =>
+      (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")) || (m.kind === "review" && m.review?.v === 2 && (m.review.status === "running" || m.review.status === "new")) || (m.kind === "nextsteps" && (m.ns?.status === "running" || m.ns?.status === "new"));
+    /* a plan half-written when the app closed is planned again on Carry on */
+    const nsStopped = (m) => {
+      const ns = { ...m.ns, status: "stopped", writing: [], plans: Object.fromEntries(Object.entries(m.ns.plans || {}).filter(([, pl]) => pl && !pl.partial)) };
+      return { ...m, ns, text: nsText({ ...nsJobFrom({ ...m, ns }), status: "stopped" }) };
+    };
     if (msgsRef.current.some(cut))
       commit(
         msgsRef.current.map((m) =>
-          !cut(m) ? m : m.kind === "leadocean" ? { ...m, lo: { ...m.lo, status: "stopped" }, text: loJobText({ ...m.lo, status: "stopped" }) } : { ...m, review: { ...m.review, status: "stopped" }, text: rvText({ ...rvJobFrom(m), status: "stopped" }) }
+          !cut(m)
+            ? m
+            : m.kind === "leadocean"
+            ? { ...m, lo: { ...m.lo, status: "stopped" }, text: loJobText({ ...m.lo, status: "stopped" }) }
+            : m.kind === "nextsteps"
+            ? nsStopped(m)
+            : { ...m, review: { ...m.review, status: "stopped" }, text: rvText({ ...rvJobFrom(m), status: "stopped" }) }
         )
       );
   }, []);
@@ -23746,6 +26136,135 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     /* a "these kinds of leads" review ends with them as one list to act on */
     if (job.only && n) push(null, { role: "assistant", kind: "found", ids: job.verdicts.map((v) => v.id), criteria: {}, text: `${job.status === "done" ? "✓ All" : "So far"} ${n} — ${job.label}` });
   };
+
+  /* ---- next steps after a call run ----
+     One prospect per request, NS_LANES at a time, most promising first. The
+     reply is read as it streams, so each plan fills in on the card while
+     it's being written; the card is redrawn a few times a second at most. */
+  const nsCommit = (job, now = false) => {
+    job.dirty = true;
+    const flush = () => {
+      clearTimeout(job.timer);
+      job.timer = null;
+      if (!job.dirty) return;
+      job.dirty = false;
+      /* what's arrived since the last redraw, read as far as it goes */
+      job.fresh.forEach((id) => {
+        const p = job.people.find((x) => x.id === id);
+        const pj = parsePartialJson(job.raw.get(id));
+        if (p && job.drafts.has(id)) job.drafts.set(id, { ...cleanPlan(pj?.value, id, p.kind, true), writing: pj?.writing || "" });
+      });
+      job.fresh.clear();
+      const cur = msgsRef.current;
+      const i = cur.findIndex((x) => x.kind === "nextsteps" && x.ns?.jobId === job.id);
+      /* approvals made on the card while it's still planning are kept */
+      const msg = nsMessage(job, i === -1 ? {} : cur[i].ns?.applied || {});
+      commit(i === -1 ? [...cur, msg] : cur.map((x, k) => (k === i ? msg : x)));
+      if (job.status === "running") setBusy(`${nsBusy(job)}${stopRef.current ? " — stopping…" : ""}`);
+    };
+    if (now) flush();
+    else if (!job.timer) job.timer = setTimeout(flush, 150);
+  };
+  const nsOne = async (job, p, signal) => {
+    try {
+      const plan = await withRetry(
+        async () => {
+          job.raw.set(p.id, "");
+          job.drafts.set(p.id, { ...cleanPlan(null, p.id, p.kind, true), writing: "" });
+          nsCommit(job);
+          const raw = await callAIStream({
+            ...ai,
+            signal,
+            system: NS_SYSTEM,
+            user: nsPrompt(stateRef.current, p, job),
+            onText: (text) => {
+              job.raw.set(p.id, text);
+              job.fresh.add(p.id);
+              nsCommit(job);
+            },
+          });
+          const out = parsePlanReply(raw, p);
+          if (!out) throw new Error("The reply wasn't a plan.");
+          return out;
+        },
+        { signal }
+      );
+      job.plans.set(p.id, plan);
+      job.failed = job.failed.filter((id) => id !== p.id);
+      job.fails = 0;
+    } catch (e) {
+      if (isAbort(e) || signal?.aborted) job.queue.unshift(p.id);
+      else {
+        if (!job.failed.includes(p.id)) job.failed.push(p.id);
+        job.error = e.message || "no reply";
+        job.fails = (job.fails || 0) + 1;
+        /* a missing key, or one failure after another: stop rather than fail everyone */
+        if (!isRetryable(e) || job.fails >= 3) job.fatal = true;
+      }
+    }
+    job.drafts.delete(p.id);
+    job.raw.delete(p.id);
+    job.fresh.delete(p.id);
+    nsCommit(job);
+  };
+  const runNextSteps = async (job) => {
+    /* anyone deleted since the run has nothing left to plan */
+    job.people = job.people.filter((p) => job.plans.has(p.id) || locateRecord(stateRef.current, p.id));
+    job.total = job.people.length;
+    job.queue = job.queue.filter((id) => job.people.some((p) => p.id === id));
+    if (!job.total) {
+      push(null, { role: "assistant", text: "Nobody from that run is in the CRM any more — there's no one to plan." });
+      return;
+    }
+    job.status = "running";
+    job.error = "";
+    job.fails = 0;
+    job.fatal = false;
+    job.finishedAt = null;
+    nsCommit(job, true);
+    setBusy(nsBusy(job));
+    const signal = abortRef.current?.signal;
+    const lane = async () => {
+      while (!stopRef.current && !signal?.aborted && !job.fatal && job.queue.length) {
+        const id = job.queue.shift();
+        const p = job.people.find((x) => x.id === id);
+        if (p && locateRecord(stateRef.current, id)) await nsOne(job, p, signal);
+      }
+    };
+    await Promise.all(Array.from({ length: NS_LANES }, lane));
+    /* one plan redone on a card that had people left: still not finished */
+    const untried = job.people.filter((p) => !job.plans.has(p.id) && !job.failed.includes(p.id)).length;
+    job.status = stopRef.current || signal?.aborted ? "stopped" : job.fatal ? "error" : untried ? "stopped" : "done";
+    job.finishedAt = Date.now();
+    nsCommit(job, true);
+    const now = job.people.filter((p) => job.plans.get(p.id)?.priority === "today").length;
+    if (job.status === "done") notify("done", `Next steps ready — ${job.plans.size} planned${now ? `, ${now} to act on today` : ""}`);
+    else if (job.status === "stopped") notify("done", `Next steps stopped — ${job.plans.size} of ${job.total} planned`);
+    else notify("error", `Next steps stopped: ${job.error} — open the assistant to carry on`);
+  };
+  /* the run summary's "Ask the assistant for next steps" */
+  const nextStepsFor = (run) =>
+    guard(async () => {
+      const job = nsNewJob(stateRef.current, run);
+      push(null, { role: "user", text: `🧭 What should I do next with each prospect from my ${job.label}? (${job.total} ${job.total === 1 ? "person" : "people"})` });
+      await runNextSteps(job);
+    });
+  const nsCarryOn = (m) => guard(() => runNextSteps(nsJobFrom(m)));
+  const nsCard = (m) => (x) => x.kind === "nextsteps" && x.ns?.jobId === m.ns?.jobId;
+  /* one plan written again, in place — the approval mark of the old one goes */
+  const nsRedo = (m, id) =>
+    guard(async () => {
+      commit(msgsRef.current.map((x) => (nsCard(m)(x) ? { ...x, ns: { ...x.ns, applied: Object.fromEntries(Object.entries(x.ns.applied || {}).filter(([k]) => k !== id)) } } : x)));
+      await runNextSteps(nsJobFrom(msgsRef.current.find(nsCard(m)) || m, { redo: id }));
+    });
+  /* everyone again, from the CRM as it is now, on a new card */
+  const nsAgain = (m) =>
+    guard(async () => {
+      const run = (stateRef.current.callRuns || []).find((r) => r.id === m.ns?.runId);
+      const job = run ? nsNewJob(stateRef.current, run) : { ...nsJobFrom({ ns: { ...m.ns, plans: {}, failed: [] } }), id: uid(), startedAt: Date.now() };
+      push(null, { role: "user", text: `↻ Plan the ${job.label} again` });
+      await runNextSteps(job);
+    });
 
   /* who to write to, then (unless the reference is settled) ask which Copy
      library email to model them on */
@@ -24058,7 +26577,10 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
     });
   };
 
-  const runChat = async (history) => {
+  /* reportShown / nurtureShown: that card is already on screen for this
+     request (the 📊 and 🌱 buttons put it up before asking), so a second one
+     isn't added */
+  const runChat = async (history, { reportShown = history[history.length - 1]?.kind === "pipeline", nurtureShown = history[history.length - 1]?.kind === "nurture" } = {}) => {
     const state = stateRef.current;
     try {
       /* Each round: ask the model; if it wants to look something up, run the
@@ -24081,10 +26603,11 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             ...ai,
             signal: abortRef.current?.signal,
             system: AGENT_SYSTEM,
-            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
+            /* the analytics go ahead of the table: they're the part to quote */
+            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
-          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd) throw new Error("Empty reply.");
+          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
@@ -24127,6 +26650,24 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         out = add ? { ...out, actions: [...out.actions, add] } : { ...out, reply: `${out.reply ? `${out.reply}\n\n` : ""}There are no LeadOcean results in this chat to add yet.` };
       }
       const next = push(history, { role: "assistant", text: out.reply || "(no reply)", actions: out.actions, at: Date.now() });
+      /* the numbers it's talking about, as a card under the reply */
+      if (out.report && !reportShown) {
+        const scope = out.report.scope && typeof out.report.scope === "object" && Object.keys(out.report.scope).length ? out.report.scope : null;
+        const st = stateRef.current;
+        const ppl = scope ? findPeople(st, { includeClosed: true, ...scope, limit: undefined }) : null;
+        if (!scope) push(null, pipelineMessage(crmAnalytics(st)));
+        else if (ppl.length) push(null, pipelineMessage(crmAnalytics(st, { ids: ppl.map((p) => p.id), label: String(out.report.label || "").trim() || findSummary(scope, st), criteria: scope })));
+      }
+      /* the projection, as the card the Dashboard shows */
+      if (out.projReport) push(null, projectionMessage(computeProjections(stateRef.current), ["clients", "jobs"].includes(out.projReport.show) ? out.projReport.show : "both"));
+      /* the nurture picture, likewise */
+      if (out.nurtureReport && !nurtureShown) {
+        const scope = out.nurtureReport.scope && typeof out.nurtureReport.scope === "object" && Object.keys(out.nurtureReport.scope).length ? out.nurtureReport.scope : null;
+        const st = stateRef.current;
+        const ppl = scope ? findPeople(st, { includeClosed: true, ...scope, limit: undefined }) : null;
+        if (!scope) push(null, nurtureMessage(crmAnalytics(st)));
+        else if (ppl.length) push(null, nurtureMessage(crmAnalytics(st, { ids: ppl.map((p) => p.id), label: String(out.nurtureReport.label || "").trim() || findSummary(scope, st), criteria: scope })));
+      }
       if (lastFresh.length && !out.finds.length) {
         interimLists++;
         push(null, { role: "assistant", kind: "found", criteria: {}, ids: lastFresh, text: `${interimLists > 1 ? `+${lastFresh.length} more` : `${lastFresh.length} ${lastFresh.length === 1 ? "match" : "matches"}`}` });
@@ -24141,12 +26682,20 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         const short = lim != null && lim > 0 && found.length < lim;
         push(null, { role: "assistant", kind: "found", criteria: fd.criteria || {}, ids: found.map((p) => p.id), text: short ? `Only ${found.length} of the ${Math.round(lim)} you asked for match — ${findSummary(fd.criteria, stateRef.current)}` : `${found.length} ${found.length === 1 ? "match" : "matches"} — ${findSummary(fd.criteria, stateRef.current)}` });
       });
-      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
+      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
       /* the model asked to read the detail — run the first batch straight away */
       if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label, changes: out.review.changes === true }, next);
       if (out.segment) await runSegment(out.segment);
       if (out.research) await runResearch({ focus: out.research.focus || history[history.length - 1]?.text, mode: out.research.mode, question: out.research.question, then: out.research.then, scope: out.research.scope || {} });
       if (out.drafts) await setupDrafts(out.drafts);
+      /* next steps for a run: the one named, or the latest */
+      if (out.nextSteps) {
+        const runs = stateRef.current.callRuns || [];
+        const want = String(out.nextSteps.run || "").trim();
+        const run = runs.find((r) => r.id === want) || runs[0];
+        if (!run) push(null, { role: "assistant", text: "There's no finished call run yet — end a run on the Calls page, then ask again." });
+        else await runNextSteps(nsNewJob(stateRef.current, run));
+      }
       if (out.leadocean) {
         /* the size the user spelled out goes with the search, exactly */
         const spec = { ...out.leadocean, asked: loAskedFrom(history) };
@@ -24210,9 +26759,29 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
     await runResearch({ focus: "What industry is each company in? Tag them by it.", scope: {} });
   });
   const startReview = () => guard(() => runReview({ focus: "Which of these are worth following up, and what should I do next with each?", scope: {} }, push(msgsRef.current, { role: "user", text: "🔍 Review my prospects — who's worth following up?" })));
+  /* 📊 The numbers go up at once — they're counted here, not by the model —
+     and the breakdown of what they mean follows when the reply lands. */
+  const startPipeline = () =>
+    guard(async () => {
+      push(null, { role: "user", text: PIPELINE_ASK });
+      await runChat(push(null, pipelineMessage(crmAnalytics(stateRef.current))));
+    });
+  /* 🌱 Same shape: who's quiet, cold or done with a plan goes up at once,
+     and the plan for each of them follows — as changes to approve */
+  const startNurture = () =>
+    guard(async () => {
+      push(null, { role: "user", text: NURTURE_ASK });
+      await runChat(push(null, nurtureMessage(crmAnalytics(stateRef.current))));
+    });
+  /* a gap's Show: exactly the people in it, as a list you can act on */
+  const showFind = (criteria, label) => {
+    const found = findPeople(stateRef.current, criteria || {});
+    stickRef.current = true;
+    push(null, { role: "assistant", kind: "found", criteria: criteria || {}, ids: found.map((p) => p.id), text: `${found.length} ${found.length === 1 ? "person" : "people"} — ${label || findSummary(criteria || {}, stateRef.current)}` });
+  };
 
   const showOlder = () => setOlderShown((n) => n + AGENT_RECENT);
-  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun });
+  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, showFind, nsCarryOn, nsRedo, nsAgain });
   /* Closing only hides the panel: it stays mounted, so a review or research
      run keeps going in the background and reports back when it's done. */
   if (!open) return null;
@@ -24221,28 +26790,43 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
   const lastReviewIdx = msgs.map((m) => m.kind === "review").lastIndexOf(true);
   return (
     <div onTouchStart={(e) => e.stopPropagation()} onTouchEnd={(e) => e.stopPropagation()} style={{ ...shell, background: C.bg, zIndex: 58, display: "flex", flexDirection: "column", boxShadow: "-12px 0 32px rgba(0,0,0,0.35)" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 16px", borderBottom: `1px solid ${C.panelEdge}`, flexShrink: 0, gap: 8 }}>
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>💬 CRM assistant</div>
-          <div style={{ fontSize: 11, color: C.muted }}>Reads your notes, organises, builds call runs — you approve every change. Close it any time; it keeps working.</div>
+      {/* the title gets the full width, the buttons their own row under it —
+          side by side, four buttons squeezed the title into a narrow column.
+          Clear sits up by the close button: it's about the conversation, not
+          one of the things to start, and down there it wrapped onto a row of
+          its own on a phone */}
+      <div style={{ padding: "12px 16px 10px", borderBottom: `1px solid ${C.panelEdge}`, flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>💬 CRM assistant</div>
+            <div style={{ fontSize: 11, color: C.muted }}>Reads your notes, organises, builds call runs — you approve every change. Close it any time; it keeps working.</div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+            {msgs.length > 0 && (
+              <button data-agent-clear onClick={() => commit([])} disabled={!!busy} title="Clear the conversation" style={{ ...smallBtn, opacity: busy ? 0.5 : 1 }}>
+                Clear
+              </button>
+            )}
+            <button onClick={onClose} aria-label="Close assistant" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 22, cursor: "pointer", lineHeight: 1, flexShrink: 0 }}>
+              ×
+            </button>
+          </div>
         </div>
-        <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+        <div data-agent-actions style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
           <button onClick={startReview} disabled={!!busy} title="Read your notes, most promising first — anyone worth following up shows the moment they're found" style={{ ...smallBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
             🔍 Review
+          </button>
+          <button data-pipeline-start onClick={startPipeline} disabled={!!busy} title="Break your whole pipeline down — every stage, where it leaks, what's missing and what to improve" style={{ ...smallBtn, color: C.amber, borderColor: C.amber, opacity: busy ? 0.5 : 1 }}>
+            📊 Pipeline
+          </button>
+          <button data-nurture-start onClick={startNurture} disabled={!!busy} title="Who's going quiet or gone cold, whose plan has run out, whose cadence never reached them — and a plan for each, for you to approve" style={{ ...smallBtn, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
+            🌱 Nurture
           </button>
           {canSearch && (
             <button onClick={startResearch} disabled={!!busy} title={`Look up accounts with no industry on the web, ${RESEARCH_BATCH} at a time, and tag them`} style={{ ...smallBtn, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
               🌐 Research
             </button>
           )}
-          {msgs.length > 0 && (
-            <button onClick={() => commit([])} disabled={!!busy} title="Clear the conversation" style={smallBtn}>
-              Clear
-            </button>
-          )}
-          <button onClick={onClose} aria-label="Close assistant" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 22, cursor: "pointer", lineHeight: 1 }}>
-            ×
-          </button>
         </div>
       </div>
       <div
@@ -24256,9 +26840,15 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         {msgs.length === 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 4 }}>
-              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes, most promising first, and shows each person worth chasing the moment they&apos;re found.
+              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes, most promising first, and shows each person worth chasing the moment they&apos;re found. 📊 Pipeline breaks the whole CRM down — every stage, where it leaks, what&apos;s missing. 🌱 Nurture goes through everyone going quiet or cold and plans their next touches.
               {canSearch ? ` 🌐 Research looks companies up on the web and tags them by industry.` : ""} Nothing changes until you press Apply.
             </div>
+            <button onClick={startPipeline} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
+              {PIPELINE_ASK}
+            </button>
+            <button onClick={startNurture} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
+              {NURTURE_ASK}
+            </button>
             {AGENT_STARTERS.map((t) => (
               <button key={t} onClick={() => send(t)} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
                 {t}
@@ -24371,8 +26961,8 @@ function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAs
             </>
           )}
           {canAsk && sm.calls.length > 0 && (
-            <Btn ghost onClick={onAskAssistant} style={{ padding: "8px 12px", fontSize: 12 }}>
-              💬 Ask the assistant for next steps
+            <Btn ghost onClick={onAskAssistant} title="A plan for each prospect — where they stand, the next steps with dates, what to say, the email, and the CRM changes to approve" style={{ padding: "8px 12px", fontSize: 12, color: C.amber, borderColor: C.amber }}>
+              🧭 Ask the assistant for next steps
             </Btn>
           )}
           <Btn ghost onClick={onClose} style={{ padding: "8px 12px", fontSize: 12 }}>
@@ -24448,7 +27038,7 @@ function DraftSetupCard({ msg, lib, onStart, done }) {
   );
 }
 /* one finished draft: edit, copy, open in your mail app, mark as sent */
-function DraftCard({ d, state, onApply, onOpen }) {
+function DraftCard({ d, state, onApply, onOpen, style }) {
   const r = locateRecord(state, d.id);
   const to = r?.kind === "contact" ? r.c.email || "" : r?.app?.contactEmail || r?.app?.email || "";
   const name = r ? (r.kind === "contact" ? r.c.name || "Unnamed" : r.app.contact || r.app.company || "Lead") : "?";
@@ -24459,7 +27049,7 @@ function DraftCard({ d, state, onApply, onOpen }) {
   const [copied, setCopied] = useState(false);
   const mailto = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
   return (
-    <div data-draft-card style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: 9, marginBottom: 7, whiteSpace: "normal" }}>
+    <div data-draft-card style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: 9, marginBottom: 7, whiteSpace: "normal", ...style }}>
       <div style={{ fontSize: 12, marginBottom: 3 }}>
         <RecordLink id={d.id} onOpen={onOpen}>{name}</RecordLink>
         <span style={{ color: C.muted }}> · {company || "?"} · {to || <span style={{ color: C.amber }}>no email on file</span>}</span>
@@ -24727,6 +27317,727 @@ function RunAddBar({ ids, state, onApply }) {
   );
 }
 
+/* ---- the pipeline card ----
+   The numbers behind a breakdown, counted by the app: the assistant's reply
+   explains them, this shows them. Kept as they were when it was made — the
+   time is on it — so the reply and the card always agree; each gap's Show
+   lists who's in it now. */
+function pipelineSnapshot(A) {
+  return {
+    v: 1,
+    at: A.at,
+    scope: A.scope,
+    scoped: A.scoped,
+    criteria: A.criteria,
+    accounts: { total: A.accounts.total, active: A.accounts.active, neverWorked: A.accounts.neverWorked, withContacts: A.accounts.withContacts },
+    outreach: A.outreach,
+    calls: { dials: A.calls.dials, connects: A.calls.connects, peopleReached: A.calls.peopleReached, w30: A.calls.w30, p30: A.calls.p30, dialable: A.calls.dialable, neverCalled: A.calls.neverCalled },
+    email: { sent: A.email.sent, sent30: A.email.sent30, asked: A.email.asked, waiting: A.email.waiting },
+    linkedin: { connected: A.linkedin.byStatus.connected || 0, decided: A.linkedin.decided, pending: A.linkedin.byStatus.requested || 0, pending7: A.linkedin.pending7 },
+    due: A.followUps.due,
+    weeks: A.weeks.map((w) => ({ start: w.start, dials: w.dials, connects: w.connects, meetings: w.meetings })),
+    jobs: { sent: A.jobs.sent, replies: A.jobs.replies, screens: A.jobs.screens, interviews: A.jobs.interviews, finals: A.jobs.finals, offers: A.jobs.offers },
+    lists: A.segments.list.slice(0, 8),
+    gaps: A.gaps,
+  };
+}
+const pipelineLine = (R) =>
+  `${R.outreach.contacts} contacts — worked ${R.outreach.worked} → reached ${R.outreach.reached} → real interest ${R.outreach.interest} → meetings ${R.outreach.meeting} → ongoing ${R.outreach.ongoing} · ${R.calls.dials} dials, ${pctOf(R.calls.connects, R.calls.dials)} connected${R.jobs.sent ? ` · applications: ${R.jobs.sent} sent → ${R.jobs.replies} replies → ${R.jobs.interviews} interviews → ${R.jobs.offers} offers` : ""}`;
+function pipelineMessage(A) {
+  const report = pipelineSnapshot(A);
+  return { role: "assistant", kind: "pipeline", report, at: Date.now(), text: `📊 Pipeline numbers shown (${report.scope}): ${pipelineLine(report)}` };
+}
+const PIPELINE_HEAD = { fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, margin: "14px 0 6px" };
+function PipelineCard({ m, h }) {
+  const [allGaps, setAllGaps] = useState(false);
+  const R = m.report;
+  if (!R?.outreach) return null;
+  const O = R.outreach;
+  const when = (() => {
+    try {
+      return new Date(R.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+    } catch (e) {
+      return "";
+    }
+  })();
+  const steps = [
+    ["Worked", O.worked, O.contacts, "of contacts"],
+    ["Reached", O.reached, O.worked, "of worked"],
+    ["Real interest", O.interest, O.reached, "of reached"],
+    ["Meeting booked", O.meeting, O.interest, "of real interest"],
+    ["Ongoing", O.ongoing, O.meeting, "of meetings"],
+  ];
+  const top = Math.max(1, O.contacts);
+  const J = R.jobs;
+  const W = R.weeks.slice().reverse();
+  const maxW = Math.max(1, ...W.map((w) => w.dials));
+  const gaps = allGaps ? R.gaps : R.gaps.slice(0, 6);
+  /* a scoped card's gaps are that part of the CRM's gaps */
+  const show = (g) => h.showFind(R.criteria ? { ...R.criteria, ...g.criteria } : g.criteria, g.label);
+  const row = { display: "flex", alignItems: "baseline", gap: 6, fontSize: 12, lineHeight: 1.45, marginBottom: 3 };
+  return (
+    <div data-pipeline-card style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        <span>📊 PIPELINE · {String(R.scope || "").toUpperCase()}</span>
+        <span style={{ flexShrink: 0 }}>{when}</span>
+      </div>
+
+      <div style={PIPELINE_HEAD}>
+        OUTREACH · {O.contacts} {O.contacts === 1 ? "CONTACT" : "CONTACTS"} AT {R.accounts.total} {R.accounts.total === 1 ? "ACCOUNT" : "ACCOUNTS"}
+      </div>
+      {steps.map(([label, n, of, ofWord]) => (
+        <div key={label} data-pipeline-step={label} title={of ? `${n} of ${of} — ${pctOf(n, of)} ${ofWord}` : undefined} style={{ display: "grid", gridTemplateColumns: "98px minmax(0, 1fr) 76px", alignItems: "center", gap: 8, fontSize: 12, marginBottom: 5 }}>
+          <span>{label}</span>
+          <div style={{ height: 8, background: C.panelEdge, borderRadius: 4, overflow: "hidden" }}>
+            <div style={{ width: `${n ? Math.max(1.5, (100 * n) / top) : 0}%`, height: "100%", background: C.green, borderRadius: 4 }} />
+          </div>
+          <span style={{ fontFamily: mono, fontSize: 11, textAlign: "right" }}>
+            {n}
+            {of ? <span style={{ color: C.muted }}> · {pctOf(n, of)}</span> : null}
+          </span>
+        </div>
+      ))}
+      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 2 }}>
+        % of the step above · now: {Object.entries(O.byStatus)
+          .filter(([, v]) => v)
+          .map(([k, v]) => `${k} ${v}`)
+          .join(" · ")}
+      </div>
+
+      <div style={PIPELINE_HEAD}>CHANNELS</div>
+      <div style={row}>
+        <span style={{ width: 18 }}>☎</span>
+        <span>
+          <b>{pctOf(R.calls.connects, R.calls.dials)}</b> connect · {R.calls.dials} dials · last 30 days {R.calls.w30.dials} ({pctOf(R.calls.w30.connects, R.calls.w30.dials)}), the 30 before {R.calls.p30.dials} ({pctOf(R.calls.p30.connects, R.calls.p30.dials)})
+        </span>
+      </div>
+      <div style={row}>
+        <span style={{ width: 18 }}>✉</span>
+        <span>
+          {R.email.sent} emails ({R.email.sent30} in 30 days){R.email.asked ? ` · ${R.email.waiting} of ${R.email.asked} who asked for one still waiting` : ""}
+        </span>
+      </div>
+      <div style={row}>
+        <span style={{ width: 18, fontFamily: mono, fontSize: 10, fontWeight: 800 }}>in</span>
+        <span>
+          <b>{pctOf(R.linkedin.connected, R.linkedin.decided)}</b> accepted · {R.linkedin.pending} pending{R.linkedin.pending7 ? ` (${R.linkedin.pending7} for 7+ days)` : ""}
+        </span>
+      </div>
+      <div style={row}>
+        <span style={{ width: 18 }}>⚑</span>
+        <span>{R.due} follow-ups due</span>
+      </div>
+
+      <div style={PIPELINE_HEAD}>DIALS · LAST 8 WEEKS</div>
+      <div data-pipeline-weeks style={{ display: "flex", alignItems: "flex-end", gap: 4, height: 38 }}>
+        {W.map((w) => (
+          <div key={w.start} title={`Week of ${w.start}: ${w.dials} dials, ${w.connects} connected, ${w.meetings} meetings`} style={{ flex: 1, height: `${w.dials ? Math.max(8, (100 * w.dials) / maxW) : 3}%`, background: w.dials ? "rgba(74,222,128,0.3)" : C.panelEdge, borderRadius: 3, position: "relative", overflow: "hidden" }}>
+            <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: `${w.dials ? Math.min(100, (100 * w.connects) / w.dials) : 0}%`, background: C.green }} />
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: C.muted, marginTop: 3 }}>
+        <span>{W[0] ? `wk of ${W[0].start.slice(5)}` : ""}</span>
+        <span>solid = connected</span>
+        <span>this week</span>
+      </div>
+
+      {J.sent > 0 && (
+        <>
+          <div style={PIPELINE_HEAD}>APPLICATIONS</div>
+          {/* each step keeps its words together; the steps wrap on a phone */}
+          <div data-pipeline-jobs style={{ display: "flex", flexWrap: "wrap", columnGap: 5, rowGap: 2, fontSize: 12, lineHeight: 1.6 }}>
+            {[
+              ["Sent", J.sent],
+              ["Replied", J.replies],
+              ["Screening", J.screens],
+              ["Interview", J.interviews],
+              ["Final round", J.finals],
+              ["Offer", J.offers],
+            ].map(([k, v], i, all) => (
+              <span key={k} style={{ whiteSpace: "nowrap" }}>
+                {k} <b style={{ fontFamily: mono }}>{v}</b>
+                {i > 0 && all[i - 1][1] ? <span style={{ color: C.muted }}> ({pctOf(v, all[i - 1][1])})</span> : null}
+                {i < all.length - 1 ? <span style={{ color: C.muted }}> →</span> : null}
+              </span>
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* not on a card for one list, where the other rows would only be the
+          accounts it shares with other lists */}
+      {R.lists.length > 1 && !arr(R.criteria?.lists).length && (
+        <>
+          <div style={PIPELINE_HEAD}>BY LIST · WORKED · CONNECT · MEETINGS</div>
+          {R.lists.map((l) => (
+            <div key={l.key} data-pipeline-list={l.key} style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 44px 44px 30px", gap: 6, fontSize: 12, marginBottom: 3, alignItems: "baseline" }}>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={`${l.key}: ${l.contacts} contacts at ${l.accounts} accounts, ${l.dials} dials`}>
+                {l.key}
+              </span>
+              <span style={{ fontFamily: mono, fontSize: 11, textAlign: "right" }}>{pctOf(l.worked, l.contacts)}</span>
+              <span style={{ fontFamily: mono, fontSize: 11, textAlign: "right" }}>{pctOf(l.connects, l.dials)}</span>
+              <span style={{ fontFamily: mono, fontSize: 11, textAlign: "right" }}>{l.meetings}</span>
+            </div>
+          ))}
+        </>
+      )}
+
+      {R.gaps.length > 0 && (
+        <>
+          <div style={PIPELINE_HEAD}>WHAT&apos;S MISSING</div>
+          {gaps.map((g) => (
+            <div key={g.key} data-pipeline-gap={g.key} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, lineHeight: 1.4, marginBottom: 6 }}>
+              <span style={{ fontFamily: mono, fontWeight: 800, color: g.tone === "warn" ? C.amber : C.muted, minWidth: 32, textAlign: "right", flexShrink: 0 }}>{g.n}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>{g.label}</span>
+              <button type="button" onClick={() => show(g)} style={{ ...AGENT_SMALL_BTN, padding: "3px 9px", fontSize: 11, flexShrink: 0 }}>
+                Show
+              </button>
+            </div>
+          ))}
+          {R.gaps.length > 6 && (
+            <button type="button" onClick={() => setAllGaps((x) => !x)} style={{ ...AGENT_SMALL_BTN, padding: "3px 9px", fontSize: 11 }}>
+              {allGaps ? "Fewer" : `${R.gaps.length - 6} more`}
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ---- the nurture card ----
+   Who's going quiet or gone cold, whose plan has run out, whose cadence never
+   reached them, whose touches are due. The counts are as they were when it
+   was made (the time is on it), like the pipeline card; the people under each
+   group show where they stand now — so once a plan is applied, the row says
+   so — and each group's Show lists who's in it now. */
+function nurtureSnapshot(A) {
+  const N = A.nurture;
+  return {
+    v: 1,
+    at: A.at,
+    scope: A.scope,
+    criteria: A.criteria,
+    inNurture: N.inNurture,
+    running: N.running,
+    finished: N.finished,
+    none: N.none,
+    byPlan: N.byPlan,
+    quiet: N.quiet,
+    cold: N.cold,
+    everNurtured: N.everNurtured,
+    cycles: N.cycles,
+    revived: N.revived,
+    cadence: N.cadence,
+    groups: N.groups.filter((g) => g.n > 0),
+  };
+}
+const nurtureLine = (R) => `in nurture ${R.inNurture} (plan running ${R.running}, finished ${R.finished}, no plan ${R.none}) · going quiet ${R.quiet} · gone cold ${R.cold} · cadences running ${R.cadence.active}, ran out without reaching them ${R.cadence.finished}`;
+function nurtureMessage(A) {
+  const nurture = nurtureSnapshot(A);
+  return { role: "assistant", kind: "nurture", nurture, at: Date.now(), text: `🌱 Nurture picture shown (${nurture.scope}): ${nurtureLine(nurture)}` };
+}
+function NurtureCard({ m, state, h }) {
+  const [open, setOpen] = useState({});
+  const R = m.nurture;
+  if (!R?.groups) return null;
+  const when = (() => {
+    try {
+      return new Date(R.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+    } catch (e) {
+      return "";
+    }
+  })();
+  /* a scoped card's groups are that part of the CRM's groups */
+  const show = (g) => h.showFind(R.criteria ? { ...R.criteria, ...g.criteria } : g.criteria, g.label);
+  const plans = Object.entries(R.byPlan || {}).filter(([, v]) => v);
+  const tiles = [
+    ["In nurture", R.inNurture, `running ${R.running} · finished ${R.finished} · no plan ${R.none}`, C.amber],
+    ["Going quiet", R.quiet, "60–89 days, nothing running", R.quiet ? C.amber : C.muted],
+    ["Gone cold", R.cold, "90+ days, nothing running", R.cold ? C.red : C.muted],
+    ["Cadences", R.cadence.active, `running${R.cadence.due ? ` (${R.cadence.due} due)` : ""} · ${R.cadence.finished} ran out`, C.blue],
+  ];
+  return (
+    <div data-nurture-card style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        <span>🌱 NURTURE &amp; CADENCES · {String(R.scope || "").toUpperCase()}</span>
+        <span style={{ flexShrink: 0 }}>{when}</span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6, marginTop: 10 }}>
+        {tiles.map(([label, n, sub, col]) => (
+          <div key={label} data-nurture-tile={label} style={{ border: `1px solid ${C.panelEdge}`, borderRadius: 9, padding: "7px 9px", minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
+              <span style={{ fontFamily: mono, fontSize: 17, fontWeight: 800, color: col }}>{n}</span>
+              <span style={{ fontSize: 11.5, fontWeight: 700, color: C.ink }}>{label}</span>
+            </div>
+            <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.35 }}>{sub}</div>
+          </div>
+        ))}
+      </div>
+      {(plans.length > 0 || R.everNurtured > 0) && (
+        <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 7 }}>
+          {plans.length > 0 && <div>On a plan: {plans.map(([k, v]) => `${nurtureTrack(k)?.label.replace(" nurture", "") || k} ${v}`).join(" · ")}</div>}
+          {R.everNurtured > 0 && (
+            <div>
+              Ever nurtured {R.everNurtured} ({R.cycles.one} once · {R.cycles.two} twice · {R.cycles.more} 3+ times) — {R.revived} replied or moved on since ({pctOf(R.revived, R.everNurtured)})
+            </div>
+          )}
+        </div>
+      )}
+
+      <div style={PIPELINE_HEAD}>WHO NEEDS WHAT</div>
+      {!R.groups.length && <div style={{ fontSize: 12, color: C.muted }}>Nobody is going quiet, gone cold or waiting on a plan.</div>}
+      {R.groups.map((g) => {
+        const ids = (g.ids || []).filter((id) => locateRecord(state, id));
+        const shown = open[g.key] ? ids : ids.slice(0, 3);
+        return (
+          <div key={g.key} data-nurture-group={g.key} style={{ marginBottom: 9 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, lineHeight: 1.4 }}>
+              <span style={{ fontFamily: mono, fontWeight: 800, color: g.tone === "warn" ? C.amber : C.muted, minWidth: 28, textAlign: "right", flexShrink: 0 }}>{g.n}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>{g.label}</span>
+              <button type="button" onClick={() => show(g)} style={{ ...AGENT_SMALL_BTN, padding: "3px 9px", fontSize: 11, flexShrink: 0 }}>
+                Show
+              </button>
+            </div>
+            {shown.map((id) => {
+              const r = locateRecord(state, id);
+              if (!r || r.kind !== "contact") return null;
+              return (
+                <div key={id} data-nurture-row={id} style={{ fontSize: 11.5, lineHeight: 1.45, margin: "3px 0 0 36px", minWidth: 0 }}>
+                  <RecordLink id={id} onOpen={h.onOpenRecord}>
+                    {r.c.name || "Unnamed"}
+                  </RecordLink>
+                  <span style={{ color: C.muted }}>
+                    {" "}
+                    · {r.acc.company || "?"}
+                    {nurtureBrief(r.c) ? ` — ${nurtureBrief(r.c)}` : ""}
+                  </span>
+                </div>
+              );
+            })}
+            {ids.length > shown.length ? (
+              <button type="button" data-nurture-more={g.key} onClick={() => setOpen((o) => ({ ...o, [g.key]: true }))} style={{ background: "none", border: "none", color: C.blue, fontSize: 11, cursor: "pointer", padding: 0, margin: "2px 0 0 36px" }}>
+                +{g.n - shown.length} more
+              </button>
+            ) : (
+              g.n > shown.length && <div style={{ fontSize: 11, color: C.muted, margin: "2px 0 0 36px" }}>+{g.n - shown.length} more — Show lists them all</div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ---- projections on the Dashboard ----
+   Your own numbers, live: what one win takes from the top of the funnel,
+   the closing rate, what a month at this pace brings, and the target. Every
+   input is a what-if that updates as you type and is saved when you leave
+   the field — the assistant projects from the same saved numbers. With
+   `snapshot`, a read-only copy as it was when the assistant showed it. */
+const PROJ_SRC = { measured: { label: "measured", color: C.muted }, yours: { label: "yours", color: C.blue }, assumed: { label: "assumed", color: C.amber } };
+/* "Jun 7", or "Jun 7, 2027" when it isn't this year */
+const fmtDay = (iso) => {
+  if (!isIsoDay(iso)) return iso || "";
+  try {
+    return new Date(`${iso}T00:00:00`).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(iso.slice(0, 4) !== today().slice(0, 4) ? { year: "numeric" } : {}) });
+  } catch (e) {
+    return iso;
+  }
+};
+function ProjectionCard({ st, kind, onSave, onEditProcess, isDesktop, snapshot = null }) {
+  const all = st?.settings?.projection || NO_PROJ_CFG;
+  const saved = kind === "jobs" ? all.jobs || NO_PROJ_CFG : all;
+  const [draft, setDraft] = useState(null);
+  const P = useMemo(() => {
+    if (snapshot) return snapshot;
+    if (!draft) return computeProjections(st)[kind];
+    const cfg = { ...saved, ...draft, rates: { ...(saved.rates || {}), ...(draft.rates || {}) } };
+    return kind === "jobs" ? jobProjection(st, cfg) : salesProjection(st, cfg);
+  }, [st, saved, draft, kind, snapshot]);
+  if (!P?.rows?.length) return null;
+  const live = !snapshot && !!onSave;
+  const edit = (k, v) => setDraft((d) => ({ ...(d || {}), [k]: v }));
+  const editRate = (sid, v) => setDraft((d) => ({ ...(d || {}), rates: { ...((d && d.rates) || {}), [sid]: v } }));
+  const commit = () => {
+    if (!draft) return;
+    onSave(kind, draft);
+    setDraft(null);
+  };
+  const enter = (e) => {
+    if (e.key === "Enter") e.currentTarget.blur();
+  };
+  const val = (k) => (draft && k in draft ? draft[k] : saved[k] ?? "");
+  const rateVal = (sid) => (draft?.rates && sid in draft.rates ? draft.rates[sid] : saved.rates?.[sid] ?? "");
+  const rows = P.rows;
+  const last = rows[rows.length - 1];
+  const first = rows[0].name.toLowerCase();
+  const noun = finalNoun(last.name);
+  const T = P.target;
+  const pct1 = (r) => String(Math.round(r * 1000) / 10);
+  const fs = isDesktop ? 14 : 16;
+  const box = { ...inputStyle, fontSize: fs, padding: "5px 7px", borderRadius: 8 };
+  const head = { fontFamily: mono, fontSize: 9, letterSpacing: "0.1em", color: C.muted };
+  const grid = { display: "grid", gridTemplateColumns: "minmax(0, 1fr) 42px 66px 50px 50px", columnGap: 6, alignItems: "center" };
+  const when = snapshot?.at
+    ? (() => {
+        try {
+          return new Date(snapshot.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+        } catch (e) {
+          return "";
+        }
+      })()
+    : "";
+  const booked = rows[P.closingFrom];
+  const tiles = [
+    { k: "per", big: fmtNeed(P.overall), label: `${first} per ${noun}`, sub: `everything converting at the rates below`, color: C.amber },
+    { k: "book", big: fmtNeed(booked.perMonth), label: `${booked.name.toLowerCase()} a month`, sub: `projected at ${fmtNeed(P.pace)} ${first} a week`, color: C.ink },
+    { k: "close", big: fmtRate(P.closingRate), label: kind === "jobs" ? "offer rate" : "closing rate", sub: `${booked.name} → ${last.name}`, color: C.ink },
+    { k: "month", big: fmtNeed(P.finalPerMonth), label: `${noun}s a month`, sub: `at ${fmtNeed(P.pace)} ${first} a week`, color: P.finalPerMonth >= 1 ? C.green : C.ink },
+  ];
+  /* the target, said in whichever way fits: covered, a weekly number to hit
+     by a date, or when the next one comes at this pace */
+  const goal =
+    T.remaining <= 0
+      ? { big: "✓", label: `covered by what's in play`, sub: `about ${fmtNeed(T.expected)} ${noun}${fmtNeed(T.expected) === "1" ? "" : "s"} expected from it for a target of ${T.n}`, color: C.green }
+      : T.by && T.weeksLeft <= 0
+      ? { big: "!", label: `${fmtDay(T.by)} has passed`, sub: "set a new date for the target, or clear it", color: C.amber }
+      : T.by && T.weeksLeft > 0
+      ? { big: fmtNeed(T.requiredPace), label: `${first} a week needed for ${T.n} by ${fmtDay(T.by)}`, sub: T.onPace ? `you're at ${fmtNeed(P.pace)} — on pace` : `you're at ${fmtNeed(P.pace)} — ${fmtNeed(T.requiredPace - P.pace)} a week short`, color: T.onPace ? C.green : C.red }
+      : { big: Number.isFinite(T.weeks) && T.eta ? fmtDay(T.eta) : "—", label: T.n === 1 ? `your next ${noun} at this pace` : `${T.n} ${noun}s at this pace`, sub: `${fmtNeed(T.neededFirst)} more ${first}${Number.isFinite(T.weeks) ? `, ${fmtWeeks(T.weeks)}` : P.pace > 0 ? "" : " — set a pace to see when"}`, color: C.ink };
+  const inPlay = rows.filter((r) => r.open);
+  return (
+    <div data-proj-card={kind} style={{ whiteSpace: "normal" }}>
+      {snapshot && (
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, ...head, marginBottom: 8 }}>
+          <span>📈 {kind === "jobs" ? "JOB APPLICATION PROJECTION" : "CLIENT PROJECTION"}</span>
+          <span style={{ flexShrink: 0 }}>{when}</span>
+        </div>
+      )}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6 }}>
+        {tiles.map((x) => (
+          <div key={x.k} data-proj-tile={x.k} style={{ border: `1px solid ${C.panelEdge}`, borderRadius: 9, padding: "7px 9px", minWidth: 0 }}>
+            <div style={{ fontFamily: mono, fontSize: 19, fontWeight: 800, color: x.color, lineHeight: 1.15 }}>{x.big}</div>
+            <div style={{ fontSize: 11.5, fontWeight: 700, color: C.ink, lineHeight: 1.3 }}>{x.label}</div>
+            <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.35 }}>{x.sub}</div>
+          </div>
+        ))}
+        <div data-proj-tile="target" style={{ gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: 10, border: `1px solid ${goal.color === C.ink ? C.panelEdge : goal.color}`, borderRadius: 9, padding: "7px 10px", minWidth: 0 }}>
+          <div style={{ fontFamily: mono, fontSize: 19, fontWeight: 800, color: goal.color, lineHeight: 1.15, flexShrink: 0 }}>{goal.big}</div>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 11.5, fontWeight: 700, color: C.ink, lineHeight: 1.3 }}>{goal.label}</div>
+            <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.35 }}>{goal.sub}</div>
+          </div>
+        </div>
+      </div>
+
+      {live && (
+        <div data-proj-inputs style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 10px", marginTop: 10, fontSize: 12, color: C.muted }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            Target
+            <input aria-label={`Target ${noun}s`} inputMode="decimal" value={val("target")} placeholder="1" onChange={(e) => edit("target", e.target.value)} onBlur={commit} onKeyDown={enter} style={{ ...box, width: 48 }} />
+            {noun}
+            {String(val("target") || 1) === "1" ? "" : "s"}
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            by
+            <input aria-label="Target date" type="date" value={val("by")} onChange={(e) => edit("by", e.target.value)} onBlur={commit} style={{ ...box, width: "auto", colorScheme: "dark" }} />
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            Pace
+            <input aria-label={`Pace, ${first} a week`} inputMode="decimal" value={val("pace")} placeholder={P.measuredPace != null ? fmtNeed(P.measuredPace) : "0"} onChange={(e) => edit("pace", e.target.value)} onBlur={commit} onKeyDown={enter} style={{ ...box, width: 60 }} />
+            {first} a week{P.paceSrc === "measured" && val("pace") === "" ? " (last 28 days)" : ""}
+          </label>
+        </div>
+      )}
+
+      <div data-proj-stages style={{ marginTop: 12 }}>
+        <div style={{ ...grid, ...head, marginBottom: 4 }}>
+          <span>STAGE</span>
+          <span style={{ textAlign: "right" }}>SO FAR</span>
+          <span style={{ textAlign: "right" }}>RATE</span>
+          <span style={{ textAlign: "right" }}>PER {noun.toUpperCase()}</span>
+          <span style={{ textAlign: "right" }}>A MONTH</span>
+        </div>
+        {rows.map((r, k) => (
+          <div key={r.sid} data-proj-stage={r.sid} style={{ ...grid, padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
+            <span style={{ minWidth: 0 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 700, color: C.ink }}>{r.name}</span>
+              <span style={{ display: "block", fontSize: 10.5, color: C.muted, lineHeight: 1.3 }}>{r.how || stageHow(r)}</span>
+            </span>
+            <span style={{ fontFamily: mono, fontSize: 12, textAlign: "right" }}>{r.n}</span>
+            <span style={{ textAlign: "right", minWidth: 0 }}>
+              {k === 0 ? null : live ? (
+                <input
+                  aria-label={`${r.name} rate, percent`}
+                  data-proj-rate={r.sid}
+                  inputMode="decimal"
+                  value={rateVal(r.sid)}
+                  placeholder={pct1(r.rate)}
+                  onChange={(e) => editRate(r.sid, e.target.value)}
+                  onBlur={commit}
+                  onKeyDown={enter}
+                  title={r.prevN > 0 ? `${r.n} of ${r.prevN} (${fmtRate(r.measured)}) so far — type a rate to see your own projection` : "No data yet — type a rate to see your own projection"}
+                  style={{ ...box, width: "100%", textAlign: "right", color: r.src === "assumed" ? C.amber : C.ink }}
+                />
+              ) : (
+                <span style={{ fontFamily: mono, fontSize: 12 }}>{fmtRate(r.rate)}</span>
+              )}
+              {k > 0 && (
+                <span data-proj-src={r.src} style={{ display: "block", fontSize: 9.5, color: r.over ? C.red : PROJ_SRC[r.src].color, lineHeight: 1.3 }} title={r.over ? "More here than in the stage before — check how the two are counted" : r.small ? "A small sample so far" : undefined}>
+                  {r.over ? "check" : PROJ_SRC[r.src].label}
+                  {r.small ? "*" : ""}
+                </span>
+              )}
+            </span>
+            <span style={{ fontFamily: mono, fontSize: 12, textAlign: "right" }}>{fmtNeed(r.per)}</span>
+            <span style={{ fontFamily: mono, fontSize: 12, textAlign: "right", color: C.muted }}>{fmtNeed(r.perMonth)}</span>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.55, marginTop: 8 }}>
+        {inPlay.length > 0 && (
+          <div data-proj-inplay>
+            In play: {inPlay.map((r) => `${r.open} at ${r.name.toLowerCase()}`).join(", ")} → about {fmtNeed(T.expected)} {noun}
+            {fmtNeed(T.expected) === "1" ? "" : "s"} expected.
+          </div>
+        )}
+        {T.remaining > 0 && T.by && (
+          <div data-proj-target>
+            For {T.n} {noun}
+            {T.n === 1 ? "" : "s"}
+            {T.by ? ` by ${fmtDay(T.by)}` : ""}: {fmtNeed(T.neededFirst)} more {first}
+            {T.by && T.weeksLeft > 0 ? ` — ${fmtNeed(T.requiredPace)} a week` : T.by ? " — that date has passed" : ""}
+            {Number.isFinite(T.weeks) ? `; at your pace, ${fmtWeeks(T.weeks)} (about ${fmtDay(T.eta)})` : P.pace > 0 ? "" : `; set a pace to see when`}.
+          </div>
+        )}
+        {rows.some((r) => r.src === "measured" && r.small) && (
+          <div data-proj-small>
+            Small samples so far: {rows.filter((r) => r.src === "measured" && r.small).map((r) => `${r.name} (${r.n} of ${r.prevN})`).join(", ")} — {live ? "log the past ones, or type your own rate, for a truer number" : "treat those as rough"}.
+          </div>
+        )}
+        {P.assumed.length > 0 && (
+          <div style={{ color: C.amber }}>
+            No data yet for {P.assumed.join(", ")} — {P.assumed.length === 1 ? "it uses" : "those use"} an assumed rate{live ? " until you log some, or type your own" : ""}.
+          </div>
+        )}
+        <div>
+          {live ? "Rates in grey are measured from your CRM; type over any of them for a what-if. " : ""}
+          {kind === "jobs" ? "Doesn't include how long hiring takes." : "Doesn't include how long a deal takes to close."}
+        </div>
+      </div>
+
+      {live && (onEditProcess || projHasOverrides(saved)) && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+          {onEditProcess && (
+            <button type="button" data-proj-edit onClick={onEditProcess} style={{ ...AGENT_SMALL_BTN, color: C.amber, borderColor: C.amber }}>
+              ✎ Map your sales process
+            </button>
+          )}
+          {projHasOverrides(saved) && (
+            <button type="button" data-proj-reset onClick={() => onSave(kind, { reset: true })} style={AGENT_SMALL_BTN}>
+              ↺ Back to measured
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* the projection in the chat: a snapshot as it was when shown — the
+   Dashboard has the live one */
+function projectionMessage(PR, show = "both") {
+  const s = PR.sales;
+  const snap = JSON.parse(JSON.stringify({ at: new Date().toISOString(), show, sales: s, jobs: PR.jobs }));
+  return {
+    role: "assistant",
+    kind: "projection",
+    projection: snap,
+    at: Date.now(),
+    text: `📈 Projection shown: ${fmtNeed(s.overall)} ${s.rows[0].name.toLowerCase()} per ${finalNoun(s.final)}, closing rate ${fmtRate(s.closingRate)}, ${fmtNeed(s.finalPerMonth)} ${finalNoun(s.final)}${fmtNeed(s.finalPerMonth) === "1" ? "" : "s"} a month at ${fmtNeed(s.pace)} a week${show !== "clients" ? ` · job applications: ${fmtNeed(PR.jobs.overall)} per offer` : ""}`,
+  };
+}
+function ProjectionReport({ m }) {
+  const R = m.projection;
+  const parts = [R.show !== "jobs" && ["sales", R.sales], R.show !== "clients" && ["jobs", R.jobs]].filter(Boolean);
+  return (
+    <div data-proj-report>
+      {parts.map(([kind, P], i) => (
+        <div key={kind} style={{ marginTop: i ? 14 : 0, paddingTop: i ? 12 : 0, borderTop: i ? `1px solid ${C.panelEdge}` : "none" }}>
+          <ProjectionCard kind={kind} snapshot={{ ...P, at: R.at }} />
+        </div>
+      ))}
+    </div>
+  );
+}
+/* ---- mapping the sales process ----
+   Each stage says how Flight Deck counts it, so the rate between two stages
+   is the real one. Start from a preset or build your own — two stages or
+   ten — and every stage shows what it counts right now, as you edit. */
+const projStageProblem = (s) =>
+  !String(s.name || "").trim()
+    ? "give it a name"
+    : s.measure === "tag" && !normTag(String(s.tag || "").replace(/^#/, ""))
+    ? "type the tag it counts"
+    : s.measure === "status" && !arr(s.statuses).length
+    ? "pick at least one status"
+    : s.measure === "callStage" && !callStage(s.stage)
+    ? "pick how far the call got"
+    : s.measure === "sent" && !sentKind(s.sent)
+    ? "pick what was sent"
+    : "";
+const MEASURE_DEFAULTS = { tag: { tag: "" }, status: { statuses: [] }, callStage: { stage: "pitch" }, sent: { sent: "content" }, manual: { value: 0 } };
+function SalesProcessEditor({ st, stages, onSave, onClose, isDesktop }) {
+  const [list, setList] = useState(() => stages.map((s) => ({ ...s })));
+  const ctx = useMemo(() => projContext(st), [st]);
+  const upd = (i, patch) => setList((l) => l.map((s, j) => (j === i ? { ...s, ...patch } : s)));
+  const move = (i, d) =>
+    setList((l) => {
+      const j = i + d;
+      if (j < 0 || j >= l.length) return l;
+      const n = l.slice();
+      [n[i], n[j]] = [n[j], n[i]];
+      return n;
+    });
+  const problems = list.map((s) => projStageProblem(s));
+  const norm = list.map((s, i) => (problems[i] ? null : normStage({ ...s, name: String(s.name).trim() }, i)));
+  const ok = list.length >= 2 && norm.every(Boolean);
+  const box = { ...inputStyle, fontSize: isDesktop ? 14 : 16, padding: "7px 9px" };
+  const small = { ...AGENT_SMALL_BTN, padding: "4px 8px" };
+  return (
+    <div onClick={onClose} onTouchStart={(e) => e.stopPropagation()} onTouchEnd={(e) => e.stopPropagation()} style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 61, padding: isDesktop ? 16 : 0 }}>
+      <div
+        data-proc-editor
+        onClick={(e) => e.stopPropagation()}
+        style={{ width: "100%", maxWidth: 560, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: isDesktop ? 16 : 0, padding: 18, boxSizing: "border-box", maxHeight: isDesktop ? "88vh" : "100%", height: isDesktop ? "auto" : "100%", overflowY: "auto" }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 16, fontWeight: 800, color: C.ink }}>✎ Your sales process</div>
+            <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginTop: 2 }}>
+              Each stage says how Flight Deck counts it, so the rate between two stages is your real one. Two stages or ten — whatever matches how you actually sell.
+            </div>
+          </div>
+          <button onClick={onClose} aria-label="Close" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 22, cursor: "pointer", lineHeight: 1, flexShrink: 0 }}>
+            ×
+          </button>
+        </div>
+
+        <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, margin: "14px 0 6px" }}>START FROM</div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {PROJ_PRESETS.map((p) => (
+            <button key={p.key} type="button" data-proc-preset={p.key} title={p.hint} onClick={() => setList(p.stages.map((s) => ({ ...s })))} style={small}>
+              {p.label}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, margin: "16px 0 6px" }}>STAGES, TOP OF THE FUNNEL FIRST</div>
+        {list.map((s, i) => {
+          const m = projMeasure(s.measure);
+          const count = norm[i] ? stageCount(norm[i], ctx).n : null;
+          return (
+            <div key={s.sid || i} data-proc-stage={i} style={{ border: `1px solid ${problems[i] ? C.amber : C.panelEdge}`, borderRadius: 10, padding: "9px 10px", marginBottom: 8 }}>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <span style={{ fontFamily: mono, fontSize: 11, color: C.muted, width: 16, flexShrink: 0 }}>{i + 1}</span>
+                <input aria-label={`Stage ${i + 1} name`} value={s.name} placeholder="Stage name" onChange={(e) => upd(i, { name: e.target.value })} style={{ ...box, flex: 1 }} />
+                <button type="button" aria-label="Move up" disabled={i === 0} onClick={() => move(i, -1)} style={{ ...small, opacity: i === 0 ? 0.35 : 1 }}>
+                  ↑
+                </button>
+                <button type="button" aria-label="Move down" disabled={i === list.length - 1} onClick={() => move(i, 1)} style={{ ...small, opacity: i === list.length - 1 ? 0.35 : 1 }}>
+                  ↓
+                </button>
+                <button type="button" aria-label="Remove stage" disabled={list.length <= 2} onClick={() => setList((l) => l.filter((_, j) => j !== i))} style={{ ...small, color: C.red, opacity: list.length <= 2 ? 0.35 : 1 }}>
+                  ✕
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 7 }}>
+                <span style={{ fontSize: 11, color: C.muted }}>Counted as</span>
+                <select aria-label={`Stage ${i + 1} counted as`} value={s.measure} onChange={(e) => upd(i, { measure: e.target.value, ...(MEASURE_DEFAULTS[e.target.value] || {}) })} style={{ ...selectStyleOf(box), width: "auto", maxWidth: "100%", flex: "1 1 180px" }}>
+                  {PROJ_MEASURES.map((x) => (
+                    <option key={x.kind} value={x.kind}>
+                      {x.label}
+                    </option>
+                  ))}
+                </select>
+                {m?.param === "tag" && (
+                  <input aria-label={`Stage ${i + 1} tag`} value={s.tag || ""} placeholder="#tag" onChange={(e) => upd(i, { tag: e.target.value })} style={{ ...box, width: 120, flex: "0 1 120px" }} />
+                )}
+                {m?.param === "stage" && (
+                  <select aria-label={`Stage ${i + 1} call stage`} value={s.stage || ""} onChange={(e) => upd(i, { stage: e.target.value })} style={{ ...selectStyleOf(box), width: "auto" }}>
+                    {CALL_STAGES.filter((x) => x.key !== "nostart").map((x) => (
+                      <option key={x.key} value={x.key}>
+                        {x.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {m?.param === "sent" && (
+                  <select aria-label={`Stage ${i + 1} sent`} value={s.sent || ""} onChange={(e) => upd(i, { sent: e.target.value })} style={{ ...selectStyleOf(box), width: "auto" }}>
+                    {SENT_KINDS.map((x) => (
+                      <option key={x.key} value={x.key}>
+                        {x.icon} {x.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {m?.param === "value" && (
+                  <input aria-label={`Stage ${i + 1} number`} inputMode="numeric" value={s.value ?? ""} placeholder="0" onChange={(e) => upd(i, { value: e.target.value })} style={{ ...box, width: 80 }} />
+                )}
+              </div>
+              {m?.param === "statuses" && (
+                <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 7 }}>
+                  {PROJ_STATUSES.map((x) => {
+                    const on = arr(s.statuses).includes(x);
+                    return (
+                      <button key={x} type="button" onClick={() => upd(i, { statuses: on ? arr(s.statuses).filter((y) => y !== x) : [...arr(s.statuses), x] })} style={{ ...small, color: on ? C.amber : C.muted, borderColor: on ? C.amber : C.panelEdge }}>
+                        {on ? "✓ " : ""}
+                        {x}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", marginTop: 7, fontSize: 11, color: C.muted }}>
+                {i > 0 ? (
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    With no data yet, assume
+                    <input aria-label={`Stage ${i + 1} assumed rate`} inputMode="decimal" value={s.assumed ?? ""} placeholder={String(PROJ_ASSUMED)} onChange={(e) => upd(i, { assumed: e.target.value })} style={{ ...box, width: 54, padding: "4px 6px" }} />% of stage {i}
+                  </span>
+                ) : (
+                  <span>The top of your funnel — the pace is counted in these.</span>
+                )}
+                <span data-proc-count={i} style={{ color: problems[i] ? C.amber : C.ink, fontFamily: problems[i] ? sans : mono }}>
+                  {problems[i] || `${count} so far`}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+        {list.length < PROJ_MAX_STAGES && (
+          <button type="button" data-proc-add onClick={() => setList((l) => [...l, { sid: `s${uid()}`, name: "", measure: "tag", tag: "", assumed: 25 }])} style={{ ...small, padding: "6px 10px" }}>
+            + Add a stage
+          </button>
+        )}
+        <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 12 }}>
+          On a contact card, 📄 Proposal sent and 🏆 Won add the #{PROPOSAL_TAG} and #{CLIENT_TAG} tags — the presets count those. A stage counted by a number you enter is for anything Flight Deck can&apos;t see.
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+          <Btn ghost onClick={onClose} style={{ flex: 1 }}>
+            Cancel
+          </Btn>
+          <Btn disabled={!ok} onClick={() => ok && onSave(norm)} style={{ flex: 2 }}>
+            Save process
+          </Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* LeadOcean results in the chat: who was found, what was checked, and the
    buttons that add them. People already in Flight Deck — including the ones
    you've just added — are worked out from the live CRM, so the card always
@@ -24820,6 +28131,370 @@ function ReviewLiveCard({ m, state, busy, h, latest }) {
           )}
           <button type="button" onClick={() => h.reviewAgain(m)} style={smallBtn}>
             ↻ Review again
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+/* ---- next steps after a call run ----
+   One card per run: everyone on it, most promising first. A plan fills in
+   while it's being written, and the people still to come wait underneath,
+   a line each. Filter by priority up top; approve each plan's changes on
+   it, or every ticked change at once. */
+const NS_HEAD = { fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, margin: "11px 0 4px" };
+const nsPill = (color) => ({ fontFamily: mono, fontSize: 9, fontWeight: 800, letterSpacing: "0.08em", color, border: `1px solid ${color}`, borderRadius: 999, padding: "2px 7px", whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1.3 });
+const NS_APPLY_BTN = (on) => ({ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 12px", borderRadius: 9, border: "none", background: on ? C.amber : C.panelEdge, color: "#141a12", opacity: on ? 1 : 0.5, cursor: on ? "pointer" : "default" });
+function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, applied, onUndo, onRedo, h, state }) {
+  const pr = nsPriority(plan?.priority);
+  const color = pr ? pr.color : C.panelEdge;
+  const [open, setOpen] = useState({});
+  const [full, setFull] = useState(null);
+  const nextCh = plan?.next?.channel || "";
+  /* open until you choose: the words for a call or a meeting, the email when one's next */
+  const auto = { say: nextCh === "Phone call" || nextCh === "Meeting", obj: false, email: nextCh === "Cold email" };
+  const isOpen = (k) => (k in open ? open[k] : auto[k]);
+  const done = !!plan && !plan.partial && !live;
+  /* someone you didn't reach, or one to close out: the plan's first line until you open it */
+  const short = !p.reached || plan?.priority === "close";
+  const compact = done && (full == null ? short : !full);
+  const steps = plan ? [plan.next, ...(plan.then || [])].filter(Boolean) : [];
+  const has = !!plan && !!(plan.headline || plan.read || steps.length);
+  const rec = locateRecord(state, p.id);
+  const sel = picked || rows.map((r) => r.ok);
+  const chosen = rows.filter((r, k) => r.ok && sel[k]).length;
+  const changeRows = applied ? applied.rows : rows;
+  const bullet = { display: "flex", gap: 7, fontSize: 12, lineHeight: 1.45, color: C.ink };
+  const tog = (k, label) => (
+    <button
+      type="button"
+      data-ns-toggle={k}
+      aria-expanded={isOpen(k)}
+      onClick={() => setOpen((o) => ({ ...o, [k]: !isOpen(k) }))}
+      style={{ ...AGENT_SMALL_BTN, color: isOpen(k) ? C.ink : C.muted, borderColor: isOpen(k) ? C.muted : C.panelEdge, background: isOpen(k) ? "rgba(122,134,153,0.12)" : "transparent" }}
+    >
+      {isOpen(k) ? "▾" : "▸"} {label}
+    </button>
+  );
+  return (
+    <div data-ns-plan={p.id} data-ns-state={live ? "writing" : failed ? "failed" : done ? "done" : "waiting"} style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderLeft: `3px solid ${color}`, borderRadius: 10, padding: "9px 11px 10px", marginTop: 8, minWidth: 0 }}>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+        <div style={{ flex: 1, minWidth: 0, fontSize: 13, lineHeight: 1.35, overflowWrap: "anywhere" }}>
+          <RecordLink id={p.id} onOpen={h.onOpenRecord}>
+            {p.name}
+          </RecordLink>
+          <span style={{ color: C.muted }}> · {p.company || "?"}</span>
+        </div>
+        {pr ? (
+          <span data-ns-pri={pr.key} style={nsPill(pr.color)}>
+            {pr.icon} {pr.label.toUpperCase()}
+          </span>
+        ) : live ? (
+          <span style={nsPill(C.muted)}>…</span>
+        ) : null}
+      </div>
+      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4, marginTop: 2 }}>{p.line}</div>
+      {plan?.headline && (
+        <div data-ns-headline style={{ fontSize: 14, fontWeight: 800, color: C.ink, lineHeight: 1.35, marginTop: 7 }}>
+          {plan.headline}
+        </div>
+      )}
+      {!compact && plan?.read && (
+        <>
+          <div style={NS_HEAD}>WHERE THEY STAND</div>
+          <div data-ns-read style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.55 }}>
+            {plan.read}
+          </div>
+        </>
+      )}
+      {!compact && (plan?.signals?.length > 0 || plan?.risks?.length > 0) && (
+        <div data-ns-signals style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 7 }}>
+          {plan.signals.map((s, k) => (
+            <div key={`s${k}`} style={bullet}>
+              <span style={{ color: C.green, flexShrink: 0 }}>✓</span>
+              <span style={{ minWidth: 0 }}>{s}</span>
+            </div>
+          ))}
+          {plan.risks.map((s, k) => (
+            <div key={`r${k}`} style={bullet}>
+              <span style={{ color: C.amber, flexShrink: 0 }}>⚠</span>
+              <span style={{ minWidth: 0 }}>{s}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {steps.length > 0 && (
+        <>
+          {!compact && <div style={NS_HEAD}>NEXT STEPS</div>}
+          <div data-ns-steps style={{ marginTop: compact ? 7 : 0 }}>
+            {(compact ? steps.slice(0, 1) : steps).map((s, k) => {
+              const ch = nsChannel(s.channel);
+              return (
+                <div key={k} data-ns-step={k} style={{ display: "grid", gridTemplateColumns: "78px minmax(0, 1fr)", columnGap: 8, padding: "5px 0", borderTop: k ? `1px dashed ${C.panelEdge}` : "none" }}>
+                  <span style={{ fontFamily: mono, fontSize: 10.5, fontWeight: 800, color: k === 0 ? (pr ? color : C.ink) : C.muted, paddingTop: 2, whiteSpace: "nowrap" }}>{nsDay(s.date) || (live ? "" : "—")}</span>
+                  <span style={{ minWidth: 0, fontSize: 12.5, lineHeight: 1.45, color: C.ink, fontWeight: k === 0 ? 700 : 400 }}>
+                    {ch && (
+                      <>
+                        <span style={{ fontFamily: mono, fontSize: 9.5, fontWeight: 700, color: C.muted, border: `1px solid ${C.panelEdge}`, borderRadius: 5, padding: "0 4px", marginRight: 2, whiteSpace: "nowrap" }}>
+                          {ch.icon ? `${ch.icon} ` : ""}
+                          {ch.word.toUpperCase()}
+                        </span>{" "}
+                      </>
+                    )}
+                    {s.what}
+                    {s.time && <span style={{ display: "block", fontSize: 10.5, fontWeight: 400, color: C.muted, marginTop: 1 }}>🕐 {s.time}</span>}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+      {!compact && plan && (plan.say?.length > 0 || plan.objections?.length > 0 || plan.email) && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 9 }}>
+          {plan.say.length > 0 && tog("say", `💬 What to say · ${plan.say.length}`)}
+          {plan.objections.length > 0 && tog("obj", `🛡 Objections · ${plan.objections.length}`)}
+          {plan.email && tog("email", "✉ Email draft")}
+        </div>
+      )}
+      {!compact && plan?.say?.length > 0 && isOpen("say") && (
+        <ol data-ns-say style={{ margin: "8px 0 0", paddingLeft: 20, fontSize: 12.5, lineHeight: 1.5, color: C.ink }}>
+          {plan.say.map((s, k) => (
+            <li key={k} style={{ marginBottom: 4, paddingLeft: 2 }}>
+              {s}
+            </li>
+          ))}
+        </ol>
+      )}
+      {!compact && plan?.objections?.length > 0 && isOpen("obj") && (
+        <div data-ns-objections style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+          {plan.objections.map((o, k) => (
+            <div key={k} style={{ fontSize: 12.5, lineHeight: 1.5, borderLeft: `2px solid ${C.panelEdge}`, paddingLeft: 8 }}>
+              <div style={{ color: C.muted, fontStyle: "italic" }}>“{o.they}”</div>
+              <div style={{ color: C.ink, marginTop: 2 }}>→ {o.you}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      {!compact &&
+        plan?.email &&
+        isOpen("email") &&
+        (done ? (
+          <DraftCard key={`${plan.email.subject}|${plan.email.body.length}`} d={{ id: p.id, subject: plan.email.subject, body: plan.email.body, basedOn: "" }} state={state} onApply={(a) => h.onApply(a)} onOpen={h.onOpenRecord} style={{ background: C.panel, margin: "8px 0 0" }} />
+        ) : (
+          <div data-ns-email-live style={{ marginTop: 8, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: 9, fontSize: 12, lineHeight: 1.5, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+            {plan.email.subject && <div style={{ fontWeight: 700, marginBottom: 4 }}>{plan.email.subject}</div>}
+            {plan.email.body}
+          </div>
+        ))}
+      {live && (
+        <div data-ns-writing style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, fontSize: 11, color: C.amber }}>
+          <span aria-hidden="true">✍</span>
+          <span>{has ? "Writing…" : `Reading everything on ${String(p.name || "them").split(" ")[0]}…`}</span>
+        </div>
+      )}
+      {failed && !live && <div style={{ marginTop: 7, fontSize: 11.5, color: C.red, lineHeight: 1.45 }}>⚠ Couldn&apos;t plan this one{error ? ` — ${error}` : ""}. Carry on tries again.</div>}
+      {done && (
+        <div data-ns-changes style={{ marginTop: 10, paddingTop: 8, borderTop: `1px solid ${C.panelEdge}` }}>
+          {changeRows.length > 0 && (
+            <>
+              <div style={{ ...NS_HEAD, margin: "0 0 5px" }}>CRM CHANGES</div>
+              {changeRows.map((r, k) => (
+                <label key={k} data-ns-change={k} style={{ display: "flex", gap: 7, alignItems: "flex-start", fontSize: 12, lineHeight: 1.4, color: r.ok ? C.ink : C.muted, marginBottom: 5, cursor: r.ok && !applied ? "pointer" : "default" }}>
+                  <input type="checkbox" disabled={!r.ok || !!applied} checked={applied ? !!r.on : !!(r.ok && sel[k])} onChange={() => onPick(sel.map((v, x) => (x === k ? !v : v)))} style={{ marginTop: 1, flexShrink: 0 }} />
+                  <span style={{ textDecoration: r.ok ? "none" : "line-through", whiteSpace: "pre-line", minWidth: 0 }}>{applied ? r.text : nsChangeText(r, rec)}</span>
+                </label>
+              ))}
+            </>
+          )}
+          {!compact && !changeRows.length && <div style={{ fontSize: 11, color: C.muted, marginBottom: 5 }}>No CRM changes needed.</div>}
+          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+            {applied ? (
+              <span data-ns-applied={applied.n} style={{ fontSize: 11, color: C.green, fontWeight: 700 }}>
+                ✓ Applied {applied.n}
+              </span>
+            ) : rows.length > 0 ? (
+              <button type="button" data-ns-apply={chosen} disabled={!chosen} onClick={onApply} style={NS_APPLY_BTN(chosen > 0)}>
+                Apply {chosen} change{chosen === 1 ? "" : "s"}
+              </button>
+            ) : null}
+            {applied && onUndo && (
+              <button type="button" data-ns-undo onClick={onUndo} style={AGENT_SMALL_BTN}>
+                ↩ Undo
+              </button>
+            )}
+            <span style={{ flex: 1 }} />
+            {short && (
+              <button type="button" data-ns-more aria-expanded={!compact} onClick={() => setFull(compact)} style={{ ...AGENT_SMALL_BTN, border: "none", color: C.blue, padding: "4px 2px" }}>
+                {compact ? "▸ Full plan" : "▴ Less"}
+              </button>
+            )}
+            {onRedo && (
+              <button type="button" data-ns-redo onClick={onRedo} title="Plan this one again, from the CRM as it is now" style={AGENT_SMALL_BTN}>
+                ↻ Redo
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
+  const ns = m.ns || {};
+  const people = ns.people || [];
+  const plans = ns.plans || {};
+  const applied = ns.applied || {};
+  const running = ns.status === "running" || ns.status === "new";
+  const [filter, setFilter] = useState("");
+  const [picks, setPicks] = useState({});
+  const [last, setLast] = useState(null);
+  const [allWaiting, setAllWaiting] = useState(false);
+  const writing = new Set(ns.writing || []);
+  const failed = new Set(ns.failed || []);
+  const isDone = (id) => !!plans[id] && !plans[id].partial;
+  const done = people.filter((p) => isDone(p.id));
+  /* each plan's changes, checked against the CRM as it is now */
+  const reviews = useMemo(() => {
+    const out = {};
+    people.forEach((p) => {
+      const pl = plans[p.id];
+      if (pl && !pl.partial && !applied[p.id]) out[p.id] = reviewAgentActionsCached(state, pl.actions);
+    });
+    return out;
+  }, [state, plans, applied, people]);
+  const selOf = (id) => picks[id] || (reviews[id] || []).map((r) => r.ok);
+  const chosenOf = (id) => (reviews[id] || []).filter((r, k) => r.ok && selOf(id)[k]).map((r) => r.action);
+  const pending = done.filter((p) => !applied[p.id] && chosenOf(p.id).length);
+  const pendingN = pending.reduce((n, p) => n + chosenOf(p.id).length, 0);
+  const cardOf = (x) => x.kind === "nextsteps" && x.ns?.jobId === ns.jobId;
+  const setApplied = (fn) => h.commit(h.msgsRef.current.map((x) => (cardOf(x) ? { ...x, ns: { ...x.ns, applied: fn(x.ns.applied || {}) } } : x)));
+  const apply = (ps) => {
+    const sets = ps.map((p) => [p, chosenOf(p.id)]).filter(([, a]) => a.length);
+    const all = sets.flatMap(([, a]) => a);
+    if (!all.length) return;
+    h.onApply(all, sets.length === 1 ? `🧭 ${all.length} change${all.length === 1 ? "" : "s"} applied — ${sets[0][0].name}` : `🧭 ${all.length} changes applied for ${sets.length} people`);
+    const frozen = {};
+    sets.forEach(([p]) => {
+      const rows = reviews[p.id] || [];
+      const s = selOf(p.id);
+      const rec = locateRecord(state, p.id);
+      frozen[p.id] = { n: rows.filter((r, k) => r.ok && s[k]).length, rows: rows.map((r, k) => ({ text: nsChangeText(r, rec), ok: r.ok, on: !!(r.ok && s[k]) })) };
+    });
+    setApplied((a) => ({ ...a, ...frozen }));
+    setLast(sets.map(([p]) => p.id));
+  };
+  /* the app's undo takes the last change back; the plans it came from can be approved again */
+  const undo = () => {
+    h.onUndo();
+    const ids = last || [];
+    setApplied((a) => Object.fromEntries(Object.entries(a).filter(([k]) => !ids.includes(k))));
+    setLast(null);
+  };
+  const counts = Object.fromEntries(NS_PRIORITIES.map((pr) => [pr.key, done.filter((p) => plans[p.id].priority === pr.key).length]));
+  const shown = filter ? done.filter((p) => plans[p.id].priority === filter) : people.filter((p) => plans[p.id] || writing.has(p.id) || failed.has(p.id));
+  const waiting = filter ? [] : people.filter((p) => !plans[p.id] && !writing.has(p.id) && !failed.has(p.id));
+  const left = people.filter((p) => !isDone(p.id)).length;
+  const pct = ns.total ? Math.round((100 * done.length) / ns.total) : 0;
+  const chip = (key, label, color) => {
+    const on = filter === key;
+    return (
+      <button
+        key={key || "all"}
+        type="button"
+        data-ns-filter={key || "all"}
+        aria-pressed={on}
+        onClick={() => setFilter(on ? "" : key)}
+        style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "4px 10px", borderRadius: 999, cursor: "pointer", border: `1px solid ${on ? color : C.panelEdge}`, background: on ? "rgba(122,134,153,0.14)" : "transparent", color: key || on ? color : C.muted }}
+      >
+        {label}
+      </button>
+    );
+  };
+  return (
+    <div data-ns-card={ns.status} style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        <span style={{ minWidth: 0 }}>🧭 NEXT STEPS · {String(ns.label || "call run").toUpperCase()}</span>
+        <span data-ns-status style={{ color: running ? C.green : ns.status === "error" ? C.red : C.muted, flexShrink: 0 }}>
+          {running ? `PLANNING ${done.length} OF ${ns.total}` : ns.status === "done" ? "DONE" : "STOPPED"}
+        </span>
+      </div>
+      <div role="progressbar" aria-label="Planning progress" aria-valuemin={0} aria-valuemax={ns.total} aria-valuenow={done.length} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
+        <div style={{ width: `${pct}%`, height: "100%", background: C.green, transition: "width 0.4s" }} />
+      </div>
+      <div style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
+        {running
+          ? `A plan for each of the ${ns.total} on the run, most promising first — each one shows here as it's written.`
+          : `Everyone on the run, most promising first. Nothing changes until you press Apply.`}
+      </div>
+      {done.length > 0 && (
+        <div data-ns-filters style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {chip("", `All ${people.length}`, C.ink)}
+          {NS_PRIORITIES.filter((pr) => counts[pr.key] > 0).map((pr) => chip(pr.key, `${pr.icon} ${pr.label} ${counts[pr.key]}`, pr.color))}
+        </div>
+      )}
+      {pending.length > 1 && (
+        <div data-ns-applyall style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 9, padding: "8px 10px", border: `1px solid ${C.panelEdge}`, borderRadius: 10 }}>
+          <button type="button" data-ns-apply-all={pendingN} onClick={() => apply(pending)} style={NS_APPLY_BTN(true)}>
+            Apply all {pendingN} changes
+          </button>
+          <span style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>for {pending.length} people — only what&apos;s ticked on each plan</span>
+        </div>
+      )}
+      {shown.map((p) => (
+        <NsPlan
+          key={p.id}
+          p={p}
+          plan={plans[p.id] || null}
+          live={writing.has(p.id)}
+          failed={failed.has(p.id) && !plans[p.id]}
+          error={ns.error}
+          rows={reviews[p.id] || []}
+          picked={picks[p.id]}
+          onPick={(v) => setPicks((x) => ({ ...x, [p.id]: v }))}
+          onApply={() => apply([p])}
+          applied={applied[p.id] || null}
+          onUndo={canUndo && last?.includes(p.id) && applied[p.id] ? undo : null}
+          onRedo={!running && !busy && isDone(p.id) ? () => h.nsRedo(m, p.id) : null}
+          h={h}
+          state={state}
+        />
+      ))}
+      {filter && !shown.length && <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>None of the plans so far are {nsPriority(filter)?.label.toLowerCase()}.</div>}
+      {waiting.length > 0 && (
+        <div data-ns-waiting style={{ marginTop: 10 }}>
+          <div style={{ ...NS_HEAD, margin: "0 0 2px" }}>
+            {running ? "UP NEXT" : "NOT PLANNED YET"} · {waiting.length}
+          </div>
+          {(allWaiting ? waiting : waiting.slice(0, 4)).map((p) => (
+            <div key={p.id} data-ns-queued={p.id} style={{ display: "flex", gap: 8, padding: "6px 2px", borderTop: `1px dashed ${C.panelEdge}`, fontSize: 12, lineHeight: 1.4 }}>
+              <span style={{ color: C.muted, flexShrink: 0 }}>○</span>
+              <span style={{ minWidth: 0 }}>
+                <RecordLink id={p.id} onOpen={h.onOpenRecord}>
+                  {p.name}
+                </RecordLink>
+                <span style={{ color: C.muted }}> · {p.company || "?"}</span>
+                <span style={{ display: "block", fontSize: 11, color: C.muted }}>{p.line}</span>
+              </span>
+            </div>
+          ))}
+          {waiting.length > 4 && (
+            <button type="button" data-ns-waiting-more onClick={() => setAllWaiting(!allWaiting)} style={{ background: "none", border: "none", color: C.blue, fontSize: 11, cursor: "pointer", padding: "2px 0 0 18px" }}>
+              {allWaiting ? "Show fewer" : `+${waiting.length - 4} more`}
+            </button>
+          )}
+        </div>
+      )}
+      {ns.status === "error" && ns.error && <div style={{ fontSize: 11, color: C.red, marginTop: 8 }}>⚠ {ns.error}</div>}
+      {!running && !busy && latest && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+          {left > 0 && (
+            <Btn onClick={() => h.nsCarryOn(m)} style={{ padding: "6px 11px", fontSize: 11 }}>
+              {failed.size >= left ? `↻ Try the ${left} that didn't come back` : `▶ Carry on (${left} left)`}
+            </Btn>
+          )}
+          <button type="button" data-ns-again onClick={() => h.nsAgain(m)} style={AGENT_SMALL_BTN}>
+            ↻ Plan everyone again
           </button>
         </div>
       )}
@@ -25256,19 +28931,22 @@ function NurturePicker({ current, onPick }) {
 const nurturePlanLine = (c) => {
   const plan = nurtureTrack(c?.nurtureTrack);
   if (!(c?.status === "nurture" || appInNurture(c)) || !plan) return "";
-  const fus = c.followUps || [];
-  const done = fus.filter((f) => f.done).length;
-  const next = nextFollowUp(c);
+  /* the plan's own touches — a call-back booked since isn't one of them —
+     or, on an older plan that didn't mark its touches, the whole schedule */
+  const dated = datedFollowUps(c);
+  const steps = dated.some((x) => x.f.fromNurture) ? dated.filter((x) => x.f.fromNurture) : dated;
+  const done = steps.filter((x) => !!x.f.done).length;
+  const next = steps.filter((x) => !x.f.done && x.date).sort(byDateI)[0];
   /* an auto-assigned plan says so, so it's clear it was the sweep's call
      rather than yours — and that you can switch it */
   const auto = c.autoNurturedAt && c.autoNurturedAt === c.nurturedAt ? " · set automatically" : "";
-  return `${plan.label} · ${done}/${fus.length} touches${next ? ` · next ${next.date}` : " · plan complete"}${auto}`;
+  return `${plan.label} · ${done}/${steps.length} touches${next ? ` · next ${next.date}${next.f.channel ? ` by ${next.f.channel}` : ""}` : " · plan complete"}${auto}`;
 };
 
 /* One person, on their own. Opening a whole account to reach one contact
    buries them among colleagues — this shows just the card for the person you
    clicked, with the actions that belong to them. */
-function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture }) {
+function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark }) {
   const [pickingPlan, setPickingPlan] = useState(false);
   const c = contact || {};
   const stale = liStaleDays(c);
@@ -25471,6 +29149,36 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
           );
         })()}
 
+        {/* where the deal is: the tags your sales process counts — read from
+            the contact as it is now, so a tap shows straight away */}
+        {onMark &&
+          (() => {
+            const now = runRec?.c || c;
+            const tags = tagsOf(now).map(normTag);
+            if (!now.status && !tags.includes(PROPOSAL_TAG) && !tags.includes(CLIENT_TAG)) return null;
+            const mark = (tag, label, title) => {
+              const on = tags.includes(tag);
+              return (
+                <button
+                  type="button"
+                  data-deal-mark={tag}
+                  aria-pressed={on}
+                  onClick={() => onMark(accountId, now.id, tag)}
+                  title={on ? `${title} — tap to undo` : title}
+                  style={{ flex: 1, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "7px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${on ? C.green : C.panelEdge}`, background: on ? "rgba(74,222,128,0.1)" : "transparent", color: on ? C.green : C.muted }}
+                >
+                  {on ? "✓ " : ""}
+                  {label}
+                </button>
+              );
+            };
+            return (
+              <div data-deal-marks style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+                {mark(PROPOSAL_TAG, "📄 Proposal sent", `Tags them #${PROPOSAL_TAG} — your sales process counts it`)}
+                {mark(CLIENT_TAG, "🏆 Won", `Tags them #${CLIENT_TAG} — a signed client in your projections`)}
+              </div>
+            );
+          })()}
         {onRunToggle && runRec && (inRun || ["", "dnc"].includes(runBlock(runRec.c, runRec.acc))) && (
           <div style={{ display: "flex", marginBottom: 8 }}>
             <RunToggle contact={runRec.c} account={runRec.acc} inRun={inRun} onToggle={onRunToggle} size="lg" style={{ flex: 1 }} />
