@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, memo, useSyncExternalStore } from "react";
+import { Component, useState, useEffect, useRef, useCallback, useMemo, memo, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 
@@ -14768,8 +14768,44 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           </button>
         </div>
       )}
-      {/* always mounted so a running task survives closing the panel */}
+      {/* always mounted so a running task survives closing the panel — and
+          drawn inside its own boundary, so a conversation that can't be drawn
+          can be cleared instead of blanking the app */}
       {(
+        <Boundary
+          name="assistant"
+          resetKey={agentMsgs}
+          fallback={(err, reset) =>
+            agentOpen ? (
+              <div role="alert" data-agent-crashed style={{ position: "fixed", inset: isDesktop ? "0 0 0 auto" : 0, width: isDesktop ? 440 : "auto", background: C.bg, borderLeft: `1px solid ${C.panelEdge}`, zIndex: 58, padding: 20, boxSizing: "border-box", display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>⚠ The assistant couldn&apos;t be shown</div>
+                <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5 }}>Something in the conversation couldn&apos;t be drawn. The rest of Flight Deck is fine; clearing the conversation fixes it.</div>
+                <div style={{ fontFamily: mono, fontSize: 11, color: C.amber, overflowWrap: "anywhere" }}>{String(err?.message || err).slice(0, 300)}</div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Btn
+                    onClick={() => {
+                      setAgentMsgs([]);
+                      reset();
+                    }}
+                    style={{ padding: "8px 12px", fontSize: 12 }}
+                  >
+                    Clear the conversation
+                  </Btn>
+                  <Btn
+                    ghost
+                    onClick={() => {
+                      setAgentOpen(false);
+                      reset();
+                    }}
+                    style={{ padding: "8px 12px", fontSize: 12 }}
+                  >
+                    Close
+                  </Btn>
+                </div>
+              </div>
+            ) : null
+          }
+        >
         <AgentPanel
           open={agentOpen}
           onOpenRecord={(id) => {
@@ -14809,6 +14845,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             return n;
           }}
         />
+        </Boundary>
       )}
 
       {/* toast */}
@@ -22257,10 +22294,21 @@ function reviewAgentActions(st, actions) {
      same reply will leave it — a list created or renamed above can be filled
      below, and "hot ones, then everyone due" doesn't count anyone twice. */
   let sim = st;
-  return (actions || []).map((a) => {
-    const d = describeAgentAction(sim, a, planned);
-    if (d.ok && a.type === "create_list") planned.add(String(a.name).trim().toLowerCase());
-    if (d.ok) sim = runAgentActions(sim, [{ action: a, ok: true }]).st;
+  return (Array.isArray(actions) ? actions : []).map((a) => {
+    /* a change the model wrote in a shape the app can't read is listed as
+       one it can't make — never an error that takes the screen down (a tag
+       written as "proposal" instead of ["proposal"] once blanked the app) */
+    let d;
+    try {
+      d = describeAgentAction(sim, a, planned);
+      if (d.ok) {
+        const next = runAgentActions(sim, [{ action: a, ok: true }]).st;
+        if (a.type === "create_list") planned.add(String(a.name).trim().toLowerCase());
+        sim = next;
+      }
+    } catch (e) {
+      d = { ok: false, text: `${a?.type ? `“${String(a.type)}”` : "A change"} was written in a way the app can't read — skipped` };
+    }
     return { action: a, ...d };
   });
 }
@@ -25282,14 +25330,45 @@ function nsStep(s) {
 /* the changes a plan may propose — about this person only, whatever id it wrote */
 const NS_ACTION_TYPES = ["add_followup", "temperature", "set_status", "tag", "set_nurture", "set_cadence", "edit_cadence", "add_to_run", "remove_followups"];
 const NS_CONTACT_ONLY = ["set_nurture", "set_cadence", "edit_cadence", "add_to_run"];
+const NS_FU_CHANNELS = ["Phone call", "Cold email", "LinkedIn", "Text/SMS"];
+/* one tag or several, with or without the #, as a list */
+const nsTags = (v) =>
+  (Array.isArray(v) ? v : v == null || v === "" ? [] : [v])
+    .map((x) => (typeof x === "string" || typeof x === "number" ? String(x) : ""))
+    .map((x) => x.replace(/^#/, "").trim())
+    .filter(Boolean);
+const nsWord = (v) => (typeof v === "string" || typeof v === "number" ? String(v).trim().toLowerCase() : "");
 function nsActions(list, id, kind) {
   const seen = new Set();
   return (Array.isArray(list) ? list : [])
-    .filter((a) => a && typeof a === "object" && NS_ACTION_TYPES.includes(a.type) && (kind === "contact" || !NS_CONTACT_ONLY.includes(a.type)))
+    .filter((a) => a && typeof a === "object" && !Array.isArray(a) && NS_ACTION_TYPES.includes(a.type) && (kind === "contact" || !NS_CONTACT_ONLY.includes(a.type)))
     .map((a) => {
       if (a.type === "add_to_run") return { type: "add_to_run", contactIds: [id] };
       const { ids, criteria, contactIds, id: _given, type, ...rest } = a;
-      return { type, id, ...rest };
+      const out = { type, id, ...rest };
+      /* models write the same change more than one way — each in the shape the app reads */
+      if (type === "tag") {
+        out.add = nsTags(a.add);
+        const rm = nsTags(a.remove);
+        if (rm.length) out.remove = rm;
+        else delete out.remove;
+      }
+      if (type === "temperature") out.value = nsWord(a.value);
+      if (type === "set_status") out.status = nsWord(a.status);
+      if (type === "set_cadence") out.cadence = nsWord(a.cadence);
+      if (type === "set_nurture") {
+        out.plan = nsWord(a.plan);
+        if (out.plan !== "custom" || !Array.isArray(a.steps)) delete out.steps;
+        if (a.channels != null && !Array.isArray(a.channels) && typeof a.channels !== "string") delete out.channels;
+      }
+      if (type === "add_followup") {
+        const ch = nsChannel(typeof a.channel === "string" ? a.channel : "")?.key;
+        if (ch && NS_FU_CHANNELS.includes(ch)) out.channel = ch;
+        else if (a.channel != null && typeof a.channel !== "string") delete out.channel;
+        if (a.date != null && typeof a.date !== "string") delete out.date;
+      }
+      if (type === "edit_cadence") ["date", "window"].forEach((k) => a[k] != null && typeof a[k] !== "string" && delete out[k]);
+      return out;
     })
     .filter((a) => {
       const k = JSON.stringify(Object.keys(a).sort().map((x) => [x, a[x]]));
@@ -25417,7 +25496,8 @@ const AGENT_STORE = "fd-agent-chat";
 const readAgentChat = () => {
   try {
     const v = JSON.parse(localStorage.getItem(AGENT_STORE) || "[]");
-    return Array.isArray(v) ? v.slice(-40) : [];
+    /* anything that isn't a message (a damaged save) is dropped, not drawn */
+    return Array.isArray(v) ? v.filter((m) => m && typeof m === "object" && !Array.isArray(m)).slice(-40) : [];
   } catch (e) {
     return [];
   }
@@ -25499,6 +25579,13 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
       )}
     {msgs.map((m, i) => {
       if (i < start) return null; /* indexes stay those of the full list */
+      /* each message draws on its own, inside its own boundary: one that
+         can't be drawn says so, and the rest of the conversation — and the
+         app — carry on */
+      return (
+        <Boundary key={i} name="assistant message" resetKey={m} label="This message couldn't be shown">
+          <DrawNow
+            render={() => {
       const mine = m.role === "user";
       /* once applied, show the list as it was approved — re-checking it
          against the changed CRM would mark every line as already done */
@@ -25806,6 +25893,10 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
           </div>
         </div>
         )
+      );
+            }}
+          />
+        </Boundary>
       );
     })}
     </>
@@ -28143,6 +28234,54 @@ function ReviewLiveCard({ m, state, busy, h, latest }) {
    a line each. Filter by priority up top; approve each plan's changes on
    it, or every ticked change at once. */
 const NS_HEAD = { fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, margin: "11px 0 4px" };
+/* a plan's changes in the app's own shape, worked out once per plan */
+const NS_PLAN_ACTIONS = new WeakMap();
+function nsPlanActions(pl, p) {
+  let a = NS_PLAN_ACTIONS.get(pl);
+  if (!a) {
+    a = nsActions(pl.actions, p.id, p.kind);
+    NS_PLAN_ACTIONS.set(pl, a);
+  }
+  return a;
+}
+/* A part of the screen that fails to draw says so in its own place, and the
+   rest of the app carries on. Without this, one plan with a change written
+   in an odd shape blanked the whole page. `resetKey` changing (new content
+   to draw) tries again. */
+/* draws what `render` returns — so the work done to draw one message
+   happens inside that message's boundary */
+function DrawNow({ render }) {
+  return render();
+}
+class Boundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { err: null };
+  }
+  static getDerivedStateFromError(err) {
+    return { err };
+  }
+  componentDidCatch(err, info) {
+    try {
+      console.error(`Flight Deck: ${this.props.name || "part of the screen"} couldn't be drawn —`, err, info?.componentStack || "");
+    } catch (e) {
+      /* nothing more to do */
+    }
+  }
+  componentDidUpdate(prev) {
+    if (this.state.err && prev.resetKey !== this.props.resetKey) this.setState({ err: null });
+  }
+  render() {
+    const { err } = this.state;
+    if (!err) return this.props.children;
+    if (this.props.fallback) return this.props.fallback(err, () => this.setState({ err: null }));
+    return (
+      <div role="alert" data-boundary={this.props.name || ""} style={{ fontSize: 12, color: C.amber, lineHeight: 1.45, padding: "8px 10px", border: `1px solid ${C.amber}`, borderRadius: 10, margin: "4px 0 10px", whiteSpace: "normal", overflowWrap: "anywhere" }}>
+        ⚠ {this.props.label || "This part couldn't be shown"} — {String(err?.message || err).slice(0, 200)}
+      </div>
+    );
+  }
+}
 const nsPill = (color) => ({ fontFamily: mono, fontSize: 9, fontWeight: 800, letterSpacing: "0.08em", color, border: `1px solid ${color}`, borderRadius: 999, padding: "2px 7px", whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1.3 });
 const NS_APPLY_BTN = (on) => ({ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 12px", borderRadius: 9, border: "none", background: on ? C.amber : C.panelEdge, color: "#141a12", opacity: on ? 1 : 0.5, cursor: on ? "pointer" : "default" });
 function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, applied, onUndo, onRedo, h, state }) {
@@ -28354,12 +28493,13 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
   const failed = new Set(ns.failed || []);
   const isDone = (id) => !!plans[id] && !plans[id].partial;
   const done = people.filter((p) => isDone(p.id));
-  /* each plan's changes, checked against the CRM as it is now */
+  /* each plan's changes, checked against the CRM as it is now — read again
+     in the app's own shape, so a card saved by an older version is too */
   const reviews = useMemo(() => {
     const out = {};
     people.forEach((p) => {
       const pl = plans[p.id];
-      if (pl && !pl.partial && !applied[p.id]) out[p.id] = reviewAgentActionsCached(state, pl.actions);
+      if (pl && !pl.partial && !applied[p.id]) out[p.id] = reviewAgentActionsCached(state, nsPlanActions(pl, p));
     });
     return out;
   }, [state, plans, applied, people]);
@@ -30375,5 +30515,22 @@ function AudioExpiryModal({ sessions, onDownload, onDelete, onClose }) {
   );
 }
 
+/* the last line of defence: whatever fails to draw, the page says so and
+   offers a reload — never just a blank screen */
+function AppCrashed({ err }) {
+  return (
+    <div role="alert" data-app-crashed style={{ minHeight: "100vh", background: C.bg, color: C.ink, fontFamily: sans, padding: 24, boxSizing: "border-box" }}>
+      <div style={{ maxWidth: 520, margin: "12vh auto 0" }}>
+        <div style={{ fontSize: 18, fontWeight: 800 }}>⚠ Flight Deck couldn&apos;t draw this screen</div>
+        <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.55, marginTop: 8 }}>Reloading usually fixes it. If it keeps happening, send this line along:</div>
+        <div style={{ fontFamily: mono, fontSize: 12, color: C.amber, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "10px 12px", marginTop: 10, overflowWrap: "anywhere" }}>{String(err?.message || err).slice(0, 400)}</div>
+        <Btn onClick={() => window.location.reload()} style={{ marginTop: 14 }}>
+          Reload
+        </Btn>
+      </div>
+    </div>
+  );
+}
+
 const root = createRoot(document.getElementById("root"));
-root.render(<FlightDeck />);
+root.render(<Boundary name="Flight Deck" fallback={(err) => <AppCrashed err={err} />}><FlightDeck /></Boundary>);
