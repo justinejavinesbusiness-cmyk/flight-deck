@@ -17867,6 +17867,9 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                     {c.gotReply ? "✉ They replied" : "☐ No reply yet"}
                   </button>
 
+                  {/* 📄 Proposal sent / 🏆 Won, as on the contact card — saved with the account */}
+                  <DealMarks contact={c} onToggle={(tag) => setContact(toggleDealTag(c, tag))} style={{ marginBottom: 6 }} />
+
                   {(() => {
                     const n = nurtureState(c);
                     if (!n) return null;
@@ -30128,6 +30131,35 @@ const nurturePlanLine = (c) => {
 /* One person, on their own. Opening a whole account to reach one contact
    buries them among colleagues — this shows just the card for the person you
    clicked, with the actions that belong to them. */
+/* 📄 Proposal sent / 🏆 Won — the tags your sales process counts, with a line
+   in their history. The same pair on the contact card and on each contact in
+   an account; shown once you've reached out to them (or one's marked). */
+function DealMarks({ contact, onToggle, style }) {
+  const tags = tagsOf(contact).map(normTag);
+  if (!contact?.status && !tags.includes(PROPOSAL_TAG) && !tags.includes(CLIENT_TAG)) return null;
+  const mark = (tag, label, title) => {
+    const on = tags.includes(tag);
+    return (
+      <button
+        type="button"
+        data-deal-mark={tag}
+        aria-pressed={on}
+        onClick={() => onToggle(tag)}
+        title={on ? `${title} — tap to undo` : title}
+        style={{ flex: 1, minWidth: 0, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "7px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${on ? C.green : C.panelEdge}`, background: on ? "rgba(74,222,128,0.1)" : "transparent", color: on ? C.green : C.muted }}
+      >
+        {on ? "✓ " : ""}
+        {label}
+      </button>
+    );
+  };
+  return (
+    <div data-deal-marks style={{ display: "flex", gap: 8, ...style }}>
+      {mark(PROPOSAL_TAG, "📄 Proposal sent", `Tags them #${PROPOSAL_TAG} — your sales process counts it`)}
+      {mark(CLIENT_TAG, "🏆 Won", `Tags them #${CLIENT_TAG} — a signed client in your projections`)}
+    </div>
+  );
+}
 function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark }) {
   const [pickingPlan, setPickingPlan] = useState(false);
   const c = contact || {};
@@ -30333,34 +30365,7 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
 
         {/* where the deal is: the tags your sales process counts — read from
             the contact as it is now, so a tap shows straight away */}
-        {onMark &&
-          (() => {
-            const now = runRec?.c || c;
-            const tags = tagsOf(now).map(normTag);
-            if (!now.status && !tags.includes(PROPOSAL_TAG) && !tags.includes(CLIENT_TAG)) return null;
-            const mark = (tag, label, title) => {
-              const on = tags.includes(tag);
-              return (
-                <button
-                  type="button"
-                  data-deal-mark={tag}
-                  aria-pressed={on}
-                  onClick={() => onMark(accountId, now.id, tag)}
-                  title={on ? `${title} — tap to undo` : title}
-                  style={{ flex: 1, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "7px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${on ? C.green : C.panelEdge}`, background: on ? "rgba(74,222,128,0.1)" : "transparent", color: on ? C.green : C.muted }}
-                >
-                  {on ? "✓ " : ""}
-                  {label}
-                </button>
-              );
-            };
-            return (
-              <div data-deal-marks style={{ display: "flex", gap: 8, marginBottom: 8 }}>
-                {mark(PROPOSAL_TAG, "📄 Proposal sent", `Tags them #${PROPOSAL_TAG} — your sales process counts it`)}
-                {mark(CLIENT_TAG, "🏆 Won", `Tags them #${CLIENT_TAG} — a signed client in your projections`)}
-              </div>
-            );
-          })()}
+        {onMark && <DealMarks contact={runRec?.c || c} onToggle={(tag) => onMark(accountId, (runRec?.c || c).id, tag)} style={{ marginBottom: 8 }} />}
         {onRunToggle && runRec && (inRun || ["", "dnc"].includes(runBlock(runRec.c, runRec.acc))) && (
           <div style={{ display: "flex", marginBottom: 8 }}>
             <RunToggle contact={runRec.c} account={runRec.acc} inRun={inRun} onToggle={onRunToggle} size="lg" style={{ flex: 1 }} />
