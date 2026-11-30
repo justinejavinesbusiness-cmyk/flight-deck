@@ -15038,6 +15038,13 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             setContactCard(null);
           }}
           onMark={markDeal}
+          onGamePlan={(id) => {
+            /* written in the assistant, on its own card, from everything on their record */
+            if (agentControl.current?.busy) return flash("The assistant is still on something — stop it or let it finish, then ask again");
+            setContactCard(null);
+            setAgentOpen(true);
+            agentControl.current?.gamePlan([id]);
+          }}
         />
       )}
       {processEditor && (
@@ -21890,6 +21897,7 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
   · groups — 2–7 kinds within the idea, each starting with an emoji.
   · terms — 20–60 ways notes might put ANY part of it: related situations, shorthand (OOO, mtg, atm), misspellings, other word forms. They decide who gets read, not who fits — be generous.
   · concepts — "unavailable" adds the app's own list for being away, busy or out (meetings, events, travel, leave, sick, hospital, family, a bad time): use it for anything in that family.
+- {"type":"start_game_plan","ids":["<contact or lead id>"],"goal":"<what the user wants out of it, if they said>"}   (A GAME PLAN for the NEXT CONVERSATION with someone named: "what's my game plan for calling James?", "how do I get a meeting with Sarah — or her boss?", "how should I follow up with GCIT?", "what do I say to Tom next?". The app writes it on its own card from everything in their record: the objective (the one outcome to get), who to aim for (them, or whoever they pointed to), the conversation step by step with the ask, the objections, the voicemail, the email after, and the CRM changes to approve. Use it rather than writing the plan in "reply" — take the person's id from CRM DATA, or look them up with the query tool first; up to 8 people.)
 - {"type":"start_deal_check","ids":["<contact id>"],"stage":"discovery"|"talks"|"proposal"}   (COLD FEET — deals that got as far as a booked discovery call, talks or a proposal and haven't signed: "who got cold feet?", "which deals are still alive?", "should I keep chasing my proposals?", "is Acme still a go or should I nurture them?". The app checks each one on its own card: still a go, needs nurturing, or not pushing through — how sure, with the lines from their notes it rests on — and the plan, the message (a direct question when it isn't sure) and the CRM changes to approve. Leave "ids" out for every deal, or give the ids of the ones the user names; "stage" for one stage only. Use it rather than judging deals yourself.)
 - {"type":"start_next_steps","run":"<run id from PAST CALL RUNS>"|"latest"}   (NEXT STEPS AFTER A CALL RUN — "what should I do with everyone from today's run?", "next steps for my last run": plans each person on that run one by one, on its own card — where they stand, the next step and the ones after it with dates and channels, what to say, the objections, the email if one is due, and the CRM changes to approve. Use it rather than planning a run's people yourself.)
 - {"type":"nurture_report","scope":{ optional — same as find },"label":"short heading"}   (shows the nurture & cadence card under your reply — plans by type, who's going quiet or gone cold, plans finished with no reply, cadences that ran out, touches due — each group with a button that lists its people. Changes nothing.)
@@ -23962,13 +23970,15 @@ function parseAgentReply(raw) {
         const notesSearch = all.find((x) => x?.type === "search_notes" && (String(x.idea || "").trim() || arr(x.terms).length || arr(x.concepts).length)) || null;
         /* deals past a booked call, judged one by one, on their own card */
         const dealCheck = all.find((x) => x?.type === "start_deal_check") || null;
+        /* the next conversation with someone named: a game plan on its own card */
+        const gamePlan = all.find((x) => x?.type === "start_game_plan" && (arr(x.ids).length || String(x.id || "").trim())) || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "start_next_steps", "search_notes", "start_deal_check", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "start_next_steps", "search_notes", "start_deal_check", "start_game_plan", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}) };
+        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}) };
       }
     } catch (e) {
       /* fall through to plain text */
@@ -24021,6 +24031,7 @@ Rules:
   3. On a plan → edit_nurture to move it, change channels, add or drop a touch; end_nurture to take them off it. set_nurture starts a new cycle and replaces the plan — only when the user wants a fresh start or a different plan.
   4. Cadences → set_cadence to start, switch or stop one; edit_cadence to move the next step, skip it or start over. Someone who ran a whole cadence and was never reached usually wants a nurture plan on a written channel next, not the same cadence again.
   For a whole group use criteria ({"quietState":["cold"],"status":["outreach","replied"]} from the groups); for individuals, ids — one action per person when each gets something different. Leave anyone mid-conversation (replied, discovery call, ongoing, unless they've gone quiet) alone unless the user asks. Add {"type":"nurture_report"} when the user wants the overview — unless the card was just shown. Every change waits for the user's approval.
+- GAME PLANS — how to approach, follow up with, call, or get a meeting with a specific person (or whoever they pointed to) is a game plan: use start_game_plan with their id, rather than writing the plan in the reply. If their id isn't in CRM DATA, look them up with the query tool first.
 - COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
 - READING NOTES BY MEANING — the CRM DATA has no notes, and find's noteText only matches exact words. For anything about what was said or written — being away, busy, in a meeting, at an event, on leave, sick or in hospital, a reason, an objection, a competitor, a timing — use search_notes, and think past the user's words to what they stand for: their examples are examples. Widen it to the whole kind of situation (with "concepts":["unavailable"] for being away or busy) unless they clearly want only that one thing, and say in one line what you're looking for.
 - Keep replies tight. For lists of people, one line each: name (company) — the specific thing from their notes. If more than 25, give the count and the most relevant 25.`;
@@ -25463,8 +25474,9 @@ function nsJobFrom(m, { redo = null } = {}) {
   const plans = new Map(Object.entries(ns.plans || {}).filter(([id, pl]) => pl && !pl.partial && id !== redo));
   return {
     id: ns.jobId || uid(),
-    /* a deal check carries what it was asked to check */
-    ...(ns.mode === "deals" ? { mode: "deals", scope: ns.scope && typeof ns.scope === "object" ? ns.scope : {} } : {}),
+    /* a deal check carries what it was asked to check; a game plan, who and the question */
+    ...(ns.mode === "deals" || ns.mode === "plan" ? { mode: ns.mode, scope: ns.scope && typeof ns.scope === "object" ? ns.scope : {} } : {}),
+    ...(ns.mode === "plan" ? { ask: typeof ns.scope?.ask === "string" ? ns.scope.ask : "" } : {}),
     runId: ns.runId || "",
     runAt: ns.runAt || "",
     label: ns.label || "call run",
@@ -25500,7 +25512,8 @@ function nsText(job) {
       : `🧭 Next steps for ${who}`;
   return `${head}${lines.length ? `: ${lines.join("; ")}${n > 12 ? `; +${n - 12} more` : ""}` : "."}`;
 }
-const nsBusy = (job) => (job.mode === "deals" ? `Checking deals — ${job.plans.size} of ${job.total} done…` : `Planning next steps — ${job.plans.size} of ${job.total} done…`);
+const nsBusy = (job) =>
+  job.mode === "deals" ? `Checking deals — ${job.plans.size} of ${job.total} done…` : job.mode === "plan" ? `Writing the game plan — ${job.plans.size} of ${job.total} done…` : `Planning next steps — ${job.plans.size} of ${job.total} done…`;
 /* the card's snapshot of a job; `applied` is what's been approved on it */
 function nsMessage(job, applied = {}) {
   const plans = {};
@@ -25512,7 +25525,7 @@ function nsMessage(job, applied = {}) {
     role: "assistant",
     kind: "nextsteps",
     text: nsJobText(job),
-    ns: { v: 1, ...(job.mode === "deals" ? { mode: "deals", scope: job.scope || {} } : {}), jobId: job.id, runId: job.runId, runAt: job.runAt, label: job.label, people: job.people, plans, writing: [...job.drafts.keys()], failed: [...job.failed], status: job.status, error: job.error, total: job.total, done: job.plans.size, applied, finishedAt: job.finishedAt || null },
+    ns: { v: 1, ...(job.mode === "deals" || job.mode === "plan" ? { mode: job.mode, scope: job.scope || {} } : {}), jobId: job.id, runId: job.runId, runAt: job.runAt, label: job.label, people: job.people, plans, writing: [...job.drafts.keys()], failed: [...job.failed], status: job.status, error: job.error, total: job.total, done: job.plans.size, applied, finishedAt: job.finishedAt || null },
     at: job.startedAt,
   };
 }
@@ -25648,7 +25661,7 @@ function dcFacts(rec) {
     tries,
     last,
     quiet: last ? Math.max(0, daysSince(last)) : null,
-    next: nextFu ? { date: nextFu.date, channel: FU_TRACK_NAME(nextFu.f) } : null,
+    next: nextFu ? { date: nextFu.date, channel: nextFu.f.channel || FU_TRACK_NAME(nextFu.f) } : null,
     plan: onNurturePlan(c) ? nurtureTrack(c.nurtureTrack)?.label || "" : "",
     cadence: cadenceActive(c),
   };
@@ -25862,8 +25875,211 @@ function dcText(job) {
       : `🧊 Cold feet check — ${job.total} ${job.label}`;
   return `${head}${lines.length ? `: ${lines.join("; ")}${n > 12 ? `; +${n - 12} more` : ""}` : "."}`;
 }
+/* ============================================================
+   GAME PLAN — THE NEXT CONVERSATION WITH ONE PERSON
+
+   "How do I get James to a meeting — him, or his sales manager?" A plan for
+   the next conversation with the people asked about, on the same card as
+   next steps: the objective (the one outcome to get from it), who to aim
+   for, the conversation step by step — the opener that picks up where you
+   left off, the questions, the ask with two times, what to settle for —
+   the objections, the voicemail, the email after, what follows, and the
+   CRM changes, written from everything in their record.
+   ============================================================ */
+const GP_FLOW_MAX = 6;
+/* where they stand, worked out by the app so the plan starts from facts */
+function gpFacts(r) {
+  const contact = r?.kind === "contact";
+  const x = contact ? r.c : r?.app || {};
+  const f = dcFacts(x);
+  const cs = contact ? callStanding(x) : null;
+  return {
+    ...f,
+    calls: cs ? cs.count : 0,
+    connected: cs ? cs.connectedCount : 0,
+    best: contact && callStage(x.callStage) ? callStage(x.callStage).label : "",
+    asked: dcDay(x.emailRequested),
+    askOpen: contact ? emailRequestOpen(x) : false,
+    overdue: f.next && f.next.date < today() ? daysSince(f.next.date) : 0,
+    deal: contact ? dcStageOf(x) : "",
+  };
+}
+function gpLine(r, f) {
+  const x = r.kind === "contact" ? r.c : r.app;
+  const s = String(x.status || "");
+  const bits = [r.kind === "contact" ? contactStatusLabel(s) : s ? s : "No status"];
+  bits[0] = bits[0].charAt(0).toUpperCase() + bits[0].slice(1);
+  if (f.deal === "proposal") bits.push("📄 proposal out");
+  if (f.best) bits.push(`got to: ${f.best}`);
+  bits.push(f.heard ? `last spoke ${dcDate(f.heard)}` : f.calls ? `${f.calls} call${f.calls === 1 ? "" : "s"}, not reached yet` : "not reached yet");
+  if (f.next) bits.push(f.overdue ? `⚑ ${f.next.channel} was due ${dcDate(f.next.date)}` : `next: ${f.next.channel} ${dcDate(f.next.date)}`);
+  return bits.join(" · ");
+}
+/* the people asked about — contacts or pipeline leads, each once, up to 8 */
+function gpPeople(st, ids) {
+  const seen = new Set();
+  return (Array.isArray(ids) ? ids : ids ? [ids] : [])
+    .map((x) => String(x || "").trim())
+    .filter((id) => id && !seen.has(id) && seen.add(id))
+    .map((id) => locateRecord(st, id))
+    .filter((r) => r?.kind === "contact" || r?.kind === "lead")
+    .slice(0, 8)
+    .map((r) => {
+      const id = r.kind === "contact" ? r.c.id : r.app.id;
+      const f = gpFacts(r);
+      const w = nqWho(st, id);
+      return { id, kind: r.kind, name: w.name, company: w.company, line: gpLine(r, f), reached: !!f.heard || f.connected > 0 };
+    });
+}
+const GP_SYSTEM = `You are the sales coach inside Flight Deck, the CRM the user runs their outreach from — cold calls, email and LinkedIn — to win clients. You write the game plan for the user's NEXT conversation with ONE person: the objective, who to aim for, and the conversation itself, to move them one step down the user's funnel. Work only from what is written — never invent what was said, names, numbers, prices or meetings. Be specific and practical: real dates, the words to use. Reply with ONE JSON object only — no markdown, nothing before or after it.`;
+/* one person's request: the facts the app worked out, how to reach them,
+   who else is there, everything written — and the plan to write */
+function gpPrompt(st, p, job) {
+  const r = locateRecord(st, p.id);
+  if (!r || (r.kind !== "contact" && r.kind !== "lead")) return "";
+  const x = r.kind === "contact" ? r.c : r.app;
+  const f = gpFacts(r);
+  const id = p.id;
+  const set = st.settings || {};
+  const ago = (d) => {
+    const n = daysSince(d);
+    return `${d} (${n === 0 ? "today" : `${n} day${n === 1 ? "" : "s"} ago`})`;
+  };
+  const statuses = r.kind === "contact" ? "outreach | nurture | replied | discovery call | ongoing | closed" : "outreach | followed up | replied | screening | interview | final round | offer | rejected | bad fit";
+  return `${nsHead(st)}
+
+THE PERSON — worked out by the app from their record:
+- status: ${x.status || "not set"}${x.temperature ? ` · ${x.temperature}` : ""}${f.deal ? ` · deal stage: ${dcStage(f.deal)?.label || f.deal}` : ""}
+- calls: ${f.calls} (${f.connected} connected)${f.best ? ` · the furthest a call got: ${f.best}` : ""}
+- last spoke with them (a call that connected, a meeting, a reply): ${f.heard ? ago(f.heard) : "never"}
+- asked for an email: ${f.asked ? `${f.asked} — ${f.askOpen ? "NOT SENT YET" : "sent"}` : "no"}
+- planned next: ${f.next ? `${f.next.channel} on ${f.next.date}${f.overdue ? ` — ${f.overdue} day${f.overdue === 1 ? "" : "s"} OVERDUE` : ""}` : "nothing"}${f.plan ? ` · on a ${f.plan} plan` : ""}${f.cadence ? " · on a call cadence" : ""}${
+    job.ask
+      ? `
+THE USER ASKED: "${clip(job.ask, 400)}" — answer that.`
+      : ""
+  }
+
+${nsReach(r)}
+
+THEIR FULL RECORD:
+${prospectDetail(st, id, { touches: 25, notes: 1200 })}${nsRefText(nsRefDoc(st), "what's in their record")}
+
+WHAT I NEED: a game plan for my next conversation with them — to move them one step down my funnel (${projStages(set.projection).map((s) => s.name).join(" → ")}). Work out:
+- THE OBJECTIVE — the one outcome the next conversation should get, as concrete as it can be: "a 15-minute call booked with James and his sales manager", "the name of whoever signs off", "a yes to seeing a proposal". The next real step for where they are — not two steps ahead.
+- WHO — them, or someone they named or pointed to (a manager, a partner, whoever signs off), and how to get to that person through them. If that person's name isn't in the record, getting it is part of the plan.
+- THE CONVERSATION — the opener that picks up where you left off (never a fresh cold pitch with someone you've spoken to), the questions that move it on, the ask itself with two specific times in their time zone, and the smaller yes to settle for if it's a no.
+- WHAT COULD GET IN THE WAY — the likely objections, from the notes first, with answers.
+- IF YOU DON'T REACH THEM — the voicemail, and the email after.
+
+WRITE IT as ONE JSON object with these keys, in this order — I watch it appear as you write it:
+{"headline": "the game plan in one line, under 14 words",
+ "objective": "the one outcome to get from the next conversation — concrete, under 20 words",
+ "who": "who to aim for and why — them, or whoever they pointed to — and how to get there, under 35 words",
+ "read": "2–3 sentences: where they are and what's happened, from the record",
+ "signals": ["what's in your favour — up to 3, under 12 words each"],
+ "risks": ["what could stall it — up to 3, under 12 words each"],
+ "next": {"what": "the next conversation, under 25 words", "channel": "Phone call" | "Cold email" | "LinkedIn" | "Text/SMS" | "Meeting", "date": "YYYY-MM-DD", "time": "calls and meetings: when in THEIR day, e.g. 10:00am their time"},
+ "flow": [{"step": "a short label — Reconnect, Questions, Qualify, Pitch, The ask, If no…", "line": "what to say, as you'd say it to them"}],
+ "objections": [{"they": "what they might say", "you": "how to answer, in one or two sentences"}],
+ "voicemail": "if it goes to voicemail: under 40 words, as you'd say it — or null when the next step isn't a call",
+ "email": {"subject": "…", "body": "…"},
+ "then": [{"date": "YYYY-MM-DD", "channel": "…", "what": "under 20 words — what follows if it works, and if it doesn't"}],
+ "actions": [ … ]}
+
+RULES
+- "flow": 3–${GP_FLOW_MAX} steps in the order you'd go, each "line" in the first person, using their first name, the way you'd actually say it — the opener first; "The ask" offers two specific times in THEIR time zone; "If no" is the smaller yes to settle for.
+- "next" is the next conversation: a real date from today — today if a follow-up is overdue and it's still their working hours, else their next working day — a call inside their hours. A "Meeting" only if one is already booked.
+- "email": the email to send after the call, or if you don't reach them — or the one to send now when "next" is an email. 60–140 words, picking up from what was said, signed as me, no "I hope this finds you well", no buzzwords. null if they have no email address and none would help.
+- "then": what follows — if the objective is met (the invite, what to prepare) and if it isn't (the follow-up) — real dates after "next".
+- "actions" are the CRM changes this needs, for me to approve. Use the id "${id}" exactly, and only these:
+  {"type":"add_followup","id":"${id}","date":"YYYY-MM-DD","channel":"Phone call"|"Cold email"|"LinkedIn"|"Text/SMS"} — the next conversation, if it isn't already the follow-up pending
+  {"type":"remove_followups","id":"${id}","scope":"due"} — an overdue follow-up that the new one replaces
+  {"type":"temperature","id":"${id}","value":"cold"|"warm"|"hot"} — only if what's written changes how keen they are
+  {"type":"set_status","id":"${id}","status":"${statuses}"} — only if their status is behind what's already happened${
+    r.kind === "contact"
+      ? `
+  {"type":"add_to_run","id":"${id}"} — when the next step is a call and they're not on the call run`
+      : ""
+  }
+  Leave out anything that's already true; [] is fine.`;
+}
+/* a game plan as the model wrote it — whole, or as far as it's got: the plan
+   as next steps reads it, plus the objective, who, the conversation and the
+   voicemail. Its priority follows from when the next conversation is. */
+function gpPlan(raw, id, kind, partial = false) {
+  const j = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const base = cleanPlan({ ...j, actions: [] }, id, kind, partial);
+  const flow = (Array.isArray(j.flow) ? j.flow : [])
+    .map((s) => (typeof s === "string" ? { step: "", line: s } : s && typeof s === "object" ? { step: clip(String(s.step || s.label || ""), 30), line: clip(String(s.line || s.say || s.text || ""), 400) } : null))
+    .filter((s) => s && s.line)
+    .slice(0, GP_FLOW_MAX);
+  const vm = typeof j.voicemail === "string" ? clip(j.voicemail, 400) : "";
+  const t = today();
+  const d = base.next?.date || "";
+  const priority = d ? (d <= t ? "today" : d <= addDays(t, 7) ? "soon" : "later") : partial ? "" : "soon";
+  return {
+    ...base,
+    gameplan: true,
+    objective: clip(typeof j.objective === "string" ? j.objective : "", 200),
+    who: clip(typeof j.who === "string" ? j.who : "", 300),
+    flow,
+    voicemail: vm,
+    priority,
+    /* an overdue follow-up goes before the new one's added — never after, or it would take the new one with it */
+    actions: partial ? [] : nsActions(j.actions, id, kind).sort((a, b) => (b.type === "remove_followups") - (a.type === "remove_followups")),
+  };
+}
+/* a finished reply → its game plan, or null when it isn't one */
+function parseGpReply(raw, p) {
+  const pj = parsePartialJson(raw);
+  if (!pj?.value) return null;
+  const plan = gpPlan(pj.value, p.id, p.kind);
+  return plan.headline && plan.objective && plan.next ? plan : null;
+}
+function gpNewJob(st, { ids = [], ask = "" } = {}) {
+  const people = gpPeople(st, ids);
+  return {
+    id: uid(),
+    mode: "plan",
+    scope: { ids: people.map((p) => p.id), ask: clip(ask, 400) },
+    ask: clip(ask, 400),
+    runId: "",
+    runAt: "",
+    label: people.length === 1 ? people[0].name : `${people.length} people`,
+    people,
+    total: people.length,
+    queue: people.map((p) => p.id),
+    plans: new Map(),
+    drafts: new Map(),
+    raw: new Map(),
+    fresh: new Set(),
+    failed: [],
+    status: "new",
+    error: "",
+    startedAt: Date.now(),
+  };
+}
+function gpText(job) {
+  const n = job.plans.size;
+  const lines = job.people
+    .filter((p) => job.plans.has(p.id))
+    .map((p) => {
+      const pl = job.plans.get(p.id);
+      return `${p.name} (${p.company || "?"}) — objective: ${pl.objective}; next: ${pl.next ? `${pl.next.channel} ${pl.next.date}` : "?"}; ${pl.headline}`;
+    });
+  const head =
+    job.status === "running" || job.status === "new"
+      ? `🎯 Writing the game plan for ${job.label} — ${n} of ${job.total} done`
+      : job.status === "stopped"
+      ? `■ Game plan stopped after ${n} of ${job.total} (${job.label})`
+      : job.status === "error"
+      ? `⚠ Game plan stopped after ${n} of ${job.total} — ${job.error || "the AI provider didn't answer"}`
+      : `🎯 Game plan — ${job.label}`;
+  return `${head}${lines.length ? `: ${lines.join("; ")}` : "."}`;
+}
 /* the text a next-steps card carries for the chat, whichever kind it is */
-const nsJobText = (job) => (job.mode === "deals" ? dcText(job) : nsText(job));
+const nsJobText = (job) => (job.mode === "deals" ? dcText(job) : job.mode === "plan" ? gpText(job) : nsText(job));
 
 /* ============================================================
    SEARCHING NOTES BY MEANING
@@ -26237,8 +26453,9 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
   const setPicks = fn("setPicks");
   const msgsRef = h.msgsRef;
   /* the newest next-steps card, and the newest deal check, each keep their buttons */
-  const lastNsIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode !== "deals").lastIndexOf(true);
+  const lastNsIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode !== "deals" && x.ns?.mode !== "plan").lastIndexOf(true);
   const lastDcIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode === "deals").lastIndexOf(true);
+  const lastGpIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode === "plan").lastIndexOf(true);
   const lastNqIdx = msgs.map((x) => x.kind === "notesearch").lastIndexOf(true);
   return (
     <>
@@ -26293,7 +26510,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 REVIEWED {rv.offset + 1}–{rv.offset + (rv.size || 0)} OF {rv.poolIds.length}
               </div>
             )}
-            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.text}
+            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : m.ns?.mode === "plan" ? lastGpIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.text}
             {(m.error || m.stopped) && m.retry && i === msgs.length - 1 && (
               <div style={{ marginTop: 6 }}>
                 <button onClick={() => retry(i)} disabled={!!busy} style={{ ...smallBtn, color: C.amber, borderColor: C.amber }}>
@@ -26638,7 +26855,7 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       push(null, { role: "user", text: label || `✍ Draft emails for ${ids.length} ${ids.length === 1 ? "person" : "people"} from my call notes` });
       await setupDrafts({ ids, purpose: "followup", reference: "ask" });
     });
-  if (controlRef) controlRef.current = { stop, researchRunHours, busy: !!busy, ask: (text) => send(text), draftEmails: draftEmailsFor, nextSteps: (run) => nextStepsFor(run) };
+  if (controlRef) controlRef.current = { stop, researchRunHours, busy: !!busy, ask: (text) => send(text), draftEmails: draftEmailsFor, nextSteps: (run) => nextStepsFor(run), gamePlan: (ids) => gamePlanFor(ids) };
   /* Follows new messages and a card filling in — unless you've scrolled up
      to read something, which is left alone until you scroll back down. */
   const stickRef = useRef(true);
@@ -26915,7 +27132,7 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       if (!job.dirty) return;
       job.dirty = false;
       /* what's arrived since the last redraw, read as far as it goes */
-      const clean = job.mode === "deals" ? dcPlan : cleanPlan;
+      const clean = job.mode === "deals" ? dcPlan : job.mode === "plan" ? gpPlan : cleanPlan;
       job.fresh.forEach((id) => {
         const p = job.people.find((x) => x.id === id);
         const pj = parsePartialJson(job.raw.get(id));
@@ -26934,25 +27151,26 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
   };
   const nsOne = async (job, p, signal) => {
     const deals = job.mode === "deals";
+    const game = job.mode === "plan";
     try {
       const plan = await withRetry(
         async () => {
           job.raw.set(p.id, "");
-          job.drafts.set(p.id, { ...(deals ? dcPlan : cleanPlan)(null, p.id, p.kind, true), writing: "" });
+          job.drafts.set(p.id, { ...(deals ? dcPlan : game ? gpPlan : cleanPlan)(null, p.id, p.kind, true), writing: "" });
           nsCommit(job);
           const raw = await callAIStream({
             ...ai,
             signal,
-            system: deals ? DC_SYSTEM : NS_SYSTEM,
-            user: deals ? dcPrompt(stateRef.current, p) : nsPrompt(stateRef.current, p, job),
+            system: deals ? DC_SYSTEM : game ? GP_SYSTEM : NS_SYSTEM,
+            user: deals ? dcPrompt(stateRef.current, p) : game ? gpPrompt(stateRef.current, p, job) : nsPrompt(stateRef.current, p, job),
             onText: (text) => {
               job.raw.set(p.id, text);
               job.fresh.add(p.id);
               nsCommit(job);
             },
           });
-          const out = deals ? parseDcReply(raw, p, locateRecord(stateRef.current, p.id)) : parsePlanReply(raw, p);
-          if (!out) throw new Error(deals ? "The reply wasn't a verdict." : "The reply wasn't a plan.");
+          const out = deals ? parseDcReply(raw, p, locateRecord(stateRef.current, p.id)) : game ? parseGpReply(raw, p) : parsePlanReply(raw, p);
+          if (!out) throw new Error(deals ? "The reply wasn't a verdict." : game ? "The reply wasn't a game plan." : "The reply wasn't a plan.");
           return out;
         },
         { signal }
@@ -26984,7 +27202,9 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       push(null, {
         role: "assistant",
         text:
-          job.mode !== "deals"
+          job.mode === "plan"
+            ? "I couldn't find who that is in your CRM — name them the way they're saved, or open their card and tap 🎯 Game plan."
+            : job.mode !== "deals"
             ? "Nobody from that run is in the CRM any more — there's no one to plan."
             : (job.scope?.ids || []).length
             ? "I couldn't find them among your account contacts — the cold feet check reads contacts on your accounts."
@@ -27013,6 +27233,13 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     job.status = stopRef.current || signal?.aborted ? "stopped" : job.fatal ? "error" : untried ? "stopped" : "done";
     job.finishedAt = Date.now();
     nsCommit(job, true);
+    if (job.mode === "plan") {
+      const one = job.people.find((p) => job.plans.has(p.id));
+      if (job.status === "done") notify("done", `Game plan ready — ${job.label}${one ? `: ${job.plans.get(one.id).objective}` : ""}`);
+      else if (job.status === "stopped") notify("done", `Game plan stopped — ${job.plans.size} of ${job.total} written`);
+      else notify("error", `Game plan stopped: ${job.error} — open the assistant to carry on`);
+      return;
+    }
     if (job.mode === "deals") {
       const n = (k) => job.people.filter((p) => job.plans.get(p.id)?.verdict === k).length;
       if (job.status === "done") notify("done", `Cold feet check done — ${n("go")} still a go, ${n("nurture")} to nurture, ${n("lost")} not pushing through`);
@@ -27025,6 +27252,13 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     else if (job.status === "stopped") notify("done", `Next steps stopped — ${job.plans.size} of ${job.total} planned`);
     else notify("error", `Next steps stopped: ${job.error} — open the assistant to carry on`);
   };
+  /* 🎯 a game plan for the next conversation with the people asked about */
+  const gamePlanFor = (ids, ask = "") =>
+    guard(async () => {
+      const job = gpNewJob(stateRef.current, { ids, ask });
+      if (!ask) push(null, { role: "user", text: `🎯 Game plan for my next conversation with ${job.label}` });
+      await runNextSteps(job);
+    });
   /* 🧊 every deal past a booked call — or the ones asked about — judged one by one */
   const dealCheck = (opts = {}, ask = "") =>
     guard(async () => {
@@ -27052,6 +27286,11 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       if (m.ns?.mode === "deals") {
         push(null, { role: "user", text: "↻ Check those deals again" });
         await runNextSteps(dcNewJob(stateRef.current, m.ns.scope || {}));
+        return;
+      }
+      if (m.ns?.mode === "plan") {
+        push(null, { role: "user", text: "↻ Write that game plan again" });
+        await runNextSteps(gpNewJob(stateRef.current, { ids: arr(m.ns.scope?.ids).length ? m.ns.scope.ids : (m.ns.people || []).map((p) => p.id), ask: m.ns.scope?.ask || "" }));
         return;
       }
       const run = (stateRef.current.callRuns || []).find((r) => r.id === m.ns?.runId);
@@ -27508,7 +27747,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
-          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck) throw new Error("Empty reply.");
+          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
@@ -27589,7 +27828,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         const short = lim != null && lim > 0 && found.length < lim;
         push(null, { role: "assistant", kind: "found", criteria: fd.criteria || {}, ids: found.map((p) => p.id), text: short ? `Only ${found.length} of the ${Math.round(lim)} you asked for match — ${findSummary(fd.criteria, stateRef.current)}` : `${found.length} ${found.length === 1 ? "match" : "matches"} — ${findSummary(fd.criteria, stateRef.current)}` });
       });
-      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps && !out.notesSearch && !out.dealCheck) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
+      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps && !out.notesSearch && !out.dealCheck && !out.gamePlan) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
       /* the model asked to read the detail — run the first batch straight away */
       if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label, changes: out.review.changes === true }, next);
       if (out.segment) await runSegment(out.segment);
@@ -27607,6 +27846,14 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       if (out.notesSearch) await runNotesSearch(nqNewJob(stateRef.current, { ...out.notesSearch, question: out.notesSearch.question || history.filter((x) => x.role === "user").pop()?.text || "" }));
       /* deals past a booked call: the ones named, or the stage asked for, or all of them */
       if (out.dealCheck) await runNextSteps(dcNewJob(stateRef.current, { ids: Array.isArray(out.dealCheck.ids) ? out.dealCheck.ids : out.dealCheck.id ? [out.dealCheck.id] : [], stage: out.dealCheck.stage }));
+      /* a game plan for the people named, written to the question they asked */
+      if (out.gamePlan)
+        await runNextSteps(
+          gpNewJob(stateRef.current, {
+            ids: Array.isArray(out.gamePlan.ids) ? out.gamePlan.ids : [out.gamePlan.ids || out.gamePlan.id],
+            ask: [history.filter((x) => x.role === "user").pop()?.text || "", typeof out.gamePlan.goal === "string" ? out.gamePlan.goal : ""].filter(Boolean).join(" — "),
+          })
+        );
       if (out.leadocean) {
         /* the size the user spelled out goes with the search, exactly */
         const spec = { ...out.leadocean, asked: loAskedFrom(history) };
@@ -29115,7 +29362,7 @@ class Boundary extends Component {
 }
 const nsPill = (color) => ({ fontFamily: mono, fontSize: 9, fontWeight: 800, letterSpacing: "0.08em", color, border: `1px solid ${color}`, borderRadius: 999, padding: "2px 7px", whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1.3 });
 const NS_APPLY_BTN = (on) => ({ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 12px", borderRadius: 9, border: "none", background: on ? C.amber : C.panelEdge, color: "#141a12", opacity: on ? 1 : 0.5, cursor: on ? "pointer" : "default" });
-function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, applied, onUndo, onRedo, h, state, deals = false }) {
+function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, applied, onUndo, onRedo, h, state, deals = false, game = false }) {
   const pr = nsPriority(plan?.priority);
   /* a deal check shows its verdict where next steps show the priority */
   const vd = deals ? dcVerdict(plan?.verdict) : null;
@@ -29126,13 +29373,16 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
   const [open, setOpen] = useState({});
   const [full, setFull] = useState(null);
   const nextCh = plan?.next?.channel || "";
-  /* open until you choose: the words for a call or a meeting, the email when one's next */
-  const auto = { say: nextCh === "Phone call" || nextCh === "Meeting", obj: false, email: nextCh === "Cold email" };
+  /* open until you choose: the words for a call or a meeting, the email when one's next —
+     and in a game plan, what could get in the way */
+  const auto = { say: nextCh === "Phone call" || nextCh === "Meeting", obj: game, email: nextCh === "Cold email" };
+  /* a saved game plan is read back as written — only real steps are drawn */
+  const flow = game && Array.isArray(plan?.flow) ? plan.flow.filter((x) => x && typeof x === "object" && typeof x.line === "string" && x.line) : [];
   const isOpen = (k) => (k in open ? open[k] : auto[k]);
   const done = !!plan && !plan.partial && !live;
   /* someone you didn't reach, or one to close out: the plan's first line until
-     you open it — a deal's verdict is always shown whole, with why */
-  const short = !deals && (!p.reached || plan?.priority === "close");
+     you open it — a deal's verdict, and a game plan, are always shown whole */
+  const short = !deals && !game && (!p.reached || plan?.priority === "close");
   const compact = done && (full == null ? short : !full);
   const steps = plan ? [plan.next, ...(plan.then || [])].filter(Boolean) : [];
   const has = !!plan && !!(plan.headline || plan.read || steps.length);
@@ -29217,6 +29467,26 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           )}
         </>
       )}
+      {game && (plan?.objective || plan?.who) && (
+        <div data-gp-objective style={{ marginTop: 8, border: `1px solid ${C.amber}`, background: "rgba(245,185,66,0.07)", borderRadius: 10, padding: "8px 10px" }}>
+          {plan.objective && (
+            <>
+              <div style={{ ...NS_HEAD, marginTop: 0, color: C.amber }}>🎯 OBJECTIVE</div>
+              <div data-gp-goal style={{ fontSize: 13.5, fontWeight: 800, color: C.ink, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                {plan.objective}
+              </div>
+            </>
+          )}
+          {plan.who && (
+            <>
+              <div style={{ ...NS_HEAD, marginTop: plan.objective ? 8 : 0 }}>👤 WHO TO AIM FOR</div>
+              <div data-gp-who style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, overflowWrap: "anywhere" }}>
+                {plan.who}
+              </div>
+            </>
+          )}
+        </div>
+      )}
       {!deals && !compact && plan?.read && (
         <>
           <div style={NS_HEAD}>WHERE THEY STAND</div>
@@ -29277,11 +29547,33 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           </div>
         </>
       )}
+      {flow.length > 0 && (
+        <>
+          <div style={NS_HEAD}>🗣 THE CONVERSATION</div>
+          <ol data-gp-flow={flow.length} style={{ margin: 0, padding: 0, listStyle: "none", display: "flex", flexDirection: "column", gap: 7 }}>
+            {flow.map((x, k) => {
+              /* the ask is the step the objective rides on */
+              const ask = /\bthe ask\b/i.test(x.step || "");
+              return (
+                <li key={k} data-gp-step={k} style={{ display: "grid", gridTemplateColumns: "20px minmax(0, 1fr)", columnGap: 8 }}>
+                  <span aria-hidden="true" style={{ width: 20, height: 20, borderRadius: 10, background: ask ? "rgba(74,222,128,0.16)" : C.panel, border: `1px solid ${ask ? C.green : C.panelEdge}`, color: ask ? C.green : C.muted, fontFamily: mono, fontSize: 10, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center", boxSizing: "border-box" }}>
+                    {k + 1}
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    {x.step && <div style={{ fontFamily: mono, fontSize: 9.5, fontWeight: 800, letterSpacing: 1, color: ask ? C.green : C.muted, textTransform: "uppercase", marginBottom: 1 }}>{x.step}</div>}
+                    <div style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, overflowWrap: "anywhere" }}>{x.line}</div>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </>
+      )}
       {!compact && plan && (plan.say?.length > 0 || plan.objections?.length > 0 || plan.email) && (
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 9 }}>
           {plan.say.length > 0 && tog("say", `💬 What to say · ${plan.say.length}`)}
           {plan.objections.length > 0 && tog("obj", `🛡 Objections · ${plan.objections.length}`)}
-          {plan.email && tog("email", "✉ Email draft")}
+          {plan.email && tog("email", game && nextCh !== "Cold email" ? "✉ Email after the call" : "✉ Email draft")}
         </div>
       )}
       {!compact && plan?.say?.length > 0 && isOpen("say") && (
@@ -29303,6 +29595,14 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           ))}
         </div>
       )}
+      {game && typeof plan?.voicemail === "string" && plan.voicemail && (
+        <>
+          <div style={NS_HEAD}>📞 IF IT GOES TO VOICEMAIL</div>
+          <div data-gp-voicemail style={{ fontSize: 12.5, fontStyle: "italic", color: C.ink, lineHeight: 1.5, borderLeft: `2px solid ${C.panelEdge}`, paddingLeft: 8, overflowWrap: "anywhere" }}>
+            “{plan.voicemail}”
+          </div>
+        </>
+      )}
       {!compact &&
         plan?.email &&
         isOpen("email") &&
@@ -29320,7 +29620,7 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
           <span>{has ? "Writing…" : `Reading everything on ${String(p.name || "them").split(" ")[0]}…`}</span>
         </div>
       )}
-      {failed && !live && <div style={{ marginTop: 7, fontSize: 11.5, color: C.red, lineHeight: 1.45 }}>⚠ Couldn&apos;t {deals ? "check" : "plan"} this one{error ? ` — ${error}` : ""}. Carry on tries again.</div>}
+      {failed && !live && <div style={{ marginTop: 7, fontSize: 11.5, color: C.red, lineHeight: 1.45 }}>⚠ Couldn&apos;t {deals ? "check" : game ? "write the game plan for" : "plan"} this one{error ? ` — ${error}` : ""}. Carry on tries again.</div>}
       {done && (
         <div data-ns-changes style={{ marginTop: 10, paddingTop: 8, borderTop: `1px solid ${C.panelEdge}` }}>
           {changeRows.length > 0 && (
@@ -29357,7 +29657,7 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
               </button>
             )}
             {onRedo && (
-              <button type="button" data-ns-redo onClick={onRedo} title={deals ? "Check this one again, from the CRM as it is now" : "Plan this one again, from the CRM as it is now"} style={AGENT_SMALL_BTN}>
+              <button type="button" data-ns-redo onClick={onRedo} title={deals ? "Check this one again, from the CRM as it is now" : game ? "Write this game plan again, from the CRM as it is now" : "Plan this one again, from the CRM as it is now"} style={AGENT_SMALL_BTN}>
                 ↻ Redo
               </button>
             )}
@@ -29369,8 +29669,10 @@ function NsPlan({ p, plan, live, failed, error, rows, picked, onPick, onApply, a
 }
 function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
   const ns = m.ns || {};
-  /* the same card checks deals past a booked call: verdicts where next steps have priorities */
+  /* the same card checks deals past a booked call: verdicts where next steps
+     have priorities — and writes a game plan for the people asked about */
   const deals = ns.mode === "deals";
+  const game = ns.mode === "plan";
   const kinds = deals ? DC_VERDICTS : NS_PRIORITIES;
   const kindOf = (pl) => (deals ? pl?.verdict : pl?.priority);
   const people = ns.people || [];
@@ -29405,7 +29707,7 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
     const sets = ps.map((p) => [p, chosenOf(p.id)]).filter(([, a]) => a.length);
     const all = sets.flatMap(([, a]) => a);
     if (!all.length) return;
-    const icon = deals ? "🧊" : "🧭";
+    const icon = deals ? "🧊" : game ? "🎯" : "🧭";
     h.onApply(all, sets.length === 1 ? `${icon} ${all.length} change${all.length === 1 ? "" : "s"} applied — ${sets[0][0].name}` : `${icon} ${all.length} changes applied for ${sets.length} people`);
     const frozen = {};
     sets.forEach(([p]) => {
@@ -29447,16 +29749,22 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
   return (
     <div data-ns-card={ns.status} style={{ whiteSpace: "normal" }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
-        <span style={{ minWidth: 0 }}>{deals ? `🧊 COLD FEET · ${String(ns.label || "deals").toUpperCase()}` : `🧭 NEXT STEPS · ${String(ns.label || "call run").toUpperCase()}`}</span>
+        <span style={{ minWidth: 0 }}>
+          {deals ? `🧊 COLD FEET · ${String(ns.label || "deals").toUpperCase()}` : game ? `🎯 GAME PLAN · ${String(ns.label || "").toUpperCase()}` : `🧭 NEXT STEPS · ${String(ns.label || "call run").toUpperCase()}`}
+        </span>
         <span data-ns-status style={{ color: running ? C.green : ns.status === "error" ? C.red : C.muted, flexShrink: 0 }}>
-          {running ? `${deals ? "CHECKING" : "PLANNING"} ${done.length} OF ${ns.total}` : ns.status === "done" ? "DONE" : "STOPPED"}
+          {running ? (game && ns.total === 1 ? "WRITING" : `${deals ? "CHECKING" : game ? "WRITING" : "PLANNING"} ${done.length} OF ${ns.total}`) : ns.status === "done" ? "DONE" : "STOPPED"}
         </span>
       </div>
-      <div role="progressbar" aria-label={deals ? "Checking progress" : "Planning progress"} aria-valuemin={0} aria-valuemax={ns.total} aria-valuenow={done.length} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
+      <div role="progressbar" aria-label={deals ? "Checking progress" : game ? "Writing progress" : "Planning progress"} aria-valuemin={0} aria-valuemax={ns.total} aria-valuenow={done.length} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
         <div style={{ width: `${pct}%`, height: "100%", background: C.green, transition: "width 0.4s" }} />
       </div>
       <div style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
-        {deals
+        {game
+          ? running
+            ? `Reading everything on ${ns.total === 1 ? String(people[0]?.name || "them").split(" ")[0] : `the ${ns.total}`} — the plan shows here as it's written.`
+            : `The objective for your next conversation, who to aim for, and how it goes. Nothing changes until you press Apply.`
+          : deals
           ? running
             ? `Each of the ${ns.total} on its own, proposals first — every verdict shows here as it's written.`
             : `Still a go, needs nurturing, or not pushing through — each with the lines from your notes it rests on. Nothing changes until you press Apply.`
@@ -29464,7 +29772,7 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
           ? `A plan for each of the ${ns.total} on the run, most promising first — each one shows here as it's written.`
           : `Everyone on the run, most promising first. Nothing changes until you press Apply.`}
       </div>
-      {done.length > 0 && (
+      {done.length > 0 && !game && (
         <div data-ns-filters style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           {chip("", `All ${people.length}`, C.ink)}
           {kinds.filter((pr) => counts[pr.key] > 0).map((pr) => chip(pr.key, `${pr.icon} ${pr.label} ${counts[pr.key]}`, pr.color))}
@@ -29496,13 +29804,14 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
           h={h}
           state={state}
           deals={deals}
+          game={game}
         />
       ))}
-      {filter && !shown.length && <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>None of the {deals ? "deals" : "plans"} so far are {(deals ? dcVerdict(filter) : nsPriority(filter))?.label.toLowerCase()}.</div>}
+      {filter && !shown.length && !game && <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>None of the {deals ? "deals" : "plans"} so far are {(deals ? dcVerdict(filter) : nsPriority(filter))?.label.toLowerCase()}.</div>}
       {waiting.length > 0 && (
         <div data-ns-waiting style={{ marginTop: 10 }}>
           <div style={{ ...NS_HEAD, margin: "0 0 2px" }}>
-            {running ? "UP NEXT" : deals ? "NOT CHECKED YET" : "NOT PLANNED YET"} · {waiting.length}
+            {running ? "UP NEXT" : deals ? "NOT CHECKED YET" : game ? "NOT WRITTEN YET" : "NOT PLANNED YET"} · {waiting.length}
           </div>
           {(allWaiting ? waiting : waiting.slice(0, 4)).map((p) => (
             <div key={p.id} data-ns-queued={p.id} style={{ display: "flex", gap: 8, padding: "6px 2px", borderTop: `1px dashed ${C.panelEdge}`, fontSize: 12, lineHeight: 1.4 }}>
@@ -29532,7 +29841,7 @@ function NextStepsCard({ m, state, busy, h, latest, canUndo }) {
             </Btn>
           )}
           <button type="button" data-ns-again onClick={() => h.nsAgain(m)} style={AGENT_SMALL_BTN}>
-            {deals ? "↻ Check them all again" : "↻ Plan everyone again"}
+            {deals ? "↻ Check them all again" : game ? "↻ Write it again" : "↻ Plan everyone again"}
           </button>
         </div>
       )}
@@ -30160,7 +30469,7 @@ function DealMarks({ contact, onToggle, style }) {
     </div>
   );
 }
-function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark }) {
+function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark, onGamePlan }) {
   const [pickingPlan, setPickingPlan] = useState(false);
   const c = contact || {};
   const stale = liStaleDays(c);
@@ -30370,6 +30679,18 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
           <div style={{ display: "flex", marginBottom: 8 }}>
             <RunToggle contact={runRec.c} account={runRec.acc} inRun={inRun} onToggle={onRunToggle} size="lg" style={{ flex: 1 }} />
           </div>
+        )}
+        {/* the assistant writes the plan for the next conversation with them */}
+        {onGamePlan && c.id && (
+          <button
+            type="button"
+            data-gameplan-start
+            onClick={() => onGamePlan(c.id)}
+            title="The objective for your next conversation, who to aim for, what to say, the objections and the email after — written by the assistant from everything on their record"
+            style={{ display: "block", width: "100%", marginBottom: 8, fontFamily: sans, fontSize: 12.5, fontWeight: 700, padding: "8px 10px", borderRadius: 10, cursor: "pointer", border: `1px solid ${C.amber}`, background: "rgba(245,185,66,0.08)", color: C.amber }}
+          >
+            🎯 Game plan for the next conversation
+          </button>
         )}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <Btn ghost onClick={() => onCall(c, accountId)} style={{ flex: "1 1 90px", padding: "8px 10px", fontSize: 12 }}>
