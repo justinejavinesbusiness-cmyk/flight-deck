@@ -489,7 +489,8 @@ function createAccountList(st, name, industry = "") {
    lists the way you do, by what they're called */
 const findList = (st, ref) => {
   const r = String(ref || "").trim().toLowerCase();
-  return (st.accountLists || []).find((l) => l.id === ref || listName(l).toLowerCase() === r) || null;
+  /* criteria arrive lower-cased, so an id is matched without regard to case too */
+  return (st.accountLists || []).find((l) => l.id === ref || String(l.id || "").toLowerCase() === r || listName(l).toLowerCase() === r) || null;
 };
 const accountsInList = (st, listId) => (st.accounts || []).filter((a) => (a.listIds || []).includes(listId));
 
@@ -2721,6 +2722,178 @@ const countPausedDays = (settings, from, to) => {
   for (let d = from; d <= to; d = addDays(d, 1)) if (isPausedDay(settings, d)) n++;
   return n;
 };
+
+/* ============================================================
+   ACTIVITY — WHAT YOU DID, DAY BY DAY, AND WHAT'S NEXT
+
+   Every touch you logged — a call, an email, a LinkedIn message, a text, a
+   meeting — and every application sent, counted on the day it happened, for
+   the heat map on the Dashboard. A ticked follow-up leaves a touch point of
+   its own; older ticks that didn't still count, once. A contact's own
+   pipeline row carries copies of its touches, so it isn't counted again.
+   And the plan for a day: every follow-up and cadence step due on it.
+   ============================================================ */
+const ACT_KINDS = [
+  { key: "calls", icon: "☎", one: "call", many: "calls" },
+  { key: "emails", icon: "✉", one: "email", many: "emails" },
+  { key: "linkedin", icon: "in", one: "LinkedIn", many: "LinkedIn" },
+  { key: "apps", icon: "📄", one: "application", many: "applications" },
+  { key: "other", icon: "•", one: "other", many: "other" },
+];
+const actKindOf = (channel) => (channel === "Phone call" ? "calls" : /e-?mail/i.test(channel || "") ? "emails" : /linkedin/i.test(channel || "") ? "linkedin" : "other");
+const ACT_EMPTY = () => ({ calls: 0, connected: 0, emails: 0, linkedin: 0, apps: 0, other: 0, total: 0 });
+function activityDays(st) {
+  const days = new Map();
+  const at = (d) => {
+    if (!days.has(d)) days.set(d, ACT_EMPTY());
+    return days.get(d);
+  };
+  const bump = (d, k) => {
+    if (!isIsoDay(d)) return;
+    const x = at(d);
+    x[k]++;
+    x.total++;
+  };
+  const take = (rec, app) => {
+    const tps = (rec.touchpoints || []).filter((t) => t && isIsoDay(t.date));
+    /* what's already counted, by day and kind — a follow-up ticked off leaves
+       a touch point, and a logged call ticks its own follow-up */
+    const logged = new Set();
+    tps.forEach((t) => {
+      const k = actKindOf(t.channel);
+      bump(t.date, k);
+      logged.add(`${t.date}|${k}`);
+      if (k === "calls" && callConnected(t)) at(t.date).connected++;
+    });
+    /* ticks from before ticks left a touch point — including the ones a
+       nurture plan moved into history; an unanswered call's tick is the call */
+    [...(Array.isArray(rec.followUps) ? rec.followUps : []), ...(Array.isArray(rec.pastFollowUps) ? rec.pastFollowUps : [])].forEach((f) => {
+      if (!f?.done || f.attempt || !isIsoDay(f.doneAt)) return;
+      const k = actKindOf(f.channel || rec.followUpChannel || DEFAULT_TOUCH_CHANNEL);
+      if (logged.has(`${f.doneAt}|${k}`)) return;
+      logged.add(`${f.doneAt}|${k}`);
+      bump(f.doneAt, k);
+    });
+    /* an application sent is the day you sent it (a contact's "contacted"
+       date can be filled in by the app itself, so it isn't counted) */
+    if (app) bump(rec.contacted, "apps");
+  };
+  (st?.accounts || []).forEach((acc) => (acc.contacts || []).forEach((c) => c && !c.tombstoned && take(c, false)));
+  (st?.applications || []).filter((a) => a && !a.fromAccountContact && !a.tombstoned).forEach((a) => take(a, true));
+  return days;
+}
+const isSunday = (d) => new Date(`${d}T12:00:00`).getDay() === 0;
+/* Days in a row with something done, up to today. Sundays are rest days:
+   they never break a streak, and count when you worked one. Today joins
+   the streak once there's something in it — until then it runs to yesterday. */
+function activityStreak(days, t = today()) {
+  const has = (d) => (days.get(d)?.total || 0) > 0;
+  let current = 0;
+  for (let d = has(t) ? t : addDays(t, -1), n = 0; n < 1000; n++, d = addDays(d, -1)) {
+    if (has(d)) current++;
+    else if (!isSunday(d)) break;
+  }
+  const first = [...days.keys()].filter((d) => d <= t && has(d)).sort()[0];
+  let best = 0;
+  let run = 0;
+  if (first)
+    for (let d = first, n = 0; d <= t && n < 2000; d = addDays(d, 1), n++) {
+      if (has(d)) best = Math.max(best, ++run);
+      else if (!isSunday(d)) run = 0;
+    }
+  return { current, best: Math.max(best, current), today: has(t) };
+}
+/* this week so far (Monday on), and the usual day you work */
+function activityWeek(days, t = today()) {
+  const dow = (new Date(`${t}T12:00:00`).getDay() + 6) % 7;
+  const mon = addDays(t, -dow);
+  let active = 0;
+  let total = 0;
+  for (let i = 0; i <= dow; i++) {
+    const x = days.get(addDays(mon, i));
+    if (x?.total) {
+      active++;
+      total += x.total;
+    }
+  }
+  const recent = [];
+  for (let i = 1; i <= 28; i++) {
+    const x = days.get(addDays(t, -i));
+    if (x?.total) recent.push(x.total);
+  }
+  recent.sort((a, b) => a - b);
+  return { from: mon, workdays: Math.min(dow + 1, 6), active, total, usual: recent.length ? recent[Math.floor(recent.length / 2)] : 0 };
+}
+/* how dark a day is: against your own busy days (the quartiles of the days
+   you worked in the window shown) */
+function activityLevels(days, from, to) {
+  const vals = [];
+  for (let d = from, n = 0; d <= to && n < 800; d = addDays(d, 1), n++) {
+    const v = days.get(d)?.total || 0;
+    if (v) vals.push(v);
+  }
+  vals.sort((a, b) => a - b);
+  const q = (p) => (vals.length ? vals[Math.min(vals.length - 1, Math.floor(p * vals.length))] : 1);
+  const cuts = [q(0.25), q(0.5), q(0.75)];
+  return (v) => (!v ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4);
+}
+/* a day's tally in words */
+const activityWords = (x) =>
+  !x?.total
+    ? "nothing logged"
+    : ACT_KINDS.filter((k) => x[k.key])
+        .map((k) => `${x[k.key]} ${x[k.key] === 1 ? k.one : k.many}${k.key === "calls" && x.connected ? ` (${x.connected} reached)` : ""}`)
+        .join(" · ");
+/* the next day you work: tomorrow, or Monday when tomorrow is Sunday */
+const nextWorkday = (t = today()) => {
+  const d = addDays(t, 1);
+  return isSunday(d) ? addDays(d, 1) : d;
+};
+/* The plan for one day: every follow-up and cadence step due on it, who
+   it's for and how — and, from today, how many people are already late. */
+function planForDay(st, day, t = today()) {
+  const items = [];
+  const late = new Set();
+  const add = (rec, kind, acc, f, i, channel, what) =>
+    items.push({ id: rec.id, kind, name: (kind === "contact" ? rec.name : rec.contact || rec.role) || "Unnamed", company: (kind === "contact" ? acc?.company : rec.company) || "", channel, what, i });
+  const fuWhat = (f) => (f.fromNurture ? "nurture touch" : f.channel === PHONE_TRACK ? "call-back" : "follow-up");
+  (st?.accounts || []).forEach((acc) =>
+    (acc.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned || isContactBlankStatus(c) || !isContactOpen(c)) return;
+      const dnc = isDnc(c, acc);
+      datedFollowUps(c).forEach(({ f, i, date }) => {
+        if (f.done || !date) return;
+        const channel = f.channel || c.followUpChannel || DEFAULT_TOUCH_CHANNEL;
+        if (dnc && channel === PHONE_TRACK) return;
+        if (date < t) late.add(c.id);
+        else if (date === day) add(c, "contact", acc, f, i, channel, fuWhat(f));
+      });
+      const n = cadenceNext(c);
+      if (n && !(dnc && n.ch === "call")) {
+        if (n.due < t) late.add(c.id);
+        else if (n.due === day) add(c, "contact", acc, null, -1, CADENCE_CH[n.ch]?.channel || PHONE_TRACK, `cadence · ${String(n.label || "step").replace(/^./, (ch) => ch.toLowerCase())}`);
+      }
+    })
+  );
+  (st?.applications || [])
+    .filter((a) => a && !a.fromAccountContact && !a.archivedAt && !a.tombstoned && !isBlankStatus(a) && isOpenApp(a))
+    .forEach((a) =>
+      datedFollowUps(a).forEach(({ f, i, date }) => {
+        if (f.done || !date) return;
+        if (date < t) late.add(a.id);
+        else if (date === day) add(a, "lead", null, f, i, f.channel || DEFAULT_TOUCH_CHANNEL, fuWhat(f));
+      })
+    );
+  /* one line per person, their first step that day */
+  const seen = new Set();
+  const people = items.filter((x) => !seen.has(x.id) && seen.add(x.id));
+  const by = {};
+  items.forEach((x) => {
+    const k = actKindOf(x.channel);
+    by[k] = (by[k] || 0) + 1;
+  });
+  return { day, items, people, by, late: late.size, inRun: (st?.callSession || []).length };
+}
 
 function computeGoal(goal, apps, st) {
   if (!goal || !goal.target || !goal.days) return null;
@@ -5770,6 +5943,301 @@ const statusDonutColor = (s) => (s ? `hsl(${STATUS_DONUT_HUE[s]}, 65%, 58%)` : C
    sized for a phone, so on desktop it sat as a small circle with a lot of
    empty card around it. The viewBox stays 140 and the rendered box grows —
    everything inside scales with it and no coordinates change. */
+/* ---- 🔥 activity ----
+   A square a day — the darker, the more you did against your own busy
+   days — the streak, this week, and any day's tally with a tap. Sundays are
+   rest days: an empty one is drawn as rest, not as a miss. */
+const ACT_LEVEL = ["rgba(122,134,153,0.14)", "rgba(74,222,128,0.26)", "rgba(74,222,128,0.46)", "rgba(74,222,128,0.7)", "rgba(74,222,128,0.96)"];
+/* the app's day (its own time zone) of a moment */
+const localDayOf = (iso) => {
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) ? new Date(ms + DAY_TZ_OFFSET_HOURS * 3600000).toISOString().slice(0, 10) : "";
+};
+const actDayName = (d) => new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+function ActivityCard({ days, isDesktop }) {
+  const t = today();
+  const [pick, setPick] = useState(t);
+  const W = isDesktop ? 30 : 17;
+  const dow = (new Date(`${t}T12:00:00`).getDay() + 6) % 7;
+  const firstMon = addDays(addDays(t, -dow), -7 * (W - 1));
+  const level = useMemo(() => activityLevels(days, firstMon, t), [days, firstMon, t]);
+  const streak = useMemo(() => activityStreak(days, t), [days, t]);
+  const week = useMemo(() => activityWeek(days, t), [days, t]);
+  const cols = Array.from({ length: W }, (_, w) => addDays(firstMon, 7 * w));
+  const sel = days.get(pick) || null;
+  const now = days.get(t)?.total || 0;
+  const rest = isSunday(t);
+  const head = { fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted };
+  const month = (d) => new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "short" });
+  const nudge = rest
+    ? "Sunday — a rest day. The streak waits for you."
+    : now === 0
+    ? streak.current
+      ? `Nothing logged yet today — one call or one email keeps your ${streak.current}-day streak going.`
+      : "Nothing logged yet today. Start small: one call, or one email."
+    : week.usual && now >= week.usual
+    ? `✓ ${now} today — already past your usual day (${week.usual}).`
+    : week.usual
+    ? `${now} so far — ${week.usual - now} more makes it a usual day.`
+    : `${now} so far today.`;
+  return (
+    <div data-act-card style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+        <Label>🔥 Activity</Label>
+        <span data-act-streak={streak.current} style={{ fontFamily: mono, fontSize: 11, fontWeight: 800, color: streak.current ? C.amber : C.muted }}>
+          {streak.current ? `${streak.current}-day streak` : "No streak yet"}
+          {streak.best > streak.current ? ` · best ${streak.best}` : ""}
+        </span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8, marginTop: 8 }}>
+        {[
+          ["TODAY", String(now), week.usual ? `usual day ${week.usual}` : "logged today", now ? C.green : C.muted, "today"],
+          ["THIS WEEK", `${week.active}/${week.workdays}`, `days worked · ${week.total} done`, week.active >= week.workdays ? C.green : C.ink, "week"],
+          ["STREAK", String(streak.current), streak.today ? "days, today included" : streak.current ? "days — log one today" : "days in a row", streak.current ? C.amber : C.muted, "streak"],
+        ].map(([k, v, sub, col, key]) => (
+          <div key={key} data-act-stat={key} style={{ border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 10px", minWidth: 0 }}>
+            <div style={head}>{k}</div>
+            <div style={{ fontFamily: mono, fontSize: 20, fontWeight: 800, color: col, lineHeight: 1.2 }}>{v}</div>
+            <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.3, overflowWrap: "anywhere" }}>{sub}</div>
+          </div>
+        ))}
+      </div>
+      <div data-act-grid role="grid" aria-label="Activity, day by day" style={{ display: "grid", gridTemplateColumns: `16px repeat(${W}, minmax(0, 1fr))`, gap: 3, marginTop: 12 }}>
+        <span />
+        {cols.map((c, w) => (
+          <span key={`m${c}`} style={{ ...head, fontSize: 8.5, letterSpacing: "0.04em", whiteSpace: "nowrap", overflow: "visible", lineHeight: 1.2 }}>
+            {w === 0 || month(c) !== month(cols[w - 1]) ? month(c).toUpperCase() : ""}
+          </span>
+        ))}
+        {[0, 1, 2, 3, 4, 5, 6].flatMap((r) => [
+            <span key={`r${r}`} style={{ ...head, fontSize: 8.5, letterSpacing: 0, alignSelf: "center" }}>
+              {["M", "", "W", "", "F", "", "S"][r]}
+            </span>,
+            ...cols.map((c) => {
+              const d = addDays(c, r);
+              if (d > t) return <span key={d} />;
+              const x = days.get(d);
+              const v = x?.total || 0;
+              const sun = r === 6;
+              const isPick = d === pick;
+              return (
+                <button
+                  key={d}
+                  type="button"
+                  data-act-day={d}
+                  data-act-level={level(v)}
+                  aria-label={`${actDayName(d)}: ${activityWords(x)}`}
+                  title={`${actDayName(d)} — ${v ? `${v}: ${activityWords(x)}` : sun ? "rest day" : "nothing logged"}`}
+                  onClick={() => setPick(d)}
+                  style={{
+                    aspectRatio: "1",
+                    width: "100%",
+                    padding: 0,
+                    borderRadius: 3,
+                    cursor: "pointer",
+                    background: sun && !v ? "transparent" : ACT_LEVEL[level(v)],
+                    border: isPick ? `1.5px solid ${C.ink}` : d === t ? `1.5px solid ${C.amber}` : sun && !v ? `1px dashed ${C.panelEdge}` : "1px solid transparent",
+                  }}
+                />
+              );
+            }),
+          ])}
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 7, flexWrap: "wrap" }}>
+        <div data-act-pick={pick} style={{ fontSize: 12, color: C.ink, lineHeight: 1.45, minWidth: 0 }}>
+          <strong>{pick === t ? "Today" : actDayName(pick)}</strong>
+          <span style={{ color: C.muted }}> — {sel?.total ? `${sel.total}: ${activityWords(sel)}` : isSunday(pick) ? "rest day" : "nothing logged"}</span>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 10, color: C.muted, flexShrink: 0 }}>
+          Less
+          {ACT_LEVEL.map((bg, i) => (
+            <span key={i} style={{ width: 10, height: 10, borderRadius: 2, background: bg }} />
+          ))}
+          More
+        </div>
+      </div>
+      <div data-act-nudge style={{ fontSize: 12, color: now || rest ? C.muted : C.amber, lineHeight: 1.5, marginTop: 8, paddingTop: 8, borderTop: `1px solid ${C.panelEdge}` }}>
+        {nudge}
+      </div>
+    </div>
+  );
+}
+/* ---- 📅 up next ----
+   Tomorrow's plan (Monday's, when tomorrow is Sunday): who's due, how — and
+   what's still waiting from before, so the day starts already decided. */
+function UpNextCard({ st, onOpen }) {
+  const t = today();
+  const day = nextWorkday(t);
+  const plan = useMemo(() => planForDay(st, day, t), [st.accounts, st.applications, st.callSession, day, t]);
+  const left = useMemo(() => planForDay(st, t, t), [st.accounts, st.applications, st.callSession, t]);
+  const [all, setAll] = useState(false);
+  const shown = all ? plan.people : plan.people.slice(0, 6);
+  const kinds = ACT_KINDS.filter((k) => plan.by[k.key]);
+  return (
+    <div data-upnext style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+        <Label>📅 Up next — {day === addDays(t, 1) ? "tomorrow" : "Monday"}</Label>
+        <span style={{ fontFamily: mono, fontSize: 10, color: C.muted }}>{actDayName(day).toUpperCase()}</span>
+      </div>
+      {day !== addDays(t, 1) && <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>Tomorrow&apos;s Sunday — a rest day.</div>}
+      {plan.items.length > 0 ? (
+        <>
+          <div data-upnext-kinds style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+            {kinds.map((k) => (
+              <span key={k.key} data-upnext-kind={k.key} style={{ fontSize: 11.5, fontWeight: 700, color: C.ink, border: `1px solid ${C.panelEdge}`, borderRadius: 999, padding: "3px 9px" }}>
+                {k.icon} {plan.by[k.key]} {plan.by[k.key] === 1 ? k.one : k.many}
+              </span>
+            ))}
+          </div>
+          <div style={{ marginTop: 6 }}>
+            {shown.map((x) => (
+              <button
+                key={x.id}
+                type="button"
+                data-upnext-row={x.id}
+                onClick={() => onOpen(x)}
+                style={{ display: "flex", width: "100%", gap: 8, alignItems: "baseline", background: "transparent", border: "none", borderTop: `1px dashed ${C.panelEdge}`, padding: "6px 0", cursor: "pointer", textAlign: "left", fontFamily: sans, minWidth: 0 }}
+              >
+                <span style={{ flexShrink: 0, width: 18, fontSize: 11, color: C.muted, textAlign: "center" }}>{ACT_KINDS.find((k) => k.key === actKindOf(x.channel))?.icon}</span>
+                <span style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: C.ink, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                  <strong>{x.name}</strong>
+                  <span style={{ color: C.muted }}>
+                    {x.company ? ` · ${x.company}` : ""} — {x.what}
+                  </span>
+                </span>
+              </button>
+            ))}
+            {plan.people.length > 6 && (
+              <button type="button" data-upnext-more onClick={() => setAll((v) => !v)} style={{ background: "transparent", border: "none", padding: "4px 0 0", color: C.blue, fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: sans }}>
+                {all ? "Show fewer" : `+ ${plan.people.length - 6} more`}
+              </button>
+            )}
+          </div>
+        </>
+      ) : (
+        <div data-upnext-empty style={{ fontSize: 12.5, color: C.muted, lineHeight: 1.5, marginTop: 8 }}>
+          Nothing scheduled yet — a clear day for new outreach.
+        </div>
+      )}
+      {(left.people.length > 0 || plan.late > 0 || plan.inRun > 0) && (
+        <div data-upnext-notes style={{ fontSize: 11.5, lineHeight: 1.55, marginTop: 9, paddingTop: 8, borderTop: `1px solid ${C.panelEdge}` }}>
+          {left.people.length > 0 && <div style={{ color: C.amber }}>Still due today: {left.people.length} — finish those first and tomorrow starts clean.</div>}
+          {plan.late > 0 && <div style={{ color: C.red }}>⚑ {plan.late} {plan.late === 1 ? "person is" : "people are"} late on a follow-up — they come before tomorrow&apos;s.</div>}
+          {plan.inRun > 0 && <div style={{ color: C.muted }}>☎ {plan.inRun} in the call run, ready to dial.</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+/* ---- a folding section of the Dashboard ----
+   Shut, it's one line: what it is and the numbers that matter. Open, the
+   whole thing. Which ones you keep open is remembered on this device. */
+const DASH_OPEN_KEY = "fd-dash-open";
+const readDashOpen = () => {
+  try {
+    const v = JSON.parse(localStorage.getItem(DASH_OPEN_KEY) || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch (e) {
+    return {};
+  }
+};
+function DashSection({ id, icon, title, summary, open, onToggle, children }) {
+  return (
+    <div data-dash-section={id} data-open={open ? "1" : "0"} style={{ background: C.panel, border: `1px solid ${open ? C.panelEdge : C.panelEdge}`, borderRadius: 14, marginBottom: 14, overflow: "hidden" }}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", background: "transparent", border: "none", cursor: "pointer", textAlign: "left", fontFamily: sans }}
+      >
+        <span style={{ fontSize: 16, flexShrink: 0 }}>{icon}</span>
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ display: "block", fontSize: 13.5, fontWeight: 800, color: C.ink }}>{title}</span>
+          {summary && (
+            <span data-dash-summary style={{ display: "block", fontSize: 11.5, color: C.muted, lineHeight: 1.4, marginTop: 1, overflowWrap: "anywhere" }}>
+              {summary}
+            </span>
+          )}
+        </span>
+        <span aria-hidden="true" style={{ color: C.muted, fontSize: 12, flexShrink: 0, transform: open ? "rotate(90deg)" : "none", transition: "transform 0.15s" }}>
+          ▶
+        </span>
+      </button>
+      {open && <div style={{ padding: "0 16px 16px" }}>{children}</div>}
+    </div>
+  );
+}
+/* ---- past call runs ----
+   The last run on one line; every run, grouped by week, a tap away — so a
+   week of runs never pushes the queue down the screen. */
+function PastRunsBar({ runs, onOpen }) {
+  const [open, setOpen] = useState(false);
+  const list = (runs || []).filter((r) => r && r.startedAt);
+  if (!list.length) return null;
+  const n = (r) => r.summary?.counts || {};
+  const day = (r) => localDayOf(r.startedAt);
+  const t = today();
+  const mon = addDays(t, -((new Date(`${t}T12:00:00`).getDay() + 6) % 7));
+  const bucket = (r) => {
+    const d = day(r);
+    if (d >= mon) return "This week";
+    if (d >= addDays(mon, -7)) return "Last week";
+    return new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "long", year: d.slice(0, 4) === t.slice(0, 4) ? undefined : "numeric" });
+  };
+  const groups = [];
+  list.forEach((r) => {
+    const b = bucket(r);
+    const g = groups.find((x) => x.label === b);
+    if (g) g.runs.push(r);
+    else groups.push({ label: b, runs: [r] });
+  });
+  const when = (r) => `${new Date(r.startedAt).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })} · ${new Date(r.startedAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`;
+  const last = list[0];
+  const chip = { background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, fontSize: 11, padding: "3px 9px", cursor: "pointer", fontFamily: sans };
+  return (
+    <div data-runs-bar style={{ marginBottom: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11, color: C.muted }}>
+        <span>🕘 Last run</span>
+        <button type="button" data-run-last={last.id} onClick={() => onOpen(last)} title="Open the run's summary" style={chip}>
+          {when(last)} · {n(last).calls || 0} calls · {n(last).connected || 0} reached{n(last).booked ? ` · ${n(last).booked} booked` : ""}
+        </button>
+        {list.length > 1 && (
+          <button type="button" data-runs-toggle aria-expanded={open} onClick={() => setOpen((v) => !v)} style={{ ...chip, color: C.blue, borderColor: "transparent", fontWeight: 700 }}>
+            {open ? "Hide past runs ▴" : `All ${list.length} runs ▾`}
+          </button>
+        )}
+      </div>
+      {open && (
+        <div data-runs-list style={{ marginTop: 6, border: `1px solid ${C.panelEdge}`, borderRadius: 10, maxHeight: 280, overflowY: "auto", background: C.panel }}>
+          {groups.map((g) => {
+            const calls = g.runs.reduce((s, r) => s + (n(r).calls || 0), 0);
+            return (
+              <div key={g.label} data-runs-group={g.label}>
+                <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, padding: "7px 10px 3px", position: "sticky", top: 0, background: C.panel }}>
+                  {g.label.toUpperCase()} · {g.runs.length} {g.runs.length === 1 ? "RUN" : "RUNS"} · {calls} CALLS
+                </div>
+                {g.runs.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    data-run-row={r.id}
+                    onClick={() => onOpen(r)}
+                    style={{ display: "flex", width: "100%", alignItems: "baseline", gap: 8, padding: "6px 10px", background: "transparent", border: "none", borderTop: `1px solid ${C.panelEdge}`, cursor: "pointer", textAlign: "left", fontFamily: sans, opacity: (n(r).calls || 0) < 3 ? 0.65 : 1 }}
+                  >
+                    <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.ink, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{when(r)}</span>
+                    <span style={{ fontFamily: mono, fontSize: 11, color: C.ink, flexShrink: 0 }}>{n(r).calls || 0} calls</span>
+                    <span style={{ fontFamily: mono, fontSize: 11, color: n(r).connected ? C.green : C.muted, flexShrink: 0 }}>{n(r).connected || 0} reached</span>
+                    {n(r).booked > 0 && <span style={{ fontFamily: mono, fontSize: 11, color: C.green, flexShrink: 0 }}>{n(r).booked} 📅</span>}
+                  </button>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 function Donut({ data, centerLabel, size = 140 }) {
   const total = data.reduce((a, d) => a + d.value, 0);
   const R = 52, SW = 22, CIRC = 2 * Math.PI * R;
@@ -9288,6 +9756,23 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
     return { leads: all.length, optedOut, avgFollowUps, oneAndDone, requested, accepted, pending, liRate };
   }, [apps, state.accounts]);
 
+  /* the Dashboard's own: which folding sections are open (on this device),
+     every day's activity, and the projections' headline numbers */
+  const [dashOpen, setDashOpen] = useState(readDashOpen);
+  const toggleDash = (k) =>
+    setDashOpen((o) => {
+      const next = { ...o, [k]: !o[k] };
+      try {
+        localStorage.setItem(DASH_OPEN_KEY, JSON.stringify(next));
+      } catch (e) {
+        /* a preference — fine to lose */
+      }
+      return next;
+    });
+  const onDash = MODES[mode] === "DASHBOARD";
+  const actDays = useMemo(() => (onDash ? activityDays(state) : new Map()), [onDash, state.accounts, state.applications]);
+  const dashProj = useMemo(() => (onDash ? computeProjections(state) : null), [onDash, state]);
+
   const renderDashboard = () => {
     const g = computeGoal(state.goal, apps, state);
     const poolMode = state.settings?.goalMode === "pool";
@@ -9296,22 +9781,22 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
        switching back doesn't mean rebuilding your configuration */
     const advisoryPhase = !poolMode && state.settings?.cycleStart ? cyclePhase(state.settings) : null;
     const isRestDay = new Date(today() + "T00:00:00").getDay() === 0;
+    /* a name on Up next opens their card */
+    const openRecord = (x) => {
+      const r = locateRecord(state, x.id);
+      if (r?.kind === "contact") setContactCard({ contact: r.c, company: r.acc.company, accountId: r.acc.id });
+      else if (r?.kind === "lead") setModal({ kind: "application", entry: r.app });
+    };
+    const S = dashProj?.sales;
+    const J = dashProj?.jobs;
+    const perMonth = (P) => `${fmtNeed(P.finalPerMonth)} ${finalNoun(P.final)}${fmtNeed(P.finalPerMonth) === "1" ? "" : "s"} a month at ${fmtNeed(P.pace)} a week`;
+    const two = isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", columnGap: 18, alignItems: "start" } : undefined;
+    /* Today first — the goal, what you've done, what's next — then the lists
+       to work through, then the numbers, folded away until you want them. */
     return (
-    <div
-      className={isDesktop ? "fd-cols" : undefined}
-      /* CSS columns rather than a grid, because the cards are independent and
-         vary wildly in height — a grid would leave a short card's row half
-         empty next to a tall one. `breakInside: avoid` on the children keeps
-         a card from being sliced across the column gap.
-
-         Two columns at desktop widths, three on a very wide screen; one on
-         mobile, where the existing stacked order already reads correctly. */
-      style={
-        isDesktop
-          ? { columnCount: isWide ? 3 : 2, columnGap: 14, paddingBottom: 8 }
-          : undefined
-      }
-    >
+    <div data-dash style={{ paddingBottom: 8 }}>
+      <div data-dash-today style={isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", columnGap: 14, alignItems: "start" } : undefined}>
+      <div style={{ minWidth: 0 }}>
       {/* today's goal — featured front and center, not buried in the Goal tab.
           Sundays are a rest day with no quota at all, so this takes priority
           over both the active-goal and no-goal states — it's not something
@@ -9507,327 +9992,356 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           </div>
         ))}
       </div>
+        <UpNextCard st={state} onOpen={openRecord} />
+      </div>
+      <div style={{ minWidth: 0 }}>
+        <ActivityCard days={actDays} isDesktop={isDesktop} />
+      </div>
+      </div>
 
-      {/* ---- call metrics ----
-          Only shown once you've actually made calls — an empty card teaching
-          you about connect rates before you've dialled anyone is clutter. */}
-      {callStats.total > 0 && (
-        <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
-          <Label>☎ Calls</Label>
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
-            <div style={{ flex: "1 1 104px" }}>
-              <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: C.ink }}>{callStats.recent}</div>
-              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
-                calls · 30 days
-                <div style={{ fontFamily: mono, fontSize: 9 }}>{callStats.total} all time</div>
-              </div>
-            </div>
-            <div style={{ flex: "1 1 104px" }}>
-              <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: callStats.connectRate === null ? C.muted : callStats.connectRate >= 20 ? C.green : callStats.connectRate >= 10 ? C.amber : C.red }}>
-                {callStats.connectRate === null ? "—" : `${callStats.connectRate}%`}
-              </div>
-              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
-                reached someone
-                <div style={{ fontFamily: mono, fontSize: 9 }}>
-                  {callStats.connects}/{callStats.recent}
-                </div>
-              </div>
-            </div>
-            <div style={{ flex: "1 1 104px" }}>
-              <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: callStats.booked ? C.green : C.muted }}>{callStats.booked}</div>
-              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>meetings booked</div>
-            </div>
-          </div>
 
-          {/* where conversations die — the part the funnel can't show */}
-          {callStats.spread.length > 0 && (
-            <div style={{ marginTop: 12, paddingTop: 10, borderTop: `1px solid ${C.panelEdge}` }}>
-              <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted, marginBottom: 6 }}>FURTHEST STAGE REACHED</div>
-              {callStats.spread.map((x) => (
-                <div key={x.key} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, marginBottom: 3 }}>
-                  <span style={{ color: x.key === "booked" ? C.green : C.ink, minWidth: 0, flexShrink: 0, width: 128, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.label}</span>
-                  <span style={{ flex: 1, height: 5, background: C.bg, borderRadius: 3, overflow: "hidden", minWidth: 30 }}>
-                    <span style={{ display: "block", height: "100%", width: `${Math.round((x.n / callStats.staged) * 100)}%`, background: x.key === "booked" ? C.green : x.key === "nostart" || x.key === "opener" ? C.red : C.amber, borderRadius: 3 }} />
-                  </span>
-                  <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0 }}>{x.n}</span>
+      {/* ---- to do: follow-ups, the ones going quiet, the ones to engage ---- */}
+      {(dueList.length > 0 || nurtureList.length > 0 || engageDueList.length > 0) && (
+        <div data-dash-todo style={isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", columnGap: 14, alignItems: "start" } : undefined}>
+          {dueList.length > 0 && (() => {
+            /* show a realistic ask, not the whole backlog. dueList is sorted
+               oldest-first, so the batch is genuinely the highest-priority slice —
+               and naming the rest as "queued" rather than "overdue" keeps a big
+               backlog from reading as failure every single morning. */
+            const cap = state.settings?.followUpDailyCap ?? DEFAULT_FOLLOWUP_DAILY_CAP;
+            const { batch, queued } = splitDueByCap(dueList, cap);
+            return (
+              <div style={{ background: "rgba(248,113,113,0.07)", border: `1px solid ${C.red}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
+                <Label>
+                  ⚑ Follow-ups — {batch.length} for today{queued.length ? ` · ${queued.length} queued` : ""}
+                </Label>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                  {batch.slice(0, 6).map((a) => (
+                    <div key={a.id} onClick={() => setModal({ kind: "application", entry: a })} style={{ display: "flex", justifyContent: "space-between", gap: 8, cursor: "pointer", fontSize: 13 }}>
+                      <span style={{ fontWeight: 700 }}>{a.company || "Unnamed"}</span>
+                      <span style={{ fontFamily: mono, fontSize: 11, color: C.red, flexShrink: 0 }}>due {followUpOf(a)}</span>
+                    </div>
+                  ))}
+                  {batch.length > 6 && <div style={{ fontSize: 11, color: C.muted }}>+ {batch.length - 6} more in today's batch</div>}
+                  {queued.length > 0 && (
+                    <div style={{ fontSize: 11, color: C.muted, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 6, marginTop: 2 }}>
+                      {queued.length} more waiting behind these — clear today's {batch.length} first. Oldest are at the top.
+                    </div>
+                  )}
                 </div>
-              ))}
-              {callStats.worstStage && (
-                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 8 }}>
-                  {["nostart", "opener"].includes(callStats.worstStage.key)
-                    ? "Most calls end at the opener — that's the first fifteen seconds, and it's the cheapest thing to rewrite."
-                    : callStats.worstStage.key === "pitch"
-                    ? "Calls reach the pitch and stop there. Worth shortening it and asking a question sooner."
-                    : callStats.worstStage.key === "objection"
-                    ? "You're getting to objections, which means the opener works. This is the stage that rewards rehearsal."
-                    : callStats.worstStage.key === "interest"
-                    ? "People are interested but not booking. The ask at the end is the thing to change."
-                    : "Most calls that connect end in a booking — keep doing what you're doing."}
-                </div>
-              )}
+              </div>
+            );
+          })()}
+
+          {/* going quiet */}
+          {nurtureList.length > 0 && (
+            <div style={{ background: "rgba(245,185,66,0.06)", border: `1px solid ${C.amber}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
+              <Label>
+                🌱 Nurture
+                {nurtureList.filter((c) => c._state === "plan").length > 0 ? ` — ${nurtureList.filter((c) => c._state === "plan").length} need a plan` : ""}
+                {nurtureList.filter((c) => c._state === "nurture").length > 0 ? `, ${nurtureList.filter((c) => c._state === "nurture").length} going quiet` : ""}
+                {nurtureList.filter((c) => c._state === "stale").length > 0 ? `, ${nurtureList.filter((c) => c._state === "stale").length} gone cold` : ""}
+              </Label>
+              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
+                No outreach in {NURTURE_FROM_DAYS}+ days (liking posts doesn&apos;t count). These aren&apos;t dead — they&apos;re the cheapest leads you have, because someone
+                already knows who you are. Tap one to pick a plan.
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {nurtureList.slice(0, 5).map((c) => (
+                  <div
+                    key={c.id}
+                    onClick={() => setContactCard({ contact: c, company: c._company, accountId: c._accountId })}
+                    style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 13, alignItems: "center", cursor: "pointer" }}
+                  >
+                    <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <ConnDot contact={c} />
+                      <strong>{c.name || "Unnamed"}</strong>
+                      <span style={{ color: C.muted }}> · {c._company}</span>
+                    </span>
+                    <span style={{ fontFamily: mono, fontSize: 10, color: c._state === "stale" ? C.muted : C.amber, flexShrink: 0 }}>
+                      {c._state === "plan" ? "PICK PLAN · " : ""}
+                      {daysSince(lastOutreachDate(c))}d{c._state === "stale" ? " cold" : ""}
+                    </span>
+                  </div>
+                ))}
+                {nurtureList.length > 5 && <div style={{ fontSize: 11, color: C.muted }}>+ {nurtureList.length - 5} more in Accounts → For nurture / Going quiet</div>}
+              </div>
             </div>
           )}
-        </div>
-      )}
 
-      {/* ---- outreach discipline ----
-          Sits above the funnel because it explains it: a low reply rate with
-          0.4 follow-ups per lead is a persistence problem, not a copy problem,
-          and those two get confused constantly. */}
-      {/* hidden when every lead opted out — a 0.0 average across an empty
-          denominator reads as failure rather than "nothing to measure" */}
-      {outreachStats.leads > 0 && (
-        <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
-          <Label>Outreach discipline</Label>
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
-            <div style={{ flex: "1 1 118px" }}>
-              <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: outreachStats.avgFollowUps >= 2 ? C.green : outreachStats.avgFollowUps >= 1 ? C.amber : C.red }}>
-                {outreachStats.avgFollowUps.toFixed(1)}
+          {engageDueList.length > 0 && (
+            <div style={{ background: "rgba(96,165,250,0.07)", border: `1px solid ${C.blue}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
+              <Label>💬 Engage — {engageDueList.length} due</Label>
+              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
+                Comment on something they posted. Cheaper than a follow-up and it keeps you visible between messages.
               </div>
-              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
-                follow-ups per lead
-                <div style={{ fontFamily: mono, fontSize: 9 }}>across {outreachStats.leads}</div>
-              </div>
-            </div>
-            <div style={{ flex: "1 1 118px" }}>
-              <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: outreachStats.oneAndDone > outreachStats.leads / 2 ? C.red : C.ink }}>{outreachStats.oneAndDone}</div>
-              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>open, never followed up</div>
-            </div>
-            <div style={{ flex: "1 1 118px" }}>
-              <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: outreachStats.liRate === null ? C.muted : outreachStats.liRate >= 40 ? C.green : C.amber }}>
-                {outreachStats.liRate === null ? "—" : `${outreachStats.liRate}%`}
-              </div>
-              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
-                LinkedIn accepted
-                {outreachStats.requested > 0 && (
-                  <span style={{ fontFamily: mono }}>
-                    {" "}
-                    ({outreachStats.accepted}/{outreachStats.requested})
-                  </span>
-                )}
-              </div>
-            </div>
-            {outreachStats.pending > 0 && (
-              <div style={{ flex: "1 1 118px" }}>
-                <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: C.amber }}>{outreachStats.pending}</div>
-                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>requests pending</div>
-              </div>
-            )}
-          </div>
-          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 10 }}>
-            {outreachStats.avgFollowUps < 1
-              ? "Under one follow-up per lead. Most replies come from the second or third touch, so this is the cheapest thing to change."
-              : outreachStats.avgFollowUps < 2
-              ? "Roughly one follow-up each. Two or three is where reply rates usually move."
-              : "Leads are being worked properly — a weak reply rate here points at the copy, not the persistence."}
-            {outreachStats.optedOut > 0 && (
-              <>
-                {" "}
-                <span style={{ color: C.muted }}>
-                  {outreachStats.optedOut} marked &ldquo;no follow-up needed&rdquo; {outreachStats.optedOut === 1 ? "is" : "are"} left out of these numbers.
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* donut analytics — by status, by source, or warm/cold outreach */}
-      <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
-          <Label>Pipeline analytics</Label>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {[
-              ["status", "By status"],
-              ["source", "Where found"],
-              ["outreach", "Warm vs cold"],
-            ].map(([k, l]) => (
-              <button
-                key={k}
-                onClick={() => setDonutMode(k)}
-                style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "5px 10px", borderRadius: 20, border: `1px solid ${donutMode === k ? C.amber : C.panelEdge}`, background: donutMode === k ? "rgba(245,185,66,0.12)" : "transparent", color: donutMode === k ? C.amber : C.muted, cursor: "pointer" }}
-              >
-                {l}
-              </button>
-            ))}
-          </div>
-        </div>
-        <Donut
-          /* the analytics card spans a full column on desktop, so the chart
-             should use it rather than floating in the corner */
-          size={isDesktop ? 220 : 140}
-          centerLabel={donutMode === "status" ? "BY STATUS" : donutMode === "source" ? "BY SOURCE" : "OUTREACH"}
-          data={
-            donutMode === "status"
-              ? /* stage counts collapse converged duplicates — one company+role
-                   at screening is one screening slice, not one per contact */
-                (() => {
-                  const counted = collapseCountedEntries(apps);
-                  return APP_STATUSES.map((s) => ({ label: statusLabel(s), value: counted.filter((a) => (a.status ?? "") === s).length, color: statusDonutColor(s) }));
-                })()
-              : donutMode === "source"
-              ? (() => {
-                  const buckets = new Map();
-                  const bump = (label) => buckets.set(label, (buckets.get(label) || 0) + 1);
-                  apps.forEach((a) => {
-                    if (a.source === "Job board") {
-                      bump(a.jobBoardName ? a.jobBoardName : "Job board (unspecified)");
-                    } else if (a.source === "Accounts") {
-                      bump("Accounts");
-                    } else if (a.source && APP_SOURCES.includes(a.source)) {
-                      bump(a.source);
-                    } else {
-                      bump("Not set");
-                    }
-                  });
-                  return Array.from(buckets.entries()).map(([label, value]) => ({ label, value }));
-                })()
-              : [
-                  { label: "Warm", value: apps.filter((a) => a.outreachKind === "warm").length },
-                  { label: "Cold", value: apps.filter((a) => a.outreachKind === "cold").length },
-                  { label: "Untagged (in outreach)", value: apps.filter((a) => isOutreach(a) && !a.outreachKind).length },
-                ]
-          }
-        />
-        {donutMode === "source" && (
-          <div style={{ fontSize: 11, color: C.muted, marginTop: 8 }}>
-            Job board entries are broken out by the specific board you named (e.g. Onlinejobs.ph, Upwork) instead of a generic "Job board" bucket.
-          </div>
-        )}
-        {donutMode === "outreach" && (
-          <div style={{ fontSize: 11, color: C.muted, marginTop: 8 }}>
-            Outreached account contacts are included automatically (they sync into the pipeline). Warm/cold tags are kept even after status moves on. "Untagged" is only entries still sitting in outreach status. Warm converts 4–10x better than cold.
-          </div>
-        )}
-      </div>
-
-      {/* funnel tracker — fully derived from the pipeline, lives on the Dashboard now */}
-      <div style={{ marginBottom: 14 }}>
-        <Label>Funnel (auto from Pipeline)</Label>
-        <div style={{ marginTop: 8 }}>{renderFunnelSection()}</div>
-      </div>
-
-      {/* ---- projections ----
-          What a client takes, from your own map of the sales process, and
-          separately what an offer takes — each a what-if you can type over */}
-      <div data-dash-proj="sales" style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
-        <Label>📈 Client projection</Label>
-        <ProjectionCard st={state} kind="sales" isDesktop={isDesktop} onSave={saveProjection} onEditProcess={() => setProcessEditor(true)} />
-      </div>
-      <div data-dash-proj="jobs" style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
-        <Label>📈 Job application projection</Label>
-        <ProjectionCard st={state} kind="jobs" isDesktop={isDesktop} onSave={saveProjection} />
-      </div>
-
-      {/* due follow-ups queue */}
-      {nurtureList.length > 0 && (
-        <div style={{ background: "rgba(245,185,66,0.06)", border: `1px solid ${C.amber}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
-          <Label>
-            🌱 Nurture
-            {nurtureList.filter((c) => c._state === "plan").length > 0 ? ` — ${nurtureList.filter((c) => c._state === "plan").length} need a plan` : ""}
-            {nurtureList.filter((c) => c._state === "nurture").length > 0 ? `, ${nurtureList.filter((c) => c._state === "nurture").length} going quiet` : ""}
-            {nurtureList.filter((c) => c._state === "stale").length > 0 ? `, ${nurtureList.filter((c) => c._state === "stale").length} gone cold` : ""}
-          </Label>
-          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
-            No outreach in {NURTURE_FROM_DAYS}+ days (liking posts doesn&apos;t count). These aren&apos;t dead — they&apos;re the cheapest leads you have, because someone
-            already knows who you are. Tap one to pick a plan.
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {nurtureList.slice(0, 5).map((c) => (
-              <div
-                key={c.id}
-                onClick={() => setContactCard({ contact: c, company: c._company, accountId: c._accountId })}
-                style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 13, alignItems: "center", cursor: "pointer" }}
-              >
-                <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  <ConnDot contact={c} />
-                  <strong>{c.name || "Unnamed"}</strong>
-                  <span style={{ color: C.muted }}> · {c._company}</span>
-                </span>
-                <span style={{ fontFamily: mono, fontSize: 10, color: c._state === "stale" ? C.muted : C.amber, flexShrink: 0 }}>
-                  {c._state === "plan" ? "PICK PLAN · " : ""}
-                  {daysSince(lastOutreachDate(c))}d{c._state === "stale" ? " cold" : ""}
-                </span>
-              </div>
-            ))}
-            {nurtureList.length > 5 && <div style={{ fontSize: 11, color: C.muted }}>+ {nurtureList.length - 5} more in Accounts → For nurture / Going quiet</div>}
-          </div>
-        </div>
-      )}
-
-      {engageDueList.length > 0 && (
-        <div style={{ background: "rgba(96,165,250,0.07)", border: `1px solid ${C.blue}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
-          <Label>💬 Engage — {engageDueList.length} due</Label>
-          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
-            Comment on something they posted. Cheaper than a follow-up and it keeps you visible between messages.
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {engageDueList.slice(0, 5).map((c) => (
-              <div key={c.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 13, alignItems: "center" }}>
-                <span
-                  onClick={() => setContactCard({ contact: c, company: c._company, accountId: c._accountId })}
-                  title="Open contact"
-                  style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", cursor: "pointer" }}
-                >
-                  <ConnDot contact={c} />
-                  <strong>{c.name || "Unnamed"}</strong>
-                  <span style={{ color: C.muted }}> · {c._company}</span>
-                </span>
-                <span style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                  {engagementOverdueDays(c) > 0 && <span style={{ fontFamily: mono, fontSize: 10, color: C.muted }}>{engagementOverdueDays(c)}d</span>}
-                  {c.linkedin && (
-                    <a
-                      href={c.linkedin.startsWith("http") ? c.linkedin : "https://" + c.linkedin}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ color: C.blue, fontSize: 12, textDecoration: "none" }}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {engageDueList.slice(0, 5).map((c) => (
+                  <div key={c.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 13, alignItems: "center" }}>
+                    <span
+                      onClick={() => setContactCard({ contact: c, company: c._company, accountId: c._accountId })}
+                      title="Open contact"
+                      style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", cursor: "pointer" }}
                     >
-                      open →
-                    </a>
-                  )}
-                  {/* clearing it from here is the point — going to their profile
-                      and then having to open the account to record it is the
-                      friction that leaves this list permanently full */}
-                  <Btn color={C.green} onClick={() => markEngaged(c._accountId, c.id)} style={{ padding: "4px 9px", fontSize: 11 }}>
-                    ✓ Engaged
-                  </Btn>
-                </span>
+                      <ConnDot contact={c} />
+                      <strong>{c.name || "Unnamed"}</strong>
+                      <span style={{ color: C.muted }}> · {c._company}</span>
+                    </span>
+                    <span style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                      {engagementOverdueDays(c) > 0 && <span style={{ fontFamily: mono, fontSize: 10, color: C.muted }}>{engagementOverdueDays(c)}d</span>}
+                      {c.linkedin && (
+                        <a
+                          href={c.linkedin.startsWith("http") ? c.linkedin : "https://" + c.linkedin}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: C.blue, fontSize: 12, textDecoration: "none" }}
+                        >
+                          open →
+                        </a>
+                      )}
+                      {/* clearing it from here is the point — going to their profile
+                          and then having to open the account to record it is the
+                          friction that leaves this list permanently full */}
+                      <Btn color={C.green} onClick={() => markEngaged(c._accountId, c.id)} style={{ padding: "4px 9px", fontSize: 11 }}>
+                        ✓ Engaged
+                      </Btn>
+                    </span>
+                  </div>
+                ))}
+                {engageDueList.length > 5 && <div style={{ fontSize: 11, color: C.muted }}>+ {engageDueList.length - 5} more in Accounts → Engage</div>}
               </div>
-            ))}
-            {engageDueList.length > 5 && <div style={{ fontSize: 11, color: C.muted }}>+ {engageDueList.length - 5} more in Accounts → Engage</div>}
-          </div>
+            </div>
+          )}
+
         </div>
       )}
 
-      {dueList.length > 0 && (() => {
-        /* show a realistic ask, not the whole backlog. dueList is sorted
-           oldest-first, so the batch is genuinely the highest-priority slice —
-           and naming the rest as "queued" rather than "overdue" keeps a big
-           backlog from reading as failure every single morning. */
-        const cap = state.settings?.followUpDailyCap ?? DEFAULT_FOLLOWUP_DAILY_CAP;
-        const { batch, queued } = splitDueByCap(dueList, cap);
-        return (
-          <div style={{ background: "rgba(248,113,113,0.07)", border: `1px solid ${C.red}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
-            <Label>
-              ⚑ Follow-ups — {batch.length} for today{queued.length ? ` · ${queued.length} queued` : ""}
-            </Label>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
-              {batch.slice(0, 6).map((a) => (
-                <div key={a.id} onClick={() => setModal({ kind: "application", entry: a })} style={{ display: "flex", justifyContent: "space-between", gap: 8, cursor: "pointer", fontSize: 13 }}>
-                  <span style={{ fontWeight: 700 }}>{a.company || "Unnamed"}</span>
-                  <span style={{ fontFamily: mono, fontSize: 11, color: C.red, flexShrink: 0 }}>due {followUpOf(a)}</span>
-                </div>
-              ))}
-              {batch.length > 6 && <div style={{ fontSize: 11, color: C.muted }}>+ {batch.length - 6} more in today's batch</div>}
-              {queued.length > 0 && (
-                <div style={{ fontSize: 11, color: C.muted, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 6, marginTop: 2 }}>
-                  {queued.length} more waiting behind these — clear today's {batch.length} first. Oldest are at the top.
+      {/* ---- the numbers, folded away ---- */}
+      <DashSection
+        id="calls"
+        icon="☎"
+        title="Calls & outreach"
+        open={!!dashOpen.calls}
+        onToggle={() => toggleDash("calls")}
+        summary={`${callStats.total ? `${callStats.recent} calls in 30 days · ${callStats.connectRate == null ? "—" : `${callStats.connectRate}%`} reached · ${callStats.booked} booked` : "No calls logged yet"}${outreachStats.leads ? ` · ${outreachStats.avgFollowUps.toFixed(1)} follow-ups per lead` : ""}`}
+      >
+        <div style={two}>
+              {/* ---- call metrics ----
+                  Only shown once you've actually made calls — an empty card teaching
+                  you about connect rates before you've dialled anyone is clutter. */}
+              {callStats.total > 0 && (
+                <div data-dash-calls style={{ minWidth: 0, marginBottom: 14 }}>
+                  <Label>☎ Calls</Label>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
+                    <div style={{ flex: "1 1 104px" }}>
+                      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: C.ink }}>{callStats.recent}</div>
+                      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
+                        calls · 30 days
+                        <div style={{ fontFamily: mono, fontSize: 9 }}>{callStats.total} all time</div>
+                      </div>
+                    </div>
+                    <div style={{ flex: "1 1 104px" }}>
+                      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: callStats.connectRate === null ? C.muted : callStats.connectRate >= 20 ? C.green : callStats.connectRate >= 10 ? C.amber : C.red }}>
+                        {callStats.connectRate === null ? "—" : `${callStats.connectRate}%`}
+                      </div>
+                      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
+                        reached someone
+                        <div style={{ fontFamily: mono, fontSize: 9 }}>
+                          {callStats.connects}/{callStats.recent}
+                        </div>
+                      </div>
+                    </div>
+                    <div style={{ flex: "1 1 104px" }}>
+                      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: callStats.booked ? C.green : C.muted }}>{callStats.booked}</div>
+                      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>meetings booked</div>
+                    </div>
+                  </div>
+
+                  {/* where conversations die — the part the funnel can't show */}
+                  {callStats.spread.length > 0 && (
+                    <div style={{ marginTop: 12, paddingTop: 10, borderTop: `1px solid ${C.panelEdge}` }}>
+                      <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted, marginBottom: 6 }}>FURTHEST STAGE REACHED</div>
+                      {callStats.spread.map((x) => (
+                        <div key={x.key} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, marginBottom: 3 }}>
+                          <span style={{ color: x.key === "booked" ? C.green : C.ink, minWidth: 0, flexShrink: 0, width: 128, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.label}</span>
+                          <span style={{ flex: 1, height: 5, background: C.bg, borderRadius: 3, overflow: "hidden", minWidth: 30 }}>
+                            <span style={{ display: "block", height: "100%", width: `${Math.round((x.n / callStats.staged) * 100)}%`, background: x.key === "booked" ? C.green : x.key === "nostart" || x.key === "opener" ? C.red : C.amber, borderRadius: 3 }} />
+                          </span>
+                          <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0 }}>{x.n}</span>
+                        </div>
+                      ))}
+                      {callStats.worstStage && (
+                        <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 8 }}>
+                          {["nostart", "opener"].includes(callStats.worstStage.key)
+                            ? "Most calls end at the opener — that's the first fifteen seconds, and it's the cheapest thing to rewrite."
+                            : callStats.worstStage.key === "pitch"
+                            ? "Calls reach the pitch and stop there. Worth shortening it and asking a question sooner."
+                            : callStats.worstStage.key === "objection"
+                            ? "You're getting to objections, which means the opener works. This is the stage that rewards rehearsal."
+                            : callStats.worstStage.key === "interest"
+                            ? "People are interested but not booking. The ask at the end is the thing to change."
+                            : "Most calls that connect end in a booking — keep doing what you're doing."}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
-          </div>
-        );
-      })()}
+
+              {/* ---- outreach discipline ----
+                  Sits above the funnel because it explains it: a low reply rate with
+                  0.4 follow-ups per lead is a persistence problem, not a copy problem,
+                  and those two get confused constantly. */}
+              {/* hidden when every lead opted out — a 0.0 average across an empty
+                  denominator reads as failure rather than "nothing to measure" */}
+              {outreachStats.leads > 0 && (
+                <div data-dash-outreach style={{ minWidth: 0, marginBottom: 14 }}>
+                  <Label>Outreach discipline</Label>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
+                    <div style={{ flex: "1 1 118px" }}>
+                      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: outreachStats.avgFollowUps >= 2 ? C.green : outreachStats.avgFollowUps >= 1 ? C.amber : C.red }}>
+                        {outreachStats.avgFollowUps.toFixed(1)}
+                      </div>
+                      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
+                        follow-ups per lead
+                        <div style={{ fontFamily: mono, fontSize: 9 }}>across {outreachStats.leads}</div>
+                      </div>
+                    </div>
+                    <div style={{ flex: "1 1 118px" }}>
+                      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: outreachStats.oneAndDone > outreachStats.leads / 2 ? C.red : C.ink }}>{outreachStats.oneAndDone}</div>
+                      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>open, never followed up</div>
+                    </div>
+                    <div style={{ flex: "1 1 118px" }}>
+                      <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: outreachStats.liRate === null ? C.muted : outreachStats.liRate >= 40 ? C.green : C.amber }}>
+                        {outreachStats.liRate === null ? "—" : `${outreachStats.liRate}%`}
+                      </div>
+                      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>
+                        LinkedIn accepted
+                        {outreachStats.requested > 0 && (
+                          <span style={{ fontFamily: mono }}>
+                            {" "}
+                            ({outreachStats.accepted}/{outreachStats.requested})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {outreachStats.pending > 0 && (
+                      <div style={{ flex: "1 1 118px" }}>
+                        <div style={{ fontFamily: mono, fontSize: 22, fontWeight: 800, color: C.amber }}>{outreachStats.pending}</div>
+                        <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.4 }}>requests pending</div>
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 10 }}>
+                    {outreachStats.avgFollowUps < 1
+                      ? "Under one follow-up per lead. Most replies come from the second or third touch, so this is the cheapest thing to change."
+                      : outreachStats.avgFollowUps < 2
+                      ? "Roughly one follow-up each. Two or three is where reply rates usually move."
+                      : "Leads are being worked properly — a weak reply rate here points at the copy, not the persistence."}
+                    {outreachStats.optedOut > 0 && (
+                      <>
+                        {" "}
+                        <span style={{ color: C.muted }}>
+                          {outreachStats.optedOut} marked &ldquo;no follow-up needed&rdquo; {outreachStats.optedOut === 1 ? "is" : "are"} left out of these numbers.
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+
+        </div>
+        {!callStats.total && !outreachStats.leads && <div style={{ fontSize: 12, color: C.muted }}>Nothing to measure yet — log a call or a follow-up and the numbers start here.</div>}
+      </DashSection>
+      <DashSection id="sales" icon="📈" title="Client projection — outreach" open={!!dashOpen.sales} onToggle={() => toggleDash("sales")} summary={S ? `${fmtNeed(S.overall)} ${S.rows[0].name.toLowerCase()} per ${finalNoun(S.final)} · ${perMonth(S)}` : ""}>
+        <div data-dash-proj="sales">
+          <ProjectionCard st={state} kind="sales" isDesktop={isDesktop} onSave={saveProjection} onEditProcess={() => setProcessEditor(true)} />
+        </div>
+      </DashSection>
+      <DashSection id="jobs" icon="📈" title="Job application projection" open={!!dashOpen.jobs} onToggle={() => toggleDash("jobs")} summary={J ? `${fmtNeed(J.overall)} ${J.rows[0].name.toLowerCase()} per ${finalNoun(J.final)} · ${perMonth(J)}` : ""}>
+        <div data-dash-proj="jobs">
+          <ProjectionCard st={state} kind="jobs" isDesktop={isDesktop} onSave={saveProjection} />
+        </div>
+      </DashSection>
+      <DashSection id="pipeline" icon="📊" title="Pipeline analytics & funnel" open={!!dashOpen.pipeline} onToggle={() => toggleDash("pipeline")} summary={`${apps.filter(isOpenApp).length} active · ${totals.offers} ${totals.offers === 1 ? "offer" : "offers"} · ${apps.length} in the pipeline`}>
+        <div style={two}>
+              {/* donut analytics — by status, by source, or warm/cold outreach */}
+              <div data-dash-donut style={{ minWidth: 0, marginBottom: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
+                  <Label>Pipeline analytics</Label>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {[
+                      ["status", "By status"],
+                      ["source", "Where found"],
+                      ["outreach", "Warm vs cold"],
+                    ].map(([k, l]) => (
+                      <button
+                        key={k}
+                        onClick={() => setDonutMode(k)}
+                        style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "5px 10px", borderRadius: 20, border: `1px solid ${donutMode === k ? C.amber : C.panelEdge}`, background: donutMode === k ? "rgba(245,185,66,0.12)" : "transparent", color: donutMode === k ? C.amber : C.muted, cursor: "pointer" }}
+                      >
+                        {l}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <Donut
+                  /* the analytics card spans a full column on desktop, so the chart
+                     should use it rather than floating in the corner */
+                  size={isDesktop ? 220 : 140}
+                  centerLabel={donutMode === "status" ? "BY STATUS" : donutMode === "source" ? "BY SOURCE" : "OUTREACH"}
+                  data={
+                    donutMode === "status"
+                      ? /* stage counts collapse converged duplicates — one company+role
+                           at screening is one screening slice, not one per contact */
+                        (() => {
+                          const counted = collapseCountedEntries(apps);
+                          return APP_STATUSES.map((s) => ({ label: statusLabel(s), value: counted.filter((a) => (a.status ?? "") === s).length, color: statusDonutColor(s) }));
+                        })()
+                      : donutMode === "source"
+                      ? (() => {
+                          const buckets = new Map();
+                          const bump = (label) => buckets.set(label, (buckets.get(label) || 0) + 1);
+                          apps.forEach((a) => {
+                            if (a.source === "Job board") {
+                              bump(a.jobBoardName ? a.jobBoardName : "Job board (unspecified)");
+                            } else if (a.source === "Accounts") {
+                              bump("Accounts");
+                            } else if (a.source && APP_SOURCES.includes(a.source)) {
+                              bump(a.source);
+                            } else {
+                              bump("Not set");
+                            }
+                          });
+                          return Array.from(buckets.entries()).map(([label, value]) => ({ label, value }));
+                        })()
+                      : [
+                          { label: "Warm", value: apps.filter((a) => a.outreachKind === "warm").length },
+                          { label: "Cold", value: apps.filter((a) => a.outreachKind === "cold").length },
+                          { label: "Untagged (in outreach)", value: apps.filter((a) => isOutreach(a) && !a.outreachKind).length },
+                        ]
+                  }
+                />
+                {donutMode === "source" && (
+                  <div style={{ fontSize: 11, color: C.muted, marginTop: 8 }}>
+                    Job board entries are broken out by the specific board you named (e.g. Onlinejobs.ph, Upwork) instead of a generic "Job board" bucket.
+                  </div>
+                )}
+                {donutMode === "outreach" && (
+                  <div style={{ fontSize: 11, color: C.muted, marginTop: 8 }}>
+                    Outreached account contacts are included automatically (they sync into the pipeline). Warm/cold tags are kept even after status moves on. "Untagged" is only entries still sitting in outreach status. Warm converts 4–10x better than cold.
+                  </div>
+                )}
+              </div>
+
+              {/* funnel tracker — fully derived from the pipeline, lives on the Dashboard now */}
+              <div style={{ marginBottom: 14 }}>
+                <Label>Funnel (auto from Pipeline)</Label>
+                <div style={{ marginTop: 8 }}>{renderFunnelSection()}</div>
+              </div>
+
+        </div>
+      </DashSection>
 
       {coachError && (
         <div style={{ marginTop: 12, background: "rgba(248,113,113,0.08)", border: `1px solid ${C.red}`, borderRadius: 10, padding: "10px 12px", fontSize: 13, color: C.red }}>
@@ -14166,20 +14680,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 </div>
               </div>
             )}
-            {(state.callRuns || []).length > 0 && !runSession && (
-              <div style={{ fontSize: 11, color: C.muted, marginBottom: 10 }}>
-                Past runs:{" "}
-                {(state.callRuns || []).slice(0, 5).map((r) => (
-                  <button
-                    key={r.id}
-                    onClick={() => setRunSummary(r)}
-                    style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 10, fontSize: 10, padding: "2px 8px", marginRight: 4, cursor: "pointer" }}
-                  >
-                    {new Date(r.startedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })} · {r.summary?.counts?.calls || 0} calls
-                  </button>
-                ))}
-              </div>
-            )}
+            {/* past runs: the last one on a line, the rest a tap away */}
+            {!runSession && <PastRunsBar runs={state.callRuns} onOpen={setRunSummary} />}
 
             {(() => {
               /* the plan lives on its own view; here just the count */
@@ -21655,6 +22157,285 @@ function projectionText(PR) {
 }
 
 /* ============================================================
+   WHAT-IFS — "how long to get 5 clients?", "what if 2% of my dials booked
+   a meeting?", "what would 5,000 dials bring?"
+
+   A scenario on the sales process: a target (and a date), a pace — a day,
+   a week or a month of it — a one-off volume at any stage, rates for any
+   stage, or one across stages ("2% of dials book a meeting": the stages
+   between keep their rates and the last one takes up the rest). Everything
+   the user didn't say is filled in two ways, side by side: from what
+   they've actually done (measured; assumed where there's no data yet), and
+   from their projection (the rates and pace they set on the Dashboard,
+   measured where they didn't). Worked out by the app, every number labelled
+   with where it came from. Nothing is saved unless they ask.
+   ============================================================ */
+const WI_SRC = {
+  whatif: { label: "what-if", color: C.blue },
+  projected: { label: "projected", color: C.green },
+  actual: { label: "actual", color: C.muted },
+  assumed: { label: "assumed", color: C.amber },
+  unset: { label: "not set", color: C.amber },
+};
+/* a working day is a fifth of a week; a month is 12/52 of a year's weeks */
+const WI_PER = { day: 5, week: 1, fortnight: 1 / 2, month: 12 / 52, quarter: 4 / 52, year: 1 / 52 };
+const WI_PER_WORDS = { daily: "day", weekly: "week", biweekly: "fortnight", monthly: "month", quarterly: "quarter", yearly: "year", annually: "year", annual: "year" };
+const wiPer = (p) => {
+  const k = String(p ?? "").trim().toLowerCase().replace(/^(a|an|per|each|every)\s+/, "");
+  const w = WI_PER_WORDS[k] || k.replace(/s$/, "");
+  return Object.prototype.hasOwnProperty.call(WI_PER, w) ? w : null;
+};
+/* what people call a stage, when it isn't the stage's name */
+const WI_STAGE_WORDS = { call: "dial", calls: "dial", calling: "dial", conversation: "connect", conversations: "connect", pickup: "connect", pickups: "connect", appointment: "meet", appointments: "meet", demo: "meet", demos: "meet", win: "won", wins: "won", deal: "won", deals: "won", close: "won", closes: "won", closed: "won", closing: "won" };
+/* the question as the assistant (or a test) puts it → what the app can use,
+   and anything it couldn't place */
+function wiSpec(st, q = {}) {
+  const src = q && typeof q === "object" && !Array.isArray(q) ? q : {};
+  const stages = projStages(st?.settings?.projection);
+  const find = (k) => {
+    if (k == null || k === "") return -1;
+    const key = String(k).trim().toLowerCase();
+    const bare = (s) => s.replace(/s$/, "");
+    const exact = stages.findIndex((s) => s.sid.toLowerCase() === key || s.name.toLowerCase() === key || bare(s.name.toLowerCase()) === bare(key));
+    if (exact >= 0) return exact;
+    /* "booking", "connect rate", "proposal", "calls" → the one stage with a word that starts the same */
+    const word = key.replace(/\b(rate|rates|ratio|percent|percentage)\b|%/g, " ").trim().split(/\s+/)[0] || "";
+    const stem = (WI_STAGE_WORDS[word] || word).slice(0, 4);
+    if (stem.length < 3) return -1;
+    const hits = stages.map((s, i) => [i, `${s.sid} ${s.name}`.toLowerCase().split(/[^a-z0-9]+/)]).filter(([, ws]) => ws.some((w) => w.startsWith(stem)));
+    return hits.length === 1 ? hits[0][0] : -1;
+  };
+  const unknown = [];
+  /* wins come whole */
+  const target = num(src.target) >= 1 ? Math.round(+src.target) : null;
+  if (src.target != null && target == null) unknown.push(`target ${src.target}`);
+  const by = isIsoDay(src.by) ? src.by : "";
+  if (src.by && !by) unknown.push(`by ${src.by}`);
+  let per = "week";
+  if (src.per != null && src.per !== "") {
+    per = wiPer(src.per) || "week";
+    if (!wiPer(src.per)) unknown.push(`per ${src.per} (read as a week)`);
+  }
+  const pace = num(src.pace) != null && +src.pace >= 0 ? { n: +src.pace, per, weekly: +src.pace * WI_PER[per] } : null;
+  if (src.pace != null && !pace) unknown.push(`pace ${src.pace}`);
+  const rates = {};
+  Object.entries(src.rates && typeof src.rates === "object" ? src.rates : {}).forEach(([k, v]) => {
+    const i = find(k);
+    if (i <= 0 || clampPct(v) == null) return unknown.push(`${k} ${v}`);
+    rates[stages[i].sid] = clampPct(v);
+  });
+  const spans = (Array.isArray(src.spans) ? src.spans : [])
+    .map((s) => {
+      const a = find(s?.from ?? stages[0].sid);
+      const b = find(s?.to);
+      if (a < 0 || b <= a || clampPct(s?.rate) == null) {
+        unknown.push(`${s?.from || "?"} → ${s?.to || "?"} ${s?.rate ?? ""}`.trim());
+        return null;
+      }
+      return { from: a, to: b, rate: clampPct(s.rate) };
+    })
+    .filter(Boolean)
+    .slice(0, 4);
+  let volume = null;
+  if (src.volume != null) {
+    const v = typeof src.volume === "object" ? src.volume : { n: src.volume };
+    const at = find(v.stage ?? stages[0].sid);
+    if (at >= 0 && num(v.n) > 0) volume = { at, n: +v.n };
+    else unknown.push(`volume ${JSON.stringify(src.volume)}`);
+  }
+  return { stages, target, by, pace, rates, spans, volume, unknown };
+}
+/* one way of filling in the rest: "actual" or "projected" */
+function wiScenario(st, spec, basis) {
+  const saved = st?.settings?.projection || NO_PROJ_CFG;
+  const mine = basis === "projected";
+  const cfg = {
+    stages: saved.stages,
+    target: spec.target ?? saved.target ?? null,
+    /* "how long to 5 clients?" asks for when — a date saved for another target doesn't apply */
+    by: spec.by || (spec.target == null ? saved.by || null : null),
+    pace: spec.pace ? spec.pace.weekly : mine ? saved.pace ?? null : null,
+    rates: { ...(mine ? saved.rates || {} : {}), ...spec.rates },
+  };
+  const warnings = [];
+  const spanned = new Set();
+  let P = salesProjection(st, cfg);
+  if (spec.spans.length) {
+    spec.spans.forEach((sp) => {
+      const between = P.rows.slice(sp.from + 1, sp.to).reduce((p, r) => p * r.rate, 1);
+      const a = P.rows[sp.from].name.toLowerCase();
+      const b = P.rows[sp.to].name.toLowerCase();
+      if (!(between > 0)) return warnings.push(`${sp.rate}% of ${a} → ${b} can't happen while a stage between them is at 0%`);
+      let need = sp.rate / 100 / between;
+      if (need > 1) {
+        warnings.push(`${sp.rate}% of ${a} → ${b} is more than the stages between allow (${fmtRate(between)} of ${a} get that far) — counted as all of them`);
+        need = 1;
+      }
+      cfg.rates[P.rows[sp.to].sid] = Math.round(need * 1e5) / 1e3;
+      spanned.add(P.rows[sp.to].sid);
+    });
+    P = salesProjection(st, cfg);
+  }
+  const srcOf = (r) => (r.src === "yours" ? (spanned.has(r.sid) || r.sid in spec.rates ? "whatif" : "projected") : r.src === "measured" ? "actual" : "assumed");
+  const rows = P.rows.map((r, k) => ({ sid: r.sid, name: r.name, n: r.n, rate: k ? r.rate : 1, src: k ? srcOf(r) : "", per: r.per, measured: r.measured, prevN: r.prevN, small: !!r.small, spanned: spanned.has(r.sid) }));
+  let volume = null;
+  if (spec.volume) {
+    const { at, n } = spec.volume;
+    const conv = (a, b) => rows.slice(a + 1, b + 1).reduce((p, x) => p * x.rate, 1);
+    const counts = rows.map((r, k) => (k === at ? n : k > at ? n * conv(at, k) : conv(k, at) > 0 ? n / conv(k, at) : Infinity));
+    const weeks = P.pace > 0 && Number.isFinite(counts[0]) ? counts[0] / P.pace : Infinity;
+    /* "5,000 dials by March": the pace that takes */
+    const left = spec.by ? dayDiff(today(), spec.by) / 7 : null;
+    volume = { at, n, counts, final: counts[counts.length - 1], weeks, eta: Number.isFinite(weeks) ? addDays(today(), Math.ceil(weeks * 7)) : "", by: spec.by || "", weeksLeft: left, byPace: left > 0 && Number.isFinite(counts[0]) ? counts[0] / left : null };
+  }
+  /* a date with no target: how many by then, at the pace — plus what's in play */
+  let reach = null;
+  if (spec.by && spec.target == null && !spec.volume) {
+    const weeksLeft = dayDiff(today(), spec.by) / 7;
+    const first = P.pace > 0 && weeksLeft > 0 ? P.pace * weeksLeft : 0;
+    const fromNew = first > 0 && P.overall > 0 && Number.isFinite(P.overall) ? first / P.overall : 0;
+    const inPlay = P.target.expected || 0;
+    reach = { by: spec.by, weeksLeft, first, fromNew, inPlay, total: fromNew + inPlay };
+  }
+  return {
+    basis,
+    rows,
+    pace: P.pace,
+    paceSrc: spec.pace ? "whatif" : P.paceSrc === "yours" ? "projected" : P.paceSrc === "measured" ? "actual" : "unset",
+    measuredPace: P.measuredPace,
+    overall: P.overall,
+    closingRate: P.closingRate,
+    closingFrom: P.closingFrom,
+    target: { ...P.target },
+    volume,
+    reach,
+    warnings,
+    assumed: rows.filter((r, k) => k && r.src === "assumed").map((r) => r.name),
+    unit: rows[0].name,
+    final: P.final,
+    /* the whole projection behind it, for the projection tool's text — not kept on the card */
+    P,
+  };
+}
+/* what the user said, in their terms */
+function wiSaid(spec) {
+  const S = spec.stages;
+  const last = S[S.length - 1];
+  const noun = finalNoun(last.name);
+  const out = [];
+  if (spec.target != null) out.push(`🎯 ${fmtNeed(spec.target)} ${noun}${spec.target === 1 ? "" : "s"}`);
+  if (spec.by) out.push(`📅 by ${fmtDay(spec.by)}`);
+  if (spec.pace) out.push(`⏱ ${fmtNeed(spec.pace.n)} ${S[0].name.toLowerCase()} a ${spec.pace.per}${spec.pace.per !== "week" ? ` (≈ ${fmtNeed(spec.pace.weekly)} a week)` : ""}`);
+  if (spec.volume) out.push(`Σ ${fmtNeed(spec.volume.n)} ${S[spec.volume.at].name.toLowerCase()}${spec.volume.at === 0 ? " in all" : ""}`);
+  Object.entries(spec.rates).forEach(([sid, v]) => {
+    const i = S.findIndex((s) => s.sid === sid);
+    if (i > 0) out.push(`📈 ${v}% of ${S[i - 1].name.toLowerCase()} → ${S[i].name.toLowerCase()}`);
+  });
+  spec.spans.forEach((sp) => out.push(`📈 ${sp.rate}% of ${S[sp.from].name.toLowerCase()} → ${S[sp.to].name.toLowerCase()}`));
+  return out;
+}
+/* the what-if, both ways — plain data, kept on the card as it was */
+function wiCompute(st, q = {}) {
+  const spec = wiSpec(st, q);
+  const strip = ({ P: _whole, ...sc }) => sc;
+  const actual = strip(wiScenario(st, spec, "actual"));
+  const projected = strip(wiScenario(st, spec, "projected"));
+  const key = (s) => JSON.stringify([s.rows.map((r) => Math.round(r.rate * 1e6)), Math.round(s.pace * 1e3)]);
+  return {
+    v: 1,
+    at: new Date().toISOString(),
+    q: JSON.parse(JSON.stringify(q && typeof q === "object" ? q : {})),
+    said: wiSaid(spec),
+    unknown: spec.unknown,
+    target: spec.target,
+    by: spec.by,
+    pace: spec.pace,
+    volume: spec.volume,
+    actual,
+    projected,
+    /* the projection has nothing of its own that differs here: one answer */
+    same: key(actual) === key(projected),
+  };
+}
+/* weeks, said briefly */
+const wiSpan = (w) => (w == null || !Number.isFinite(w) ? "never" : w < 1 ? "under a week" : w < 9 ? `${Math.round(w * 10) / 10} weeks` : w < 104 ? `~${Math.round(w / 4.345)} months` : `~${Math.round((w / 52) * 10) / 10} years`);
+/* one way's answer, in a line: when the target lands, what a date needs, or what a volume brings */
+function wiAnswer(sc, res) {
+  const last = sc.rows[sc.rows.length - 1];
+  const noun = finalNoun(last.name);
+  const unit = sc.unit.toLowerCase();
+  const T = sc.target;
+  const fin = (x) => x != null && Number.isFinite(x);
+  if (res.volume && sc.volume) {
+    const V = sc.volume;
+    const at = sc.rows[V.at].name.toLowerCase();
+    return {
+      big: `≈ ${fmtNeed(V.final)}`,
+      label: `${noun}${fmtNeed(V.final) === "1" ? "" : "s"} from ${fmtNeed(V.n)} ${at}`,
+      sub: V.by
+        ? V.byPace != null
+          ? `${V.at > 0 ? `takes ≈ ${fmtNeed(V.counts[0])} ${unit} — ` : ""}${fmtNeed(V.byPace)} a week to do it by ${fmtDay(V.by)}${sc.pace > 0 ? `, at ${fmtNeed(sc.pace)} now` : ""}`
+          : `${fmtDay(V.by)} has passed — pick a later date`
+        : `${V.at > 0 ? `takes ≈ ${fmtNeed(V.counts[0])} ${unit} — ` : ""}${sc.pace > 0 ? `${wiSpan(V.weeks)} at ${fmtNeed(sc.pace)} a week${V.eta && V.at === 0 ? ` (about ${fmtDay(V.eta)})` : ""}` : "no pace yet to say how long"}`,
+    };
+  }
+  if (sc.reach) {
+    const R = sc.reach;
+    if (!(R.weeksLeft > 0)) return { big: "!", label: `${fmtDay(R.by)} has passed`, sub: "pick a later date" };
+    const inPlay = R.inPlay > 0 ? `≈ ${fmtNeed(R.inPlay)} from what's in play` : "";
+    return {
+      big: `≈ ${fmtNeed(R.total)}`,
+      label: `${noun}${fmtNeed(R.total) === "1" ? "" : "s"} by ${fmtDay(R.by)}`,
+      sub: sc.pace > 0 ? `${fmtNeed(R.first)} ${unit} at ${fmtNeed(sc.pace)} a week${inPlay ? ` + ${inPlay}` : ""}` : `no pace yet${inPlay ? ` — ${inPlay}` : ""}`,
+    };
+  }
+  if (T.remaining <= 0) return { big: "✓", label: `${T.n} ${noun}${T.n === 1 ? "" : "s"} covered`, sub: `by what's in play — about ${fmtNeed(T.expected)} expected, if it converts at these rates` };
+  if (T.by && T.weeksLeft > 0) return { big: fmtNeed(T.requiredPace), label: `${unit} a week for ${T.n} by ${fmtDay(T.by)}`, sub: T.onPace ? `you're at ${fmtNeed(sc.pace)} — on pace` : `${fmtNeed(sc.pace)} a week now — ${fmtNeed(T.requiredPace - sc.pace)} short` };
+  if (T.by) return { big: "!", label: `${fmtDay(T.by)} has passed`, sub: "pick a later date" };
+  return {
+    big: fin(T.weeks) ? wiSpan(T.weeks) : "—",
+    label: `to ${T.n} ${noun}${T.n === 1 ? "" : "s"}`,
+    sub: fin(T.weeks) ? `about ${fmtDay(T.eta)} · ${fmtNeed(T.neededFirst)} more ${unit} at ${fmtNeed(sc.pace)} a week` : sc.pace > 0 ? `a rate on the way is 0%` : `${fmtNeed(T.neededFirst)} more ${unit} — no pace yet to say when`,
+  };
+}
+/* the what-if as text: for the chat history, and for the model */
+function wiText(res) {
+  const way = (sc, label) => {
+    const a = wiAnswer(sc, res);
+    const rates = sc.rows
+      .slice(1)
+      .map((r) => `${r.name.toLowerCase()} ${fmtRate(r.rate)} (${WI_SRC[r.src]?.label || r.src})`)
+      .join(", ");
+    return `${label}: ${a.big} ${a.label} — ${a.sub}. Pace ${fmtNeed(sc.pace)} ${sc.unit.toLowerCase()} a week (${WI_SRC[sc.paceSrc]?.label}); rates ${rates}; ${fmtNeed(sc.overall)} ${sc.unit.toLowerCase()} per ${finalNoun(sc.final)}.${sc.warnings.length ? ` ⚠ ${sc.warnings.join("; ")}.` : ""}`;
+  };
+  return [
+    `🔮 ${res.said.length ? `What-if, worked out by the app — the user said: ${res.said.join(" · ")}` : "Both ways, worked out by the app (no what-if given)"}${res.unknown.length ? ` (couldn't place: ${res.unknown.join(", ")})` : ""}.`,
+    res.same ? way(res.actual, "On their numbers") : `${way(res.actual, "On what they've actually done")}\n${way(res.projected, "On their projection")}`,
+    res.actual.assumed.length ? `Assumed (no data yet): ${res.actual.assumed.join(", ")}. Doesn't include how long a deal takes to close.` : "Doesn't include how long a deal takes to close.",
+  ].join("\n");
+}
+function whatIfMessage(st, q) {
+  const res = wiCompute(st, q);
+  return { role: "assistant", kind: "whatif", wi: JSON.parse(JSON.stringify(res)), text: wiText(res), at: Date.now() };
+}
+/* the what-if as the user's own projection — what "📌 Use as my projection" saves */
+function wiSaveAction(res) {
+  const sc = res?.projected;
+  if (!sc) return null;
+  const a = { type: "update_projection" };
+  if (res.target != null) a.target = res.target;
+  /* a date on its own asked "how many by then" — it isn't a goal to keep */
+  if (res.by && res.target != null) a.by = res.by;
+  if (res.pace) a.pace = Math.round(res.pace.weekly * 10) / 10;
+  const rates = {};
+  sc.rows.forEach((r, k) => {
+    if (k && r.src === "whatif") rates[r.sid] = Math.round(r.rate * 1000) / 10;
+  });
+  if (Object.keys(rates).length) a.rates = rates;
+  return Object.keys(a).length > 1 ? a : null;
+}
+
+/* ============================================================
    READ TOOLS
 
    The assistant's way to LOOK before it answers. A digest of the CRM fits
@@ -21698,7 +22479,7 @@ Don't repeat a query you've already run, and stop calling tools as soon as you c
 - {"tool":"query","criteria":{ same as find },"limit":40}   → full detail (notes, every recent touch point with its note, calls and what was said, follow-ups, email requests) for everyone matching, plus the total count
 - {"tool":"get","ids":["<contact, lead or account id>"]}   → the same full detail for specific records (an account returns its notes and each contact)
 - {"tool":"stats","criteria":{ same as find },"by":"status"|"temperature"|"lastOutcome"|"lastStage"|"company"|"industry"|"list"|"timezone"|"callWindow"|"tag"|"nurturePlan"|"quietState"|"cadence"}   → counts per group
-- {"tool":"projection","target":2,"by":"YYYY-MM-DD","pace":120,"rates":{"<stage id or name>":12},"jobs":{"target":1,"by":"YYYY-MM-DD","pace":15,"rates":{"interviews":40}}}   → a WHAT-IF on top of the user's saved projection (any field optional; rates in %; pace = top-of-funnel units a week): what one win takes, the closing rate, a month at that pace, the target date. Nothing is saved. Use it for every "what if I…", "how many dials to get 2 clients by March", "if my connect rate were 15%" — never work projections out yourself.
+- {"tool":"projection","target":2,"by":"YYYY-MM-DD","pace":120,"per":"week","volume":{"stage":"dials","n":5000},"rates":{"<stage id or name>":12},"spans":[{"from":"dials","to":"meetings","rate":2}],"jobs":{"target":1,"by":"YYYY-MM-DD","pace":15,"rates":{"interviews":40}}}   → a WHAT-IF on top of the user's saved projection (any field optional; rates in %; pace = top-of-funnel units per "per" — day, week or month; volume = a one-off total at a stage; spans = a rate across stages), both ways — on their actuals and on their projection: what one win takes, the closing rate, a month at that pace, the target date. Nothing is saved. Use it for every "what if I…", "how many dials to get 2 clients by March", "if my connect rate were 15%" — never work projections out yourself.
 - {"tool":"nurture","criteria":{ same as find — leave it out for everyone going quiet, gone cold, in nurture or done with a cadence },"limit":40}   → each person's whole nurture and cadence picture: the plan, its cycle and start, every touch (date, channel, sent or still to send — numbered #1, #2… for edit_nurture), how long since you last reached out, earlier cycles, every cadence step done or skipped and the next one — plus their notes and recent touches. Read this before changing anyone's plan or cadence.
 - {"tool":"analytics","scope":{ same as find }}   → the full CRM ANALYTICS for just those people — a list, an industry, a country (phonePrefix), a tag, a status — to break one part down or compare parts side by side (one call per part). The whole-CRM analytics are already in the data; don't call this for them.`;
 function accountDetail(st, acc) {
@@ -21785,16 +22566,21 @@ function runReadTool(st, tc) {
     /* a what-if on top of the user's saved numbers — nothing is saved */
     const w = projWhatIf(st, tc);
     const cfg = st?.settings?.projection || NO_PROJ_CFG;
-    const salesCfg = { ...cfg, ...w.sales, rates: { ...(cfg.rates || {}), ...w.sales.rates } };
     const jobsCfg = { ...(cfg.jobs || {}), ...w.jobs, rates: { ...(cfg.jobs?.rates || {}), ...w.jobs.rates } };
-    const S = salesProjection(st, salesCfg);
+    /* the sales side as a what-if sees it: a pace a day or a month, a volume, a rate across stages */
+    const S = wiScenario(st, wiSpec(st, tc), "projected").P;
     const J = jobProjection(st, jobsCfg);
     const asked = [w.sales.target != null && `${w.sales.target} ${finalNoun(S.final)}${+w.sales.target === 1 ? "" : "s"}`, w.sales.by && `by ${w.sales.by}`, w.sales.pace != null && `${w.sales.pace} ${S.rows[0].name.toLowerCase()}/week`, Object.keys(w.sales.rates).length && `${Object.keys(w.sales.rates).length} rate${Object.keys(w.sales.rates).length === 1 ? "" : "s"} changed`]
       .filter(Boolean)
       .join(", ");
     return {
       label: `📈 Ran a what-if projection${asked ? ` — ${asked}` : ""}${tc.jobs ? " (and job applications)" : ""}`,
-      text: [`projection what-if ${JSON.stringify({ ...tc, tool: undefined })} — computed on top of the user's saved numbers; nothing was saved${w.unknown.length ? `; no stage called ${w.unknown.map((x) => `“${x}”`).join(", ")} (stages: ${w.stages.map((x) => `${x.sid} = ${x.name}`).join(", ")})` : ""}:`, ...projectionLines(S, "CLIENTS (what-if)"), ...(tc.jobs ? projectionLines(J, "JOB APPLICATIONS (what-if)") : [])].join("\n"),
+      text: [
+        `projection what-if ${JSON.stringify({ ...tc, tool: undefined })} — computed on top of the user's saved numbers; nothing was saved${w.unknown.length ? `; no stage called ${w.unknown.map((x) => `“${x}”`).join(", ")} (stages: ${w.stages.map((x) => `${x.sid} = ${x.name}`).join(", ")})` : ""}:`,
+        ...projectionLines(S, "CLIENTS (what-if)"),
+        wiText(wiCompute(st, tc)),
+        ...(tc.jobs ? projectionLines(J, "JOB APPLICATIONS (what-if)") : []),
+      ].join("\n"),
     };
   }
   if (tool === "nurture") {
@@ -21888,17 +22674,19 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"draft_emails","ids":["<contact or lead id>"],"criteria":{ same as find — instead of ids },"purpose":"followup"|"outreach"|"reconnect"|"other","reference":"ask"|"none"|"best"|"<Copy library email title>","instructions":"anything the user said about tone, length or what to mention"}
   Drafts one email per person from their call notes and history. Changes nothing — the user copies, edits and sends. reference: "ask" (default) lets the user choose whether to base them on an email from their Copy library; "none" if they said not to use one; "best" or a title if they said which. Use it for "draft emails for the people who asked for one", "write Ana a follow-up from my call notes".
 - {"type":"pipeline_report","scope":{ optional — same as find, for one part of the CRM },"label":"short heading for that part"}   (shows the pipeline numbers as a card under your reply — the funnel, channels, weekly dials, applications, lists, and what's missing with a button that lists each gap's people. Changes nothing.)
+- {"type":"what_if","target":5,"by":"YYYY-MM-DD","pace":50,"per":"day"|"week"|"month","volume":{"stage":"<stage id or name>","n":5000},"rates":{"<stage id or name>":12},"spans":[{"from":"<stage>","to":"<stage>","rate":2}]}   (A WHAT-IF ON THE SALES PROCESS, worked out by the app on its own card: "how long to get 5 clients?", "what if 2% of my dials booked a meeting?", "what would 5,000 dials bring?", "50 dials a day — when's my first client?". Put in only what the user said, in their terms: "target" a number of wins, "by" a date (with no target it asks how many by then); "pace" top-of-funnel units per "per" (day, week, fortnight, month, quarter or year); "volume" a one-off total at any stage ("5,000 dials", "10 meetings"); "rates" a stage's conversion from the stage before, in %; "spans" a rate across stages — a "booking rate" is meetings from dials unless they say from conversations. The card fills in everything else both ways — from what they've actually done, and from their projection — labelled, side by side. To compare scenarios ("2% or 3%?"), send one what_if each, up to 3. Changes nothing.)
 - {"type":"projection_report","show":"clients"|"jobs"|"both"}   (shows the projection as the card the Dashboard has — what one win takes, the closing rate, a month at the current pace, the target. Changes nothing.)
 - {"type":"update_projection","target":2,"by":"YYYY-MM-DD","pace":120,"rates":{"<stage id or name>":12},"stages":[ … ],"jobs":{"target":1,"by":"YYYY-MM-DD","pace":15,"rates":{"interviews":40}},"reset":true}
   SAVES the user's projection (any field optional; null puts one back to measured; "reset": true clears every target, pace and rate they set by hand). Only when the user asks to change their target, pace, rates or sales process — for a what-if, use the projection tool instead. "stages" replaces the whole sales process, top of the funnel first: [{"name":"Dials","measure":"dials"},{"name":"Connects","measure":"connects","assumed":10},{"name":"Proposals sent","measure":"tag","tag":"proposal","assumed":40}]. measure: dials, connects, called, worked, emails, liRequested, liConnected, liMessages, reached, replied, meetings, callStage (+"stage": pitch|objection|interest|booked), status (+"statuses":["discovery call",…]), tag (+"tag"), sent (+"sent": video|voicenote|content), manual (+"value": N for anything the CRM can't see). "assumed" = the % used until there's data.
 - {"type":"search_notes","question":"the user's question, in their words","idea":"the WHOLE idea, widened from their examples","groups":["🗓 In a meeting or on another call","🎤 At a conference or event","…"],"terms":["meeting","mtg","conference","…"],"concepts":["unavailable"],"scope":{ optional find criteria: who, status, lists, tags, temperature, touchedWithinDays… },"label":"short heading"}
-  READING NOTES BY MEANING — any question about what was said or written: a situation, a reason, an objection, a plan or a mood ("who was at a conference or in hospital when I called", "who's on leave", "who said they're busy until January", "who mentioned a competitor", "who pushed back on price"). The app gathers everyone whose notes touch on any part of the idea, reads what's written about each of them, and shows only the ones that really fit — in the groups, with their words from the notes, the day they're back if they said, and a next step. Changes nothing; the card offers call-backs on the day each said, and the call run.
+  READING NOTES BY MEANING — any question about what was said or written: a situation, a reason, an objection (to sum up the objections they hear most and how to handle them, use start_objections instead), a plan or a mood ("who was at a conference or in hospital when I called", "who's on leave", "who said they're busy until January", "who mentioned a competitor", "who pushed back on price"). The app gathers everyone whose notes touch on any part of the idea, reads what's written about each of them, and shows only the ones that really fit — in the groups, with their words from the notes, the day they're back if they said, and a next step. Changes nothing; the card offers call-backs on the day each said, and the call run.
   · idea — think about what the user is after, not just their words: their examples stand for a whole kind of situation. "At a conference or in hospital" → couldn't talk at the time, for any reason: a meeting, an event, travel, leave, illness or a family matter, or just busy. Narrow it only when they clearly want that one thing alone ("only the ones at trade shows").
   · groups — 2–7 kinds within the idea, each starting with an emoji.
   · terms — 20–60 ways notes might put ANY part of it: related situations, shorthand (OOO, mtg, atm), misspellings, other word forms. They decide who gets read, not who fits — be generous.
   · concepts — "unavailable" adds the app's own list for being away, busy or out (meetings, events, travel, leave, sick, hospital, family, a bad time): use it for anything in that family.
 - {"type":"start_game_plan","ids":["<contact or lead id>"],"goal":"<what the user wants out of it, if they said>"}   (A GAME PLAN for the NEXT CONVERSATION with someone named: "what's my game plan for calling James?", "how do I get a meeting with Sarah — or her boss?", "how should I follow up with GCIT?", "what do I say to Tom next?". The app writes it on its own card from everything in their record: the objective (the one outcome to get), who to aim for (them, or whoever they pointed to), the conversation step by step with the ask, the objections, the voicemail, the email after, and the CRM changes to approve. Use it rather than writing the plan in "reply" — take the person's id from CRM DATA, or look them up with the query tool first; up to 8 people.)
 - {"type":"start_deal_check","ids":["<contact id>"],"stage":"discovery"|"talks"|"proposal"}   (COLD FEET — deals that got as far as a booked discovery call, talks or a proposal and haven't signed: "who got cold feet?", "which deals are still alive?", "should I keep chasing my proposals?", "is Acme still a go or should I nurture them?". The app checks each one on its own card: still a go, needs nurturing, or not pushing through — how sure, with the lines from their notes it rests on — and the plan, the message (a direct question when it isn't sure) and the CRM changes to approve. Leave "ids" out for every deal, or give the ids of the ones the user names; "stage" for one stage only. Use it rather than judging deals yourself.)
+- {"type":"start_objections","scope":{ optional — same as find, e.g. {"lists":["Tech List"]} },"label":"short heading"}   (OBJECTIONS — "what are my most common objections?", "what pushback do I get from the Tech List — and how do I get past it?", "why do people keep saying no?". The app reads the calls and notes of everyone in scope the user has actually spoken to (never-reached ones aren't read), counts the real objections by kind as it reads — a "call me back", a bad time or being caught in a meeting is a call-again, a bare "not interested" with no reason is a call to find out why, a hang-up is nothing — and then writes how to handle each kind, most common first, on its own card. Use it rather than search_notes or an answer from memory. Changes nothing; the card offers call-backs on the days they gave and the call run.)
 - {"type":"start_next_steps","run":"<run id from PAST CALL RUNS>"|"latest"}   (NEXT STEPS AFTER A CALL RUN — "what should I do with everyone from today's run?", "next steps for my last run": plans each person on that run one by one, on its own card — where they stand, the next step and the ones after it with dates and channels, what to say, the objections, the email if one is due, and the CRM changes to approve. Use it rather than planning a run's people yourself.)
 - {"type":"nurture_report","scope":{ optional — same as find },"label":"short heading"}   (shows the nurture & cadence card under your reply — plans by type, who's going quiet or gone cold, plans finished with no reply, cadences that ran out, touches due — each group with a button that lists its people. Changes nothing.)
 ${READ_TOOL_DOC}
@@ -23964,21 +24752,27 @@ function parseAgentReply(raw) {
         const report = all.find((x) => x?.type === "pipeline_report") || null;
         const nurtureReport = all.find((x) => x?.type === "nurture_report") || null;
         const projReport = all.find((x) => x?.type === "projection_report") || null;
+        /* a what-if with numbers in it, worked out by the app on its own card */
+        const whatIf = all.find((x) => x?.type === "what_if") || null;
+        /* scenarios side by side ("2% or 3%?") — a card each, up to three */
+        const whatIfs = all.filter((x) => x?.type === "what_if").slice(0, 3);
         /* a plan for everyone on a call run, on its own card */
         const nextSteps = all.find((x) => x?.type === "start_next_steps") || null;
         /* notes read by meaning, on their own card */
         const notesSearch = all.find((x) => x?.type === "search_notes" && (String(x.idea || "").trim() || arr(x.terms).length || arr(x.concepts).length)) || null;
         /* deals past a booked call, judged one by one, on their own card */
         const dealCheck = all.find((x) => x?.type === "start_deal_check") || null;
+        /* the objections heard, summed up and how to handle them, on their own card */
+        const objections = all.find((x) => x?.type === "start_objections") || null;
         /* the next conversation with someone named: a game plan on its own card */
         const gamePlan = all.find((x) => x?.type === "start_game_plan" && (arr(x.ids).length || String(x.id || "").trim())) || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "start_next_steps", "search_notes", "start_deal_check", "start_game_plan", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "what_if", "start_next_steps", "search_notes", "start_deal_check", "start_game_plan", "start_objections", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}) };
+        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : objections ? "Reading your calls for the objections:" : whatIf ? "Here's how that works out:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}), ...(objections ? { objections } : {}), ...(whatIf ? { whatIf, whatIfs } : {}) };
       }
     } catch (e) {
       /* fall through to plain text */
@@ -24024,7 +24818,7 @@ Rules:
   3. What's missing — process gaps (overdue follow-ups, promised emails, no next step, unworked accounts, pending LinkedIn, statuses not updated) and data gaps (numbers, time zones, decision makers), each with its count.
   4. What to improve — 3 to 5 moves, biggest impact first, each tied to a number. Propose the ones the app can do as actions in the same reply, with the criteria from GAPS (add_to_run_where, set_cadence or set_status with criteria, set_nurture, start_review, start_research for time zones or industries, a find to show who) — the user approves each.
   Add {"type":"pipeline_report"} (with "scope" for one part) so the numbers show as a card — unless one was just shown for the same scope. For one list, industry or country, or to compare parts, call the analytics tool with that scope first. Say plainly when a sample is too small to judge (under 10). Typical industry ranges may be mentioned only as "typical", never as the user's own targets. Describe what the numbers show and what's worth checking, not causes the data can't see. Never suggest lowering the user's salary floor or applying below it: a slow funnel is fixed at the stage that leaks. A breakdown can run 15–25 short lines.
-- PROJECTIONS — "how many dials do I need to get a client", "when will I land one at this pace", projected bookings, the closing rate, what a target takes, and the same for job applications: answer from PROJECTIONS, which runs on the user's own map of their sales process and the rates, pace and target they set. Quote its numbers exactly; give the overall top-of-funnel number per win and the stage-by-stage chain. Say plainly which rates are ASSUMED (no data yet) and which are small samples. For any what-if, call the projection tool — never compute one yourself. Keep clients and job applications separate. Propose update_projection only when the user wants their saved target, pace, rates or process changed, and projection_report when they want to see the card. When a stage has no data because nothing is tagged yet, say how to start recording it (📄 Proposal sent / 🏆 Won on a contact card, or tag_where). Never suggest lowering the salary floor to hit a target.
+- PROJECTIONS — "how many dials do I need to get a client", "when will I land one at this pace", projected bookings, the closing rate, what a target takes, and the same for job applications: answer from PROJECTIONS, which runs on the user's own map of their sales process and the rates, pace and target they set. Quote its numbers exactly; give the overall top-of-funnel number per win and the stage-by-stage chain. Say plainly which rates are ASSUMED (no data yet) and which are small samples. For any what-if with numbers in it — "how long to get 5 clients", "what if my booking rate were 2%", "what would 5,000 dials bring", a pace a day or a month — use what_if, which works it out both ways (on their actuals and on their projection) on its own card; call the projection tool first only if you need the numbers to say something about them — never compute one yourself. Keep clients and job applications separate. Propose update_projection only when the user wants their saved target, pace, rates or process changed, and projection_report when they want to see the card. When a stage has no data because nothing is tagged yet, say how to start recording it (📄 Proposal sent / 🏆 Won on a contact card, or tag_where). Never suggest lowering the salary floor to hit a target.
 - NURTURE & CADENCES — for anyone going quiet or gone cold, in nurture, or done with a cadence. NURTURE & CADENCES in the analytics has the counts and each group's criteria; the nurture/cadence column has each person's plan; the nurture tool has the full picture (every touch's date and channel, what was sent, the cadence's steps). Read the nurture tool for the people involved BEFORE proposing changes to their plans — a plan is chosen from their history, not from a rule of thumb. Then:
   1. Quiet or cold with no plan → set_nurture. Fit it to them: never reached or barely engaged → 60 or 90 (space first); had a real conversation or replied, then stalled → 30, or a custom sequence led by the channel that got answers; the first sequence never really ran (one or two touches) → refresh. Say why in a few words each.
   2. Plan finished with no reply → a longer plan, a different channel (a custom sequence), or end_nurture with "then":"closed" when they've had 2+ cycles and nothing back.
@@ -24033,6 +24827,7 @@ Rules:
   For a whole group use criteria ({"quietState":["cold"],"status":["outreach","replied"]} from the groups); for individuals, ids — one action per person when each gets something different. Leave anyone mid-conversation (replied, discovery call, ongoing, unless they've gone quiet) alone unless the user asks. Add {"type":"nurture_report"} when the user wants the overview — unless the card was just shown. Every change waits for the user's approval.
 - GAME PLANS — how to approach, follow up with, call, or get a meeting with a specific person (or whoever they pointed to) is a game plan: use start_game_plan with their id, rather than writing the plan in the reply. If their id isn't in CRM DATA, look them up with the query tool first.
 - COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
+- OBJECTIONS — the most common objections, the pushback they keep hearing, why people say no, or how to handle the objections they get (from a list, or everyone): use start_objections with the scope ({"lists":["…"]} for a list), rather than search_notes or an answer from the CRM DATA. search_notes is for finding WHO said a particular thing.
 - READING NOTES BY MEANING — the CRM DATA has no notes, and find's noteText only matches exact words. For anything about what was said or written — being away, busy, in a meeting, at an event, on leave, sick or in hospital, a reason, an objection, a competitor, a timing — use search_notes, and think past the user's words to what they stand for: their examples are examples. Widen it to the whole kind of situation (with "concepts":["unavailable"] for being away or busy) unless they clearly want only that one thing, and say in one line what you're looking for.
 - Keep replies tight. For lists of people, one line each: name (company) — the specific thing from their notes. If more than 25, give the count and the most relevant 25.`;
 
@@ -26374,6 +27169,384 @@ function nqCallbacks(st, matches) {
   return (matches || []).filter((x) => x.until && locateRecord(st, x.id)).map((x) => ({ type: "add_followup", id: x.id, date: x.until < t ? t : x.until, channel: "Phone call" }));
 }
 
+/* ============================================================
+   OBJECTIONS — WHAT STOPS THEM, AND HOW TO GET PAST IT
+
+   "What are the most common objections I get from the Tech List — and how
+   do I get past them?" Everyone in scope you've actually spoken to is read;
+   a no answer, a voicemail or a wrong number was never a conversation, so
+   it's counted, not read. The model keeps only real objections — a reason
+   they gave for not going further — and keeps everything else apart: "call
+   me back", a bad time or being caught in a meeting is a call-again; a bare
+   "not interested" is a call to find out why; a hang-up is nothing. Each
+   objection lands on the card the moment it's read, counted by kind; once
+   everyone's read, how to handle each kind is written, most common first.
+   ============================================================ */
+const OB_FIRST = 6;
+const OB_BATCH = 12;
+const OB_LANES = 3;
+const OB_KINDS_MAX = 18;
+/* the kinds an objection is counted under — the model can add one when none fits */
+const OB_KINDS = [
+  { label: "Already covered", hint: "“we've got it covered”, “we're all good”, something already in place" },
+  { label: "Do it in-house", hint: "their own team, a marketing person or the boss does it" },
+  { label: "Have an agency or partner", hint: "an agency, freelancer or partner already does it" },
+  { label: "Not a priority right now", hint: "no need now, not focused on it, more work than they can handle" },
+  { label: "No budget or too small", hint: "can't afford it, too small, no resources for it" },
+  { label: "Just send an email", hint: "a brush-off to email or send info instead of talking" },
+  { label: "Not the right person", hint: "someone else handles it or decides" },
+  { label: "Burned before", hint: "tried others and were let down" },
+  { label: "Use AI or tools", hint: "AI, templates or DIY tools do it" },
+  { label: "Won't share details", hint: "won't discuss it on the phone" },
+  { label: "Misread the call", hint: "thought it was a job application, or about something else" },
+];
+const OB_STATUSES = ["objection", "call_again", "ask_why", "hung_up", "dnc", "interested", "none"];
+/* a call that was a conversation: it connected, or its outcome says they spoke */
+const OB_TALK_OUTCOMES = ["notinterested", "qualified", "callback"];
+const obTalked = (t) => isCallTouch(t) && (callConnected(t) || OB_TALK_OUTCOMES.includes(t?.outcome));
+const obWhen = (t) => t?.at || t?.date || "";
+/* your words about a touch: what you typed with a call (or a meeting's
+   note), and your note under it — never the outcome label the app wrote */
+const obWords = (t) => {
+  const own = isCallTouch(t) ? splitCallNote(t).typed : t?.channel === "Meeting" ? String(t?.note || "").trim() : "";
+  return [own, tpMemo(t)].filter((x) => String(x || "").trim()).join(" — ");
+};
+/* who's read: everyone in scope you've had a conversation with — a call
+   that connected or ended in a real outcome, a meeting, a reply — the most
+   recent first. Someone with nothing written about it gets the verdict the
+   call's outcome gives on its own; never reached is only counted. */
+function obPeople(st, scope = {}) {
+  const sc = scope && typeof scope === "object" && !Array.isArray(scope) ? scope : {};
+  const read = [];
+  const settled = [];
+  let never = 0;
+  findPeople(st, { ...sc, who: "contacts", includeClosed: true }).forEach((p) => {
+    const c = p.rec;
+    const tps = (c.touchpoints || []).filter(Boolean);
+    const talks = tps.filter(obTalked).sort((a, b) => obWhen(a).localeCompare(obWhen(b)));
+    const met = tps.some((t) => t.channel === "Meeting");
+    const moved = ["discovery call", "ongoing"].includes(c.status);
+    const replied = !!c.gotReply || c.status === "replied" || moved;
+    if (!talks.length && !met && !replied) {
+      never++;
+      return;
+    }
+    const last = talks[talks.length - 1] || null;
+    const when = [last ? obWhen(last) : "", lastActivityDate(c) || ""].sort().pop();
+    if (tps.some((t) => obWords(t)) || String(c.notes || "").trim()) {
+      read.push({ id: c.id, when });
+      return;
+    }
+    const o = last?.outcome;
+    settled.push({
+      id: c.id,
+      ...(o === "notinterested" || o === "qualified"
+        ? { s: "ask_why", n: "Marked not interested — no reason written" }
+        : o === "callback"
+        ? { s: "call_again", a: { why: "Asked to call back", until: "" }, n: "" }
+        : last?.stage === "nostart"
+        ? { s: "hung_up", n: "The call didn't get started" }
+        : ["interest", "booked"].includes(last?.stage) || moved || met
+        ? { s: "interested", n: "It went somewhere — nothing written" }
+        : { s: "none", n: "Nothing written about it" }),
+    });
+  });
+  read.sort((a, b) => String(b.when).localeCompare(String(a.when)));
+  return { read: read.map((x) => x.id), settled, never };
+}
+/* everything said in one person's conversations, oldest first */
+function obDigest(st, id) {
+  const r = locateRecord(st, id);
+  if (!r || r.kind !== "contact") return "";
+  const c = r.c;
+  const lines = [`### ${id} | ${c.name || "?"} | ${c.position || "-"} | ${r.acc.company || "?"}${c.status ? ` | status: ${c.status}` : ""}`];
+  if (String(c.notes || "").trim()) lines.push(`my notes on them: ${clip(c.notes, 400)}`);
+  (c.touchpoints || [])
+    .filter((t) => t && (obTalked(t) || obWords(t)))
+    .sort((a, b) => obWhen(a).localeCompare(obWhen(b)))
+    .slice(-8)
+    .forEach((t) => {
+      const w = obWords(t);
+      if (!isCallTouch(t)) return lines.push(`- ${t.date || "?"} ${t.channel || "?"}: “${clip(w, 260)}”`);
+      const how = obTalked(t) ? [callOutcome(t.outcome)?.label || "Spoke with them", callStage(t.stage) ? `got to: ${callStage(t.stage).label}` : ""].filter(Boolean).join(" · ") : `not reached (${(callOutcome(t.outcome)?.label || "no answer").toLowerCase()})`;
+      lines.push(`- ${t.date || "?"} call · ${how}${w ? `: “${clip(w, 360)}”` : " — nothing written"}`);
+    });
+  return lines.join("\n");
+}
+const obKindsText = (job) => job.kinds.map((k, i) => `${i + 1}. ${k.label}${k.hint ? ` — ${k.hint}` : ""}`).join("\n");
+const OB_SYSTEM = `You are the CRM assistant inside Flight Deck, an outreach CRM. You read the user's own notes on their sales calls and conversations with prospects and pull out the objections — the reasons prospects gave for not going further — keeping them apart from everything that isn't one. Judge only from what is written; never invent a reason. Reply with one JSON object only: no markdown, no text before or after it.`;
+function obPrompt(st, ids, job) {
+  return `${nsHead(st)}
+${job.question ? `THE USER ASKED: "${clip(job.question, 300)}"\n` : ""}WHO: ${job.label}
+
+WHAT I NEED: for each person below, what stopped the conversation going further — their objections — kept apart from timing and from a bare no.
+
+HOW TO JUDGE
+- An OBJECTION is a reason THEY gave for not going further: they do it in-house, they have an agency, they've got it covered, no budget, not a priority, send an email instead, not the right person, a bad experience before… "We've got it covered", "we're all good" and "we have something in place" ARE objections — their need is met — even with no detail.
+- Everything else is one of these, never an objection:
+  · call_again — they couldn't talk then: "call me back", "call next week", a bad time, in a meeting or about to go into one, busy, driving, at lunch, sick, on leave or a holiday, travelling, a bad line. "until" is the day they gave, worked out from the note's date ("call Monday" written Thu 2026-11-26 → 2026-11-30) — only if they gave one.
+  · ask_why — a bare "not interested", "no thanks", "not for us" with no reason given: a call to find out why.
+  · hung_up — they hung up or cut you off before saying why. If they gave a reason first ("mid-pitch hang-up, they said they've got it covered"), the reason is an objection.
+  · dnc — they asked not to be called again, or to be taken off the list.
+  · interested — it went well: real interest, a meeting booked, they asked for something to move forward.
+  · none — anything else: what went wrong was on my side (my nerves, my pitch, my mic, the wrong script), they've left the company, the wrong person picked up, or nothing about why.
+- My own plans in a note ("I'll call back in 30 days") are mine, not their request; my guesses ("I think I caught him at a bad time") only count alongside what they said.
+- One person can have an objection AND be called again: "they do it in-house, but I caught him on a holiday — try again" → status "objection", with "again".
+- The newest conversation counts most; an objection they raised more than once counts once.
+
+KINDS of objection — use the number; if none fits, a new short name instead:
+${obKindsText(job)}
+
+Reply with ONE JSON object, everyone in the order below:
+{"verdicts": [{"id": "<id>", "status": "objection" | "call_again" | "ask_why" | "hung_up" | "dnc" | "interested" | "none", "objections": [{"kind": <number> | "new short name", "what": "the objection as they meant it, under 10 words", "quote": "their words from the note, under 15 words, as written", "date": "YYYY-MM-DD"}], "again": {"why": "under 8 words", "until": "YYYY-MM-DD"}, "note": "under 12 words — what happened, when it isn't an objection"}]}
+Give "id" and "status" for EVERY person below, using the id exactly; "objections" only for objections, "again" only when they can be called again.
+
+PEOPLE:
+${ids.map((id) => obDigest(st, id)).join("\n\n")}`;
+}
+/* a kind the model named that isn't on the list yet: added, up to a point */
+function obKindAdd(job, label) {
+  const name = clip(String(label || "").trim(), 40) || "Other";
+  const key = nqNorm(name).trim();
+  const i = job.kinds.findIndex((k) => nqNorm(k.label).trim() === key);
+  if (i >= 0) return i;
+  if (job.kinds.length < OB_KINDS_MAX) return job.kinds.push({ label: name, hint: "" }) - 1;
+  const other = job.kinds.findIndex((k) => k.label === "Other");
+  return other >= 0 ? other : job.kinds.push({ label: "Other", hint: "" }) - 1;
+}
+/* one person's verdict, made safe: kinds by number or by name, one
+   objection per kind, and the status the objections themselves imply */
+function obClean(v, job) {
+  if (!v || typeof v !== "object" || v.id == null || v.id === "") return null;
+  const kindOf = (k) => {
+    const n = num(k);
+    if (n != null && job.kinds[Math.round(n) - 1]) return Math.round(n) - 1;
+    return obKindAdd(job, typeof k === "string" ? k.replace(/^new\s*:\s*/i, "") : "");
+  };
+  const seen = new Set();
+  const o = [];
+  (Array.isArray(v.objections) ? v.objections : []).forEach((x) => {
+    if (!x || typeof x !== "object" || o.length >= 4) return;
+    const w = clip(x.what, 90);
+    const q = clip(x.quote, 160);
+    if (!w && !q) return;
+    const k = kindOf(x.kind);
+    if (seen.has(k)) return;
+    seen.add(k);
+    o.push({ k, w, q, d: isIsoDay(x.date) ? x.date : "" });
+  });
+  const said = OB_STATUSES.includes(v.status) ? v.status : "none";
+  const s = o.length ? "objection" : said === "objection" ? "none" : said;
+  const ag = v.again && typeof v.again === "object" ? v.again : null;
+  const a = s === "call_again" || (s === "objection" && ag && (clip(ag.why, 60) || isIsoDay(ag.until))) ? { why: clip(ag?.why, 60), until: isIsoDay(ag?.until) ? ag.until : "" } : null;
+  return { id: String(v.id), s, o, a, n: clip(v.note, 120) };
+}
+/* who a verdict is about, kept with it: their name, the day you last spoke,
+   and whether they're tagged do-not-call */
+const obWho = (st, id) => {
+  const r = locateRecord(st, id);
+  if (r?.kind !== "contact") return { name: "?", company: "", at: "" };
+  const talks = (r.c.touchpoints || []).filter(obTalked).map((t) => t.date || "");
+  return { name: r.c.name || "Unnamed", company: r.acc.company || "", at: talks.sort().pop() || "", ...(isDnc(r.c, r.acc) ? { dnc: true } : {}) };
+};
+/* the objections by kind, most common first — one per person per kind */
+function obTally(job) {
+  const by = new Map();
+  (job.verdicts || []).forEach((v) =>
+    (v.o || []).forEach((x) => {
+      if (!by.has(x.k)) by.set(x.k, []);
+      by.get(x.k).push({ id: v.id, name: v.name, company: v.company, w: x.w, q: x.q, d: x.d });
+    })
+  );
+  return [...by.entries()]
+    .map(([k, people]) => ({ k, label: job.kinds?.[k]?.label || "Other", people: people.sort((a, b) => String(b.d || "").localeCompare(String(a.d || ""))) }))
+    .sort((a, b) => b.people.length - a.people.length || a.k - b.k);
+}
+/* who's in each of the other groups — never anyone tagged do-not-call */
+const obAgain = (job) => (job.verdicts || []).filter((v) => !v.dnc && (v.s === "call_again" || (v.s === "objection" && v.a)));
+const obWhy = (job) => (job.verdicts || []).filter((v) => !v.dnc && v.s === "ask_why");
+const obAsked = (job) => (job.verdicts || []).filter((v) => v.s === "dnc");
+const obCount = (job, s) => (job.verdicts || []).filter((v) => v.s === s).length;
+/* a call-back on the day each one said (today if that's passed) */
+function obCallbacks(st, people) {
+  const t = today();
+  return (people || []).filter((x) => x.a?.until && locateRecord(st, x.id)).map((x) => ({ type: "add_followup", id: x.id, date: x.a.until < t ? t : x.a.until, channel: "Phone call" }));
+}
+const obScopeLabel = (st, scope) => {
+  const keys = Object.keys(scope || {});
+  if (!keys.length) return "everyone you've spoken to";
+  const lists = arr(scope.lists);
+  if (keys.length === 1 && lists.length === 1 && findList(st, lists[0])) return listName(findList(st, lists[0]));
+  return clip(findSummary(scope, st), 70);
+};
+/* ---- how to handle them ----
+   Written once everyone's read, from the kinds as the app counted them —
+   the model never counts — with the words prospects used. */
+const OB_PLAY_SYSTEM = `You are a sales coach inside Flight Deck, an outreach CRM. You help the user get past the objections they actually hear on their own calls — specific to what they offer and to the words their prospects used, never generic sales advice. Reply with one JSON object only: no markdown, no text before or after it.`;
+const OB_PLAY_KINDS = 8;
+function obPlayPrompt(st, job) {
+  const T = obTally(job).slice(0, OB_PLAY_KINDS);
+  const objectors = obCount(job, "objection");
+  const spoke = (job.verdicts || []).length;
+  const again = obAgain(job);
+  const why = obWhy(job);
+  const quotes = (xs, n) =>
+    xs
+      .slice(0, n)
+      .map((x) => `"${x.q || x.w || x.why || x.n}" (${x.company || "?"}${x.d ? ` · ${x.d}` : ""})`)
+      .join("; ");
+  return `${nsHead(st)}
+${job.question ? `THE USER ASKED: "${clip(job.question, 300)}"\n` : ""}WHO: ${job.label} — ${spoke} ${spoke === 1 ? "person" : "people"} you've spoken to; ${objectors} raised an objection.
+
+THEIR OBJECTIONS, most common first — counted by the app, one per person per kind:
+${T.map((x, i) => `${i + 1}. ${x.label} — ${x.people.length} ${x.people.length === 1 ? "person" : "people"}\n   their words: ${quotes(x.people, 6)}`).join("\n") || "(none)"}
+${again.length ? `\nCOULDN'T TALK THEN — to call again: ${again.length}, e.g. ${quotes(again.map((v) => ({ ...v, q: v.a?.why })), 4)}` : ""}${why.length ? `\nSAID NO WITHOUT A REASON — a call to find out why: ${why.length}, e.g. ${quotes(why.map((v) => ({ ...v, q: v.n })), 4)}` : ""}
+
+WHAT I NEED: how to get past each of these on my next calls — specific to what I offer and to what they actually said. For each kind above, most common first:
+- behind — what's usually really behind it, one sentence
+- approach — how to handle it, one or two sentences
+- say — what to say back, in my voice, as spoken on a call, under 35 words
+- ask — one question to ask back that keeps the conversation going, under 20 words
+- next — what to do now with the people who said it, under 18 words
+Then one opener for calling back the ones who couldn't talk, and one line to find out why from a "not interested".
+
+Reply with ONE JSON object, in this order — I watch it appear as you write it:
+{"headline": "the one pattern that matters most, under 22 words",
+ "kinds": [{"kind": <its number above>, "behind": "…", "approach": "…", "say": "…", "ask": "…", "next": "…"}],
+ "again": "the opener for a call-back, under 30 words",
+ "why": "how to ask a 'not interested' why, under 30 words"}`;
+}
+/* the playbook as far as it's written: kinds by their number in the list sent */
+function obPlayClean(v, order) {
+  const kinds = {};
+  (Array.isArray(v?.kinds) ? v.kinds : []).forEach((x) => {
+    if (!x || typeof x !== "object") return;
+    const n = num(x.kind);
+    const k = n != null ? order[Math.round(n) - 1] : undefined;
+    if (k == null || kinds[k]) return;
+    kinds[k] = { behind: clip(x.behind, 260), approach: clip(x.approach, 380), say: clip(x.say, 320), ask: clip(x.ask, 220), next: clip(x.next, 200) };
+  });
+  return { headline: clip(v?.headline, 220), kinds, again: clip(v?.again, 280), why: clip(v?.why, 280) };
+}
+/* ---- the job behind a card ---- */
+function obNewJob(st, spec = {}) {
+  const scope = spec.scope && typeof spec.scope === "object" && !Array.isArray(spec.scope) ? spec.scope : {};
+  const { read, settled, never } = obPeople(st, scope);
+  return {
+    id: uid(),
+    question: clip(spec.question, 300),
+    label: clip(spec.label, 70) || obScopeLabel(st, scope),
+    scope,
+    kinds: OB_KINDS.map((k) => ({ ...k })),
+    toRead: read,
+    total: read.length,
+    queue: [...read],
+    verdicts: settled.map((x) => ({ id: x.id, s: x.s, o: [], a: x.a || null, n: x.n || "", ...obWho(st, x.id) })),
+    never,
+    seen: new Set(),
+    reading: new Set(),
+    missing: [],
+    status: "new",
+    error: "",
+    taken: 0,
+    version: 0,
+    play: null,
+    playOrder: [],
+    playStatus: "",
+    playError: "",
+    startedAt: Date.now(),
+  };
+}
+/* a card back into a job: what's been read stays read; the unread and the
+   ones that didn't come back are read next; a playbook already written stays */
+function obJobFrom(m) {
+  const q = m?.ob || {};
+  const toRead = Array.isArray(q.toRead) ? q.toRead : [];
+  const queue = [...new Set([...(q.unread || []), ...(q.missing || [])])].filter((id) => toRead.includes(id));
+  const done = q.playStatus === "done" && !queue.length;
+  return {
+    id: q.jobId || uid(),
+    question: q.question || "",
+    label: q.label || "",
+    scope: q.scope || {},
+    kinds: Array.isArray(q.kinds) && q.kinds.length ? q.kinds.map((k) => ({ label: k.label || "Other", hint: k.hint || "" })) : OB_KINDS.map((k) => ({ ...k })),
+    toRead,
+    total: toRead.length,
+    queue,
+    verdicts: (Array.isArray(q.verdicts) ? q.verdicts : []).filter((v) => v && !queue.includes(v.id)),
+    never: q.never || 0,
+    seen: new Set(toRead.filter((id) => !queue.includes(id))),
+    reading: new Set(),
+    missing: [],
+    status: "new",
+    error: "",
+    taken: OB_LANES,
+    version: 0,
+    play: done ? q.play : null,
+    playOrder: done && Array.isArray(q.playOrder) ? q.playOrder : [],
+    playStatus: done ? "done" : "",
+    playError: "",
+    startedAt: m?.at || Date.now(),
+  };
+}
+/* the card, for the chat (and what the model reads of it next turn) */
+function obText(job) {
+  const T = obTally(job);
+  const read = job.seen.size;
+  const head =
+    job.status === "running" || job.status === "new"
+      ? `🛡 Reading calls for objections — ${job.label}: ${read} of ${job.total} read`
+      : job.status === "writing"
+      ? `🛡 Objections — ${job.label}: writing how to handle them`
+      : `${job.status === "done" ? "🛡" : job.status === "error" ? "⚠" : "■"} Objections — ${job.label}${job.status === "done" ? "" : ` (stopped after ${read} of ${job.total} read${job.error ? `: ${job.error}` : ""})`}`;
+  const parts = [
+    `${obCount(job, "objection")} of ${(job.verdicts || []).length} spoken to raised one`,
+    T.length ? `most common: ${T.slice(0, 8).map((x) => `${x.label} ${x.people.length}`).join(", ")}` : "",
+    obAgain(job).length ? `call again (couldn't talk then) ${obAgain(job).length}` : "",
+    obWhy(job).length ? `no reason given (call to find out why) ${obWhy(job).length}` : "",
+    obAsked(job).length ? `asked not to be called ${obAsked(job).length}` : "",
+    `not counted: ${job.never || 0} never reached, ${obCount(job, "hung_up")} hung up`,
+    job.play?.headline ? `the pattern: ${job.play.headline}` : "",
+  ].filter(Boolean);
+  return clip(`${head} — ${parts.join(" · ")}`, 2400);
+}
+const obBusy = (job) => (job.status === "writing" ? "Writing how to handle each objection…" : `Reading your calls — ${job.seen.size} of ${job.total} read · ${obCount(job, "objection")} with an objection so far…`);
+/* the card's snapshot of a job; `keep` carries what was done from the card */
+function obMessage(job, keep = {}) {
+  return {
+    role: "assistant",
+    kind: "objections",
+    text: obText(job),
+    ob: {
+      v: 1,
+      jobId: job.id,
+      question: job.question,
+      label: job.label,
+      scope: job.scope,
+      kinds: job.kinds,
+      toRead: job.toRead,
+      total: job.total,
+      read: job.seen.size,
+      /* the ones being read right now count as unread until their verdict is
+         in — closed mid-read, they're read again on Carry on */
+      unread: [...new Set([...(job.reading || [])].filter((id) => !job.seen.has(id)).concat(job.queue))],
+      missing: [...job.missing],
+      verdicts: job.verdicts,
+      never: job.never,
+      status: job.status,
+      error: job.error,
+      play: job.play,
+      playOrder: job.playOrder,
+      playStatus: job.playStatus,
+      playError: job.playError,
+      finishedAt: job.finishedAt || null,
+      ...keep,
+    },
+    at: job.startedAt,
+  };
+}
+const OBJECTIONS_ASK = "🛡 What are the most common objections I hear — and how do I get past them?";
+
 const AGENT_STORE = "fd-agent-chat";
 const readAgentChat = () => {
   try {
@@ -26396,6 +27569,7 @@ const NURTURE_ASK = "🌱 Go through my nurture plans and cadences — who's goi
 const DEALS_ASK = "🧊 Who got cold feet after booking a discovery call or getting a proposal — still a go, needs nurturing, or not pushing through?";
 const AGENT_STARTERS = [
   "How many dials does it take me to land a client — and when will I get there at my pace?",
+  "What if I did 5,000 dials a month at a 2% booking rate — how long to 5 clients?",
   "Which of my lists converts best, and where should I put more effort?",
   "Tag everyone I've sent a video to as #video",
   "Make a list of my SaaS accounts",
@@ -26457,6 +27631,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
   const lastDcIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode === "deals").lastIndexOf(true);
   const lastGpIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode === "plan").lastIndexOf(true);
   const lastNqIdx = msgs.map((x) => x.kind === "notesearch").lastIndexOf(true);
+  const lastObIdx = msgs.map((x) => x.kind === "objections").lastIndexOf(true);
   return (
     <>
       {start > 0 && (
@@ -26492,8 +27667,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
         <div key={i} style={{ display: "flex", justifyContent: mine ? "flex-end" : "flex-start", marginBottom: 10 }}>
           <div
             style={{
-              maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "projection" || m.kind === "nextsteps" || m.kind === "notesearch" ? "100%" : "88%",
-              ...(m.kind === "nextsteps" || m.kind === "notesearch" ? { width: "100%", boxSizing: "border-box" } : {}),
+              maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "projection" || m.kind === "whatif" || m.kind === "nextsteps" || m.kind === "notesearch" || m.kind === "objections" ? "100%" : "88%",
+              ...(m.kind === "nextsteps" || m.kind === "notesearch" || m.kind === "whatif" || m.kind === "objections" ? { width: "100%", boxSizing: "border-box" } : {}),
               background: mine ? "rgba(125,176,247,0.12)" : C.panel,
               border: `1px solid ${mine ? C.blue : m.error ? C.red : C.panelEdge}`,
               borderRadius: 12,
@@ -26510,7 +27685,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 REVIEWED {rv.offset + 1}–{rv.offset + (rv.size || 0)} OF {rv.poolIds.length}
               </div>
             )}
-            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : m.ns?.mode === "plan" ? lastGpIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.text}
+            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "whatif" && m.wi ? <WhatIfCard m={m} h={h} busy={busy} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : m.ns?.mode === "plan" ? lastGpIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "objections" && m.ob ? <ObjectionsCard m={m} state={state} busy={busy} h={h} latest={i === lastObIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.text}
             {(m.error || m.stopped) && m.retry && i === msgs.length - 1 && (
               <div style={{ marginTop: 6 }}>
                 <button onClick={() => retry(i)} disabled={!!busy} style={{ ...smallBtn, color: C.amber, borderColor: C.amber }}>
@@ -26826,6 +28001,16 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
   const endRef = useRef(null);
   const handlersRef = useRef({}); /* see AgentMessageList */
   const [olderShown, setOlderShown] = useState(0);
+  /* 🛡 Objections: which list — each with how many people you've spoken to */
+  const [obPick, setObPick] = useState(false);
+  const obChoices = useMemo(() => {
+    if (!obPick) return [];
+    const spoke = (sc) => {
+      const x = obPeople(state, sc);
+      return x.read.length + x.settled.length;
+    };
+    return [{ key: "all", label: "Everyone", scope: {}, n: spoke({}) }, ...(state.accountLists || []).map((l) => ({ key: l.id, label: listName(l), scope: { lists: [l.id] }, n: spoke({ lists: [l.id] }) }))];
+  }, [obPick, state.accounts, state.accountLists]);
   /* latest messages, for async steps that finish after a re-render */
   const msgsRef = useRef(msgs);
   msgsRef.current = msgs;
@@ -26982,7 +28167,8 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       (m.kind === "leadocean" && (m.lo?.status === "running" || m.lo?.status === "new")) ||
       (m.kind === "review" && m.review?.v === 2 && (m.review.status === "running" || m.review.status === "new")) ||
       (m.kind === "nextsteps" && (m.ns?.status === "running" || m.ns?.status === "new")) ||
-      (m.kind === "notesearch" && (m.nq?.status === "running" || m.nq?.status === "new"));
+      (m.kind === "notesearch" && (m.nq?.status === "running" || m.nq?.status === "new")) ||
+      (m.kind === "objections" && ["running", "new", "writing"].includes(m.ob?.status));
     /* a plan half-written when the app closed is planned again on Carry on */
     const nsStopped = (m) => {
       const ns = { ...m.ns, status: "stopped", writing: [], plans: Object.fromEntries(Object.entries(m.ns.plans || {}).filter(([, pl]) => pl && !pl.partial)) };
@@ -26999,6 +28185,8 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
             ? nsStopped(m)
             : m.kind === "notesearch"
             ? { ...m, nq: { ...m.nq, status: "stopped" }, text: nqText({ ...nqJobFrom(m), status: "stopped" }) }
+            : m.kind === "objections"
+            ? { ...m, ob: { ...m.ob, status: "stopped", playStatus: m.ob.playStatus === "writing" ? "stopped" : m.ob.playStatus }, text: obText({ ...obJobFrom(m), status: "stopped" }) }
             : { ...m, review: { ...m.review, status: "stopped" }, text: rvText({ ...rvJobFrom(m), status: "stopped" }) }
         )
       );
@@ -27406,6 +28594,168 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     if (ids.length) push(null, { role: "assistant", kind: "found", ids, criteria: {}, text: `${ids.length} ${ids.length === 1 ? "person fits" : "people fit"} “${m.nq.label}”` });
   };
 
+  /* ---- 🛡 objections ----
+     Everyone spoken to, OB_LANES batches at a time; each objection lands on
+     the card the moment its verdict is written. Once they're all read, how
+     to handle each kind streams in under it, most common first. */
+  const obCommit = (job, now = false) => {
+    job.dirty = true;
+    const flush = () => {
+      clearTimeout(job.timer);
+      job.timer = null;
+      if (!job.dirty) return;
+      job.dirty = false;
+      const cur = msgsRef.current;
+      const i = cur.findIndex((x) => x.kind === "objections" && x.ob?.jobId === job.id);
+      /* call-backs set from the card while it's still going are kept */
+      const msg = obMessage(job, i === -1 || !cur[i].ob?.cb ? {} : { cb: cur[i].ob.cb });
+      commit(i === -1 ? [...cur, msg] : cur.map((x, k) => (k === i ? msg : x)));
+      if (job.status === "running" || job.status === "writing") setBusy(`${obBusy(job)}${stopRef.current ? " — stopping…" : ""}`);
+    };
+    if (now) flush();
+    else if (!job.timer) job.timer = setTimeout(flush, 150);
+  };
+  const obBatch = async (job, batch, signal) => {
+    const inBatch = new Set(batch);
+    const take = (raw) => {
+      const v = obClean(raw, job);
+      if (!v || !inBatch.has(v.id) || job.seen.has(v.id)) return;
+      job.seen.add(v.id);
+      job.reading.delete(v.id);
+      job.verdicts.push({ ...v, ...obWho(stateRef.current, v.id) });
+      job.version++;
+    };
+    try {
+      await withRetry(
+        async () => {
+          const ids = batch.filter((id) => !job.seen.has(id));
+          if (!ids.length) return;
+          const raw = await callAIStream({
+            ...ai,
+            signal,
+            system: OB_SYSTEM,
+            user: obPrompt(stateRef.current, ids, job),
+            onText: (text) => {
+              const before = job.version;
+              partialVerdicts(text).forEach(take);
+              if (job.version !== before) obCommit(job);
+            },
+          });
+          const all = parsePartialJson(raw)?.value?.verdicts;
+          (Array.isArray(all) ? all : []).forEach(take);
+          const left = ids.filter((id) => !job.seen.has(id));
+          if (left.length) throw new Error(left.length === ids.length ? "The reply wasn't a list of verdicts." : `${left.length} came back without a verdict.`);
+        },
+        { signal }
+      );
+      job.fails = 0;
+    } catch (e) {
+      const left = batch.filter((id) => !job.seen.has(id));
+      /* stopped: back to the front of the queue, to carry on from */
+      if (isAbort(e) || signal?.aborted) {
+        job.queue.unshift(...left);
+        return;
+      }
+      job.missing.push(...left.filter((id) => !job.missing.includes(id)));
+      job.error = e.message || "no reply";
+      job.fails = (job.fails || 0) + 1;
+      /* a missing key, or one failure after another: stop rather than fail every batch */
+      if (!isRetryable(e) || job.fails >= 3) job.fatal = true;
+    } finally {
+      batch.forEach((id) => job.reading.delete(id));
+    }
+    obCommit(job);
+  };
+  /* how to handle each kind — the counts are the app's, the words theirs */
+  const obWrite = async (job, signal) => {
+    job.status = "writing";
+    job.playStatus = "writing";
+    job.playError = "";
+    job.play = null;
+    job.playOrder = obTally(job)
+      .slice(0, OB_PLAY_KINDS)
+      .map((x) => x.k);
+    obCommit(job, true);
+    setBusy(obBusy(job));
+    try {
+      await withRetry(
+        async () => {
+          job.play = null;
+          const raw = await callAIStream({
+            ...ai,
+            signal,
+            system: OB_PLAY_SYSTEM,
+            user: obPlayPrompt(stateRef.current, job),
+            onText: (text) => {
+              const v = parsePartialJson(text)?.value;
+              if (v && typeof v === "object") {
+                job.play = obPlayClean(v, job.playOrder);
+                obCommit(job);
+              }
+            },
+          });
+          const v = parsePartialJson(raw)?.value;
+          if (!v || typeof v !== "object" || (job.playOrder.length && !Array.isArray(v.kinds))) throw new Error("The reply wasn't a way to handle them.");
+          job.play = obPlayClean(v, job.playOrder);
+        },
+        { signal }
+      );
+      job.playStatus = "done";
+    } catch (e) {
+      if (isAbort(e) || signal?.aborted) job.playStatus = "stopped";
+      else {
+        job.playStatus = "error";
+        job.playError = e.message || "no reply";
+      }
+    }
+  };
+  const runObjections = async (job) => {
+    job.status = "running";
+    job.error = "";
+    job.fails = 0;
+    job.fatal = false;
+    job.finishedAt = null;
+    obCommit(job, true);
+    setBusy(obBusy(job));
+    const signal = abortRef.current?.signal;
+    const halted = () => stopRef.current || signal?.aborted;
+    const lane = async () => {
+      while (!halted() && !job.fatal && job.queue.length) {
+        const n = job.taken < OB_LANES ? OB_FIRST : OB_BATCH;
+        job.taken++;
+        /* deleted since it started: nothing to read */
+        const batch = job.queue.splice(0, n).filter((id) => locateRecord(stateRef.current, id));
+        batch.forEach((id) => job.reading.add(id));
+        if (batch.length) await obBatch(job, batch, signal);
+      }
+    };
+    await Promise.all(Array.from({ length: OB_LANES }, lane));
+    const any = obCount(job, "objection") > 0 || obAgain(job).length > 0 || obWhy(job).length > 0;
+    if (!halted() && !job.fatal && job.playStatus !== "done" && any) await obWrite(job, signal);
+    job.status = halted() ? "stopped" : job.fatal || job.playStatus === "error" ? "error" : "done";
+    if (job.playStatus === "error") job.error = job.playError;
+    job.finishedAt = Date.now();
+    obCommit(job, true);
+    if (job.status === "done") notify("done", `Objections ready — ${obCount(job, "objection")} of ${job.verdicts.length} people raised one (${job.label})`);
+    else if (job.status === "error") notify("error", `Reading objections stopped: ${job.error} — open the assistant to carry on`);
+  };
+  const obCard = (m) => (x) => x.kind === "objections" && x.ob?.jobId === m.ob?.jobId;
+  /* the same card: the unread, the ones that didn't come back, then how to handle them */
+  const obCarryOn = (m) => guard(() => runObjections(obJobFrom(msgsRef.current.find(obCard(m)) || m)));
+  /* everyone again, from the CRM as it is now, on a new card */
+  const obRerun = (m) =>
+    guard(async () => {
+      push(null, { role: "user", text: `↻ Go through the objections from ${m.ob?.label || "everyone"} again` });
+      await runObjections(obNewJob(stateRef.current, { scope: m.ob?.scope || {}, label: m.ob?.label, question: m.ob?.question }));
+    });
+  /* 🛡 from the panel: everyone, or one list */
+  const startObjections = (scope = {}, label = "") =>
+    guard(async () => {
+      const job = obNewJob(stateRef.current, { scope, label });
+      push(null, { role: "user", text: Object.keys(scope).length ? `🛡 What objections do I hear from ${job.label} — and how do I get past them?` : OBJECTIONS_ASK });
+      await runObjections(job);
+    });
+
   /* who to write to, then (unless the reference is settled) ask which Copy
      library email to model them on */
   const setupDrafts = async (spec) => {
@@ -27747,7 +29097,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
-          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan) throw new Error("Empty reply.");
+          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan && !parsed.objections && !parsed.whatIf) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
@@ -27806,6 +29156,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       }
       /* the projection, as the card the Dashboard shows */
       if (out.projReport) push(null, projectionMessage(computeProjections(stateRef.current), ["clients", "jobs"].includes(out.projReport.show) ? out.projReport.show : "both"));
+      (out.whatIfs || (out.whatIf ? [out.whatIf] : [])).forEach((q) => push(null, whatIfMessage(stateRef.current, q)));
       /* the nurture picture, likewise */
       if (out.nurtureReport && !nurtureShown) {
         const scope = out.nurtureReport.scope && typeof out.nurtureReport.scope === "object" && Object.keys(out.nurtureReport.scope).length ? out.nurtureReport.scope : null;
@@ -27828,7 +29179,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         const short = lim != null && lim > 0 && found.length < lim;
         push(null, { role: "assistant", kind: "found", criteria: fd.criteria || {}, ids: found.map((p) => p.id), text: short ? `Only ${found.length} of the ${Math.round(lim)} you asked for match — ${findSummary(fd.criteria, stateRef.current)}` : `${found.length} ${found.length === 1 ? "match" : "matches"} — ${findSummary(fd.criteria, stateRef.current)}` });
       });
-      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps && !out.notesSearch && !out.dealCheck && !out.gamePlan) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
+      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps && !out.notesSearch && !out.dealCheck && !out.gamePlan && !out.objections) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
       /* the model asked to read the detail — run the first batch straight away */
       if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label, changes: out.review.changes === true }, next);
       if (out.segment) await runSegment(out.segment);
@@ -27846,6 +29197,11 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       if (out.notesSearch) await runNotesSearch(nqNewJob(stateRef.current, { ...out.notesSearch, question: out.notesSearch.question || history.filter((x) => x.role === "user").pop()?.text || "" }));
       /* deals past a booked call: the ones named, or the stage asked for, or all of them */
       if (out.dealCheck) await runNextSteps(dcNewJob(stateRef.current, { ids: Array.isArray(out.dealCheck.ids) ? out.dealCheck.ids : out.dealCheck.id ? [out.dealCheck.id] : [], stage: out.dealCheck.stage }));
+      /* the objections heard in the scope asked about, and how to handle them */
+      if (out.objections) {
+        const sc = out.objections.scope && typeof out.objections.scope === "object" && !Array.isArray(out.objections.scope) ? out.objections.scope : {};
+        await runObjections(obNewJob(stateRef.current, { scope: sc, label: out.objections.label, question: history.filter((x) => x.role === "user").pop()?.text || "" }));
+      }
       /* a game plan for the people named, written to the question they asked */
       if (out.gamePlan)
         await runNextSteps(
@@ -27941,7 +29297,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
   };
 
   const showOlder = () => setOlderShown((n) => n + AGENT_RECENT);
-  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, showFind, nsCarryOn, nsRedo, nsAgain, nqCarryOn, nqReadRest, nqShowList });
+  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, showFind, nsCarryOn, nsRedo, nsAgain, nqCarryOn, nqReadRest, nqShowList, obCarryOn, obRerun });
   /* Closing only hides the panel: it stays mounted, so a review or research
      run keeps going in the background and reports back when it's done. */
   if (!open) return null;
@@ -27987,12 +29343,36 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
           <button data-deals-start onClick={startDeals} disabled={!!busy} title="Everyone who booked a discovery call or got a proposal and hasn't signed — still a go, needs nurturing, or not pushing through, with the words from your notes it rests on" style={{ ...actBtn, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
             🧊 Cold feet
           </button>
+          <button data-ob-start aria-expanded={obPick} onClick={() => setObPick((v) => !v)} disabled={!!busy} title="The objections you hear most from a list — counted from every call you've had, with how to get past each" style={{ ...actBtn, color: C.amber, borderColor: C.amber, opacity: busy ? 0.5 : 1 }}>
+            🛡 Objections
+          </button>
           {canSearch && (
             <button onClick={startResearch} disabled={!!busy} title={`Look up accounts with no industry on the web, ${RESEARCH_BATCH} at a time, and tag them`} style={{ ...actBtn, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
               🌐 Research
             </button>
           )}
         </div>
+        {obPick && !busy && (
+          <div data-ob-pick style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center", marginTop: 7 }}>
+            <span style={{ fontSize: 11, color: C.muted }}>Objections from:</span>
+            {obChoices.map((c) => (
+              <button
+                key={c.key}
+                type="button"
+                data-ob-pick-list={c.key}
+                disabled={!c.n}
+                onClick={() => {
+                  setObPick(false);
+                  startObjections(c.scope, c.key === "all" ? "" : c.label);
+                }}
+                title={c.n ? `${c.n} ${c.n === 1 ? "person" : "people"} you've spoken to` : "Nobody you've spoken to yet"}
+                style={{ ...actBtn, color: c.n ? C.ink : C.muted, opacity: c.n ? 1 : 0.5 }}
+              >
+                {c.label} · {c.n}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       <div
         data-agent-scroll
@@ -28005,7 +29385,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         {msgs.length === 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 4 }}>
-              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes, most promising first, and shows each person worth chasing the moment they&apos;re found. 📊 Pipeline breaks the whole CRM down — every stage, where it leaks, what&apos;s missing. 🌱 Nurture goes through everyone going quiet or cold and plans their next touches. 🧊 Cold feet checks every deal past a booked discovery call — still a go, needs nurturing, or not pushing through.
+              Ask about your accounts and leads, or tell it what to organise. 🔍 Review reads your notes, most promising first, and shows each person worth chasing the moment they&apos;re found. 📊 Pipeline breaks the whole CRM down — every stage, where it leaks, what&apos;s missing. 🌱 Nurture goes through everyone going quiet or cold and plans their next touches. 🧊 Cold feet checks every deal past a booked discovery call — still a go, needs nurturing, or not pushing through. 🛡 Objections reads every call you&apos;ve had with a list and sums up the objections you hear most — and how to get past each.
               {canSearch ? ` 🌐 Research looks companies up on the web and tags them by industry.` : ""} Nothing changes until you press Apply.
             </div>
             <button onClick={startPipeline} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
@@ -28016,6 +29396,9 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             </button>
             <button data-deals-starter onClick={startDeals} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
               {DEALS_ASK}
+            </button>
+            <button data-ob-starter onClick={() => startObjections({})} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
+              {OBJECTIONS_ASK}
             </button>
             {AGENT_STARTERS.map((t) => (
               <button key={t} onClick={() => send(t)} style={{ textAlign: "left", background: C.panel, border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, padding: "9px 11px", fontSize: 12, cursor: "pointer" }}>
@@ -29041,6 +30424,166 @@ function ProjectionReport({ m }) {
     </div>
   );
 }
+/* ---- a what-if in the chat ----
+   The answer both ways — on what you've actually done, and on your
+   projection — what you said on top, every rate with where it came from,
+   and the option to keep the what-if as your projection. As it was when
+   asked: the Dashboard has the live projection. */
+function WhatIfCard({ m, h, busy }) {
+  const R = m.wi || {};
+  const [saved, setSaved] = useState(false);
+  const A = R.actual;
+  const P = R.projected;
+  if (!A?.rows?.length || !P?.rows?.length) return null;
+  const ways = R.same ? [["mine", A, "ON YOUR NUMBERS"]] : [["actual", A, "ON WHAT YOU'VE ACTUALLY DONE"], ["projected", P, "ON YOUR PROJECTION"]];
+  const last = A.rows[A.rows.length - 1];
+  const noun = finalNoun(last.name);
+  const unit = A.unit.toLowerCase();
+  const head = { fontFamily: mono, fontSize: 9, letterSpacing: "0.1em", color: C.muted };
+  const title = R.volume ? `${fmtNeed(R.volume.n)} ${A.rows[R.volume.at]?.name || ""}` : A.reach ? `${noun}s by ${fmtDay(A.reach.by)}` : `${fmtNeed(A.target?.n ?? 1)} ${noun}${(A.target?.n ?? 1) === 1 ? "" : "s"}`;
+  const cols = ways.length === 1 ? "minmax(0, 1fr) 96px" : "minmax(0, 1fr) 84px 84px";
+  const cell = (r, key) => (
+    <span key={key} style={{ textAlign: "right", minWidth: 0 }}>
+      <span style={{ fontFamily: mono, fontSize: 12, color: C.ink }}>{fmtRate(r.rate)}</span>
+      <span data-wi-src={r.src} style={{ display: "block", fontSize: 9.5, lineHeight: 1.3, color: WI_SRC[r.src]?.color || C.muted }}>
+        {WI_SRC[r.src]?.label || r.src}
+        {r.src === "actual" && r.small ? "*" : ""}
+      </span>
+    </span>
+  );
+  const save = wiSaveAction(R);
+  const warnings = [...new Set([...(A.warnings || []), ...(R.same ? [] : P.warnings || [])])];
+  const assumed = [...new Set([...(A.assumed || []), ...(R.same ? [] : P.assumed || [])])];
+  const small = A.rows.filter((r) => r.src === "actual" && r.small);
+  return (
+    <div data-wi-card style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, ...head, marginBottom: 8 }}>
+        <span style={{ minWidth: 0 }}>🔮 WHAT IF · {title.toUpperCase()}</span>
+        <span style={{ flexShrink: 0 }}>{fmtDay(String(R.at || "").slice(0, 10))}</span>
+      </div>
+      {R.said?.length > 0 && (
+        <div data-wi-said style={{ display: "flex", flexWrap: "wrap", gap: 5, marginBottom: 9 }}>
+          <span style={{ ...head, alignSelf: "center" }}>YOU SAID</span>
+          {R.said.map((x, i) => (
+            <span key={i} data-wi-said-item={i} style={{ fontSize: 11.5, fontWeight: 700, color: C.blue, border: `1px solid ${C.blue}`, borderRadius: 999, padding: "2px 8px", lineHeight: 1.4, overflowWrap: "anywhere" }}>
+              {x}
+            </span>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "grid", gridTemplateColumns: `repeat(${ways.length}, minmax(0, 1fr))`, gap: 6 }}>
+        {ways.map(([k, sc, label]) => {
+          const a = wiAnswer(sc, R);
+          return (
+            <div key={k} data-wi-way={k} style={{ border: `1px solid ${k === "projected" ? C.green : C.panelEdge}`, borderRadius: 9, padding: "7px 9px", minWidth: 0 }}>
+              <div style={{ ...head, fontSize: 8.5, marginBottom: 3 }}>{label}</div>
+              <div data-wi-big style={{ fontFamily: mono, fontSize: 19, fontWeight: 800, color: k === "projected" ? C.green : C.ink, lineHeight: 1.15, overflowWrap: "anywhere" }}>
+                {a.big}
+              </div>
+              <div data-wi-label style={{ fontSize: 11.5, fontWeight: 700, color: C.ink, lineHeight: 1.3 }}>
+                {a.label}
+              </div>
+              <div data-wi-sub style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.35 }}>
+                {a.sub}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div data-wi-rates style={{ marginTop: 11 }}>
+        <div style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, ...head, marginBottom: 4 }}>
+          <span>STAGE</span>
+          {ways.map(([k]) => (
+            <span key={k} style={{ textAlign: "right" }}>
+              {k === "projected" ? "PROJECTED" : k === "actual" ? "ACTUAL" : "RATE"}
+            </span>
+          ))}
+        </div>
+        <div data-wi-row="pace" style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, alignItems: "center", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
+          <span style={{ minWidth: 0, fontSize: 12.5, fontWeight: 700, color: C.ink }}>
+            {A.unit} a week
+          </span>
+          {ways.map(([k, sc]) => (
+            <span key={k} style={{ textAlign: "right", minWidth: 0 }}>
+              <span style={{ fontFamily: mono, fontSize: 12, color: C.ink }}>{fmtNeed(sc.pace)}</span>
+              <span data-wi-src={sc.paceSrc} style={{ display: "block", fontSize: 9.5, lineHeight: 1.3, color: WI_SRC[sc.paceSrc]?.color || C.muted }}>
+                {sc.paceSrc === "actual" ? "last 28 days" : WI_SRC[sc.paceSrc]?.label}
+              </span>
+            </span>
+          ))}
+        </div>
+        {A.rows.slice(1).map((r, i) => (
+          <div key={r.sid} data-wi-row={r.sid} style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, alignItems: "center", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
+            <span style={{ minWidth: 0 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 700, color: C.ink }}>{r.name}</span>
+              <span style={{ display: "block", fontSize: 10.5, color: C.muted, lineHeight: 1.3 }}>of {A.rows[i].name.toLowerCase()}</span>
+            </span>
+            {ways.map(([k, sc]) => cell(sc.rows[i + 1], k))}
+          </div>
+        ))}
+        <div data-wi-row="overall" style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, alignItems: "center", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
+          <span style={{ minWidth: 0, fontSize: 12.5, fontWeight: 700, color: C.ink }}>
+            {A.unit} per {noun}
+          </span>
+          {ways.map(([k, sc]) => (
+            <span key={k} style={{ fontFamily: mono, fontSize: 12, fontWeight: 800, textAlign: "right", color: C.amber }}>
+              {fmtNeed(sc.overall)}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      <div style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.55, marginTop: 8 }}>
+        {warnings.map((w, i) => (
+          <div key={i} data-wi-warning style={{ color: C.amber }}>
+            ⚠ {w}.
+          </div>
+        ))}
+        {R.unknown?.length > 0 && (
+          <div data-wi-unknown style={{ color: C.amber }}>
+            Couldn&apos;t use: {R.unknown.join(", ")}. Your stages: {A.rows.map((r) => r.name).join(" → ")}.
+          </div>
+        )}
+        {small.length > 0 && (
+          <div>
+            * Small samples so far: {small.map((r) => `${r.name} (${r.n} of ${r.prevN})`).join(", ")} — treat those as rough.
+          </div>
+        )}
+        {assumed.length > 0 && (
+          <div data-wi-assumed style={{ color: C.amber }}>
+            No data yet for {assumed.join(", ")} — {assumed.length === 1 ? "it uses" : "those use"} an assumed rate. Mark 📄 Proposal sent and 🏆 Won on contacts to measure them.
+          </div>
+        )}
+        <div>Doesn&apos;t include how long a deal takes to close.</div>
+      </div>
+
+      {save && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+          {saved ? (
+            <span data-wi-saved={saved} style={{ fontSize: 12, fontWeight: 700, color: saved === "ok" ? C.green : C.amber }}>
+              {saved === "ok" ? "✓ Saved as your projection — the Dashboard projects from it now" : "Couldn't save that as your projection"}
+            </span>
+          ) : (
+            <button
+              type="button"
+              data-wi-save
+              disabled={!!busy}
+              title="Keep these numbers as your projection — the Dashboard and the assistant project from them"
+              onClick={() => {
+                const n = h.onApply([save], "📈 What-if saved as your projection");
+                setSaved(n ? "ok" : "fail");
+              }}
+              style={{ ...AGENT_SMALL_BTN, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}
+            >
+              📌 Use these as my projection
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 /* ---- mapping the sales process ----
    Each stage says how Flight Deck counts it, so the rate between two stages
    is the real one. Start from a preset or build your own — two stages or
@@ -29990,6 +31533,327 @@ function NotesSearchCard({ m, state, busy, h, latest, canUndo }) {
               📖 {total ? `Also read the other ${restLeft} with notes` : `Read all ${restLeft} people with notes`}
             </button>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+/* ---- 🛡 objections ----
+   What stops them, most common first — each kind with the words prospects
+   used and, once everyone's read, how to get past it; then the ones who
+   couldn't talk (to call again), the bare no's (to ask why) and anyone who
+   asked not to be called. What wasn't counted, and why, is said at the end. */
+const OB_SHOW = 2;
+const OB_ROWS = 6;
+const obDay = (iso) => fmtShort(new Date(`${iso}T12:00:00`));
+function ObjectionsCard({ m, state, busy, h, latest, canUndo }) {
+  const q = m.ob || {};
+  const reading = q.status === "running" || q.status === "new";
+  const writing = q.status === "writing";
+  const running = reading || writing;
+  const [open, setOpen] = useState(() => new Set());
+  const [cbJust, setCbJust] = useState(false);
+  const t = today();
+  const kinds = Array.isArray(q.kinds) ? q.kinds : [];
+  /* still in the CRM */
+  const recOf = (id) => {
+    const r = locateRecord(state, id);
+    return r?.kind === "contact" ? r : null;
+  };
+  const verdicts = (Array.isArray(q.verdicts) ? q.verdicts : []).filter((v) => v && v.id && recOf(v.id));
+  const job = { kinds, verdicts };
+  const tally = obTally(job);
+  const top = tally.length ? tally[0].people.length : 1;
+  const objectors = obCount(job, "objection");
+  const toRead = new Set(Array.isArray(q.toRead) ? q.toRead : []);
+  const spoke = toRead.size + (Array.isArray(q.verdicts) ? q.verdicts : []).filter((v) => v && !toRead.has(v.id)).length;
+  const read = q.read || 0;
+  const total = q.total || 0;
+  const unread = (q.unread || []).length + (q.missing || []).length;
+  const pct = total ? Math.round((100 * read) / total) : running ? 0 : 100;
+  const play = q.play || null;
+  const dncNow = (v) => {
+    const r = recOf(v.id);
+    return !!r && isDnc(r.c, r.acc);
+  };
+  /* the soonest call-back first; otherwise the most recent conversation */
+  const recent = (a, b) => String(b.at || "").localeCompare(String(a.at || ""));
+  const soon = (a, b) => (a.a?.until || "9999").localeCompare(b.a?.until || "9999") || recent(a, b);
+  const again = obAgain(job)
+    .filter((v) => !dncNow(v))
+    .sort(soon);
+  const why = obWhy(job)
+    .filter((v) => !dncNow(v))
+    .sort(recent);
+  const asked = obAsked(job).sort(recent);
+  const untagged = asked.filter((v) => !dncNow(v));
+  const callbacks = obCallbacks(state, again);
+  const card = (x) => x.kind === "objections" && x.ob?.jobId === q.jobId;
+  const setCb = (cb) => h.commit(h.msgsRef.current.map((x) => (card(x) ? { ...x, ob: { ...x.ob, cb } } : x)));
+  const setCallbacks = () => {
+    if (!callbacks.length) return;
+    const n = h.onApply(callbacks, `📅 ${callbacks.length} call-back${callbacks.length === 1 ? "" : "s"} set — on the day each said`);
+    setCb({ n: n || callbacks.length, at: Date.now() });
+    setCbJust(true);
+  };
+  const undoCallbacks = () => {
+    h.onUndo();
+    setCb(null);
+    setCbJust(false);
+  };
+  const toggle = (k) =>
+    setOpen((s) => {
+      const n = new Set(s);
+      if (n.has(k)) n.delete(k);
+      else n.add(k);
+      return n;
+    });
+  const head = { fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted };
+  const tagStyle = (color) => ({ fontFamily: mono, fontSize: 9, fontWeight: 800, letterSpacing: "0.08em", color, marginRight: 5 });
+  const linkBtn = { background: "transparent", border: "none", padding: 0, marginTop: 4, color: C.blue, fontSize: 11.5, fontWeight: 700, cursor: "pointer", fontFamily: sans };
+  const who = (v) => (
+    <>
+      <RecordLink id={v.id} onOpen={h.onOpenRecord}>
+        {v.name}
+      </RecordLink>
+      <span style={{ color: C.muted }}> · {v.company || "?"}</span>
+    </>
+  );
+  const rows = (key, xs, row) => {
+    const all = open.has(key);
+    return (
+      <>
+        {(all ? xs : xs.slice(0, OB_ROWS)).map(row)}
+        {xs.length > OB_ROWS && (
+          <button type="button" data-ob-more={key} onClick={() => toggle(key)} style={linkBtn}>
+            {all ? "Show fewer" : `+ ${xs.length - OB_ROWS} more`}
+          </button>
+        )}
+      </>
+    );
+  };
+  const skipped = [
+    q.never ? `${q.never} never reached (no answer, voicemail, wrong number)` : "",
+    obCount(job, "hung_up") ? `${obCount(job, "hung_up")} hung up or cut off` : "",
+    obCount(job, "interested") ? `${obCount(job, "interested")} went well` : "",
+    obCount(job, "none") ? `${obCount(job, "none")} with nothing to go on — your side of the call, the wrong person, or no reason written` : "",
+  ].filter(Boolean);
+  return (
+    <div data-ob-card={q.status} style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, ...head }}>
+        <span style={{ minWidth: 0 }}>🛡 OBJECTIONS · {String(q.label || "").toUpperCase()}</span>
+        <span data-ob-status style={{ color: running ? C.green : q.status === "error" ? C.red : C.muted, flexShrink: 0 }}>
+          {reading ? `READING ${Math.min(read, total)} OF ${total}` : writing ? "WRITING" : q.status === "done" ? "DONE" : "STOPPED"}
+        </span>
+      </div>
+      <div role="progressbar" aria-label="Reading progress" aria-valuemin={0} aria-valuemax={total} aria-valuenow={read} style={{ height: 3, background: C.panelEdge, borderRadius: 2, margin: "5px 0 9px", overflow: "hidden" }}>
+        <div style={{ width: `${pct}%`, height: "100%", background: writing ? C.amber : C.green, transition: "width 0.4s" }} />
+      </div>
+      <div data-ob-count style={{ fontSize: 12, color: C.ink, lineHeight: 1.5 }}>
+        {spoke === 0
+          ? `Nobody in ${q.label || "it"} has had a conversation with you yet — nothing to read.`
+          : `You've spoken to ${spoke} · ${objectors} raised an objection${again.length ? ` · ${again.length} to call again` : ""}${why.length ? ` · ${why.length} said no without a reason` : ""}${reading ? ` — ${Math.min(read, total)} of ${total} read so far` : ""}.`}
+      </div>
+      {play?.headline && (
+        <div data-ob-headline style={{ fontSize: 13, fontWeight: 700, color: C.ink, lineHeight: 1.45, marginTop: 8, padding: "7px 10px", borderLeft: `3px solid ${C.amber}`, background: "rgba(122,134,153,0.08)", borderRadius: 4 }}>
+          💡 {play.headline}
+        </div>
+      )}
+
+      {tally.length > 0 && (
+        <div data-ob-kinds style={{ marginTop: 12 }}>
+          <div style={{ ...head, display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 2 }}>
+            <span>MOST COMMON OBJECTIONS · {tally.length}</span>
+          </div>
+          {!play && (reading || writing) && (
+            <div style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.45, marginBottom: 4 }}>{writing ? "Writing how to get past each one…" : "How to get past each one comes once everyone's read."}</div>
+          )}
+          {tally.map((T, i) => {
+            const pl = play?.kinds?.[T.k] || null;
+            const all = open.has(`k${T.k}`);
+            const n = T.people.length;
+            return (
+              <div key={T.k} data-ob-kind={T.k} style={{ padding: "9px 0 8px", borderTop: `1px solid ${C.panelEdge}`, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                  <span style={{ fontFamily: mono, fontSize: 11, fontWeight: 800, color: C.muted, width: 16, flexShrink: 0 }}>{i + 1}</span>
+                  <span data-ob-kind-label style={{ flex: 1, minWidth: 0, fontSize: 13.5, fontWeight: 800, color: C.ink, overflowWrap: "anywhere" }}>
+                    {T.label}
+                  </span>
+                  <span data-ob-kind-n={n} style={{ fontFamily: mono, fontSize: 11, fontWeight: 700, color: C.amber, whiteSpace: "nowrap", flexShrink: 0 }}>
+                    {n} {n === 1 ? "person" : "people"}
+                    {objectors ? ` · ${Math.round((100 * n) / objectors)}%` : ""}
+                  </span>
+                </div>
+                <div style={{ height: 4, background: C.panelEdge, borderRadius: 2, margin: "5px 0 6px 24px", overflow: "hidden" }}>
+                  <div style={{ width: `${Math.max(6, Math.round((100 * n) / top))}%`, height: "100%", background: C.amber, transition: "width 0.4s" }} />
+                </div>
+                <div style={{ paddingLeft: 24, minWidth: 0 }}>
+                  {pl && (pl.behind || pl.approach || pl.say || pl.ask || pl.next) && (
+                    <div data-ob-play style={{ background: "rgba(122,134,153,0.08)", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "7px 9px", margin: "2px 0 6px", overflowWrap: "anywhere" }}>
+                      {pl.behind && (
+                        <div data-ob-behind style={{ fontSize: 12, color: C.muted, lineHeight: 1.45 }}>
+                          {pl.behind}
+                        </div>
+                      )}
+                      {pl.approach && (
+                        <div data-ob-approach style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
+                          {pl.approach}
+                        </div>
+                      )}
+                      {pl.say && (
+                        <div data-ob-say style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, marginTop: 5 }}>
+                          <span style={tagStyle(C.green)}>SAY</span>“{pl.say}”
+                        </div>
+                      )}
+                      {pl.ask && (
+                        <div data-ob-ask style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
+                          <span style={tagStyle(C.blue)}>ASK</span>“{pl.ask}”
+                        </div>
+                      )}
+                      {pl.next && (
+                        <div data-ob-next style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.45, marginTop: 4 }}>
+                          → {pl.next}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {(all ? T.people : T.people.slice(0, OB_SHOW)).map((p) => (
+                    <div key={p.id} data-ob-quote={p.id} style={{ fontSize: 12, lineHeight: 1.45, marginTop: 4, overflowWrap: "anywhere" }}>
+                      <span style={{ fontStyle: "italic", color: C.ink }}>“{p.q || p.w}”</span>
+                      <span style={{ color: C.muted }}> — </span>
+                      {who(p)}
+                      {p.d && <span style={{ color: C.muted, whiteSpace: "nowrap" }}> · {obDay(p.d)}</span>}
+                    </div>
+                  ))}
+                  {n > OB_SHOW && (
+                    <button type="button" data-ob-more={`k${T.k}`} onClick={() => toggle(`k${T.k}`)} style={linkBtn}>
+                      {all ? "Show fewer" : `+ ${n - OB_SHOW} more who said it`}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {!running && q.status === "done" && spoke > 0 && !tally.length && (
+        <div style={{ fontSize: 12, color: C.muted, marginTop: 10 }}>No objections in what you wrote about these calls{again.length || why.length ? " — the rest are below." : "."}</div>
+      )}
+
+      {again.length > 0 && (
+        <div data-ob-again style={{ marginTop: 12 }}>
+          <div style={{ ...head, marginBottom: 3 }}>📞 CALL AGAIN — COULDN&apos;T TALK THEN · {again.length}</div>
+          {play?.again && (
+            <div data-ob-again-line style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, marginBottom: 4, overflowWrap: "anywhere" }}>
+              <span style={tagStyle(C.green)}>OPEN WITH</span>“{play.again}”
+            </div>
+          )}
+          {rows("again", again, (v) => (
+            <div key={v.id} data-ob-again-row={v.id} style={{ display: "flex", gap: 8, alignItems: "baseline", padding: "5px 0", borderTop: `1px dashed ${C.panelEdge}` }}>
+              <div style={{ flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                {who(v)}
+                {v.a?.why && <span style={{ color: C.ink }}> — {v.a.why}</span>}
+                {v.s === "objection" && <span style={{ color: C.muted }}> (and an objection)</span>}
+              </div>
+              {v.a?.until && (
+                <span data-ob-until={v.a.until} style={{ fontFamily: mono, fontSize: 10, fontWeight: 700, color: v.a.until >= t ? C.amber : C.muted, whiteSpace: "nowrap", flexShrink: 0 }}>
+                  {v.a.until >= t ? `call ${nsDay(v.a.until)}` : `since ${obDay(v.a.until)}`}
+                </span>
+              )}
+            </div>
+          ))}
+          <div data-ob-again-actions style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 7 }}>
+            {q.cb ? (
+              <>
+                <span data-ob-cb-done={q.cb.n} style={{ fontSize: 11, color: C.green, fontWeight: 700 }}>
+                  ✓ {q.cb.n} call-back{q.cb.n === 1 ? "" : "s"} set
+                </span>
+                {cbJust && canUndo && (
+                  <button type="button" data-ob-cb-undo onClick={undoCallbacks} style={AGENT_SMALL_BTN}>
+                    ↩ Undo
+                  </button>
+                )}
+              </>
+            ) : callbacks.length > 0 ? (
+              <button type="button" data-ob-callbacks={callbacks.length} onClick={setCallbacks} title="A call follow-up on the day each one said (today if that's passed)" style={{ ...AGENT_SMALL_BTN, color: C.amber, borderColor: C.amber, fontWeight: 700 }}>
+                📅 Call back on the day they said · {callbacks.length}
+              </button>
+            ) : null}
+          </div>
+          <RunAddBar ids={again.map((v) => v.id)} state={state} onApply={(...a) => h.onApply(...a)} />
+        </div>
+      )}
+
+      {why.length > 0 && (
+        <div data-ob-why style={{ marginTop: 12 }}>
+          <div style={{ ...head, marginBottom: 3 }}>❓ NO REASON GIVEN — CALL TO FIND OUT WHY · {why.length}</div>
+          {play?.why && (
+            <div data-ob-why-line style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, marginBottom: 4, overflowWrap: "anywhere" }}>
+              <span style={tagStyle(C.blue)}>ASK</span>“{play.why}”
+            </div>
+          )}
+          {rows("why", why, (v) => (
+            <div key={v.id} data-ob-why-row={v.id} style={{ padding: "5px 0", borderTop: `1px dashed ${C.panelEdge}`, fontSize: 12.5, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+              {who(v)}
+              {v.n && <span style={{ color: C.ink }}> — {v.n}</span>}
+            </div>
+          ))}
+          <div style={{ marginTop: 7 }}>
+            <RunAddBar ids={why.map((v) => v.id)} state={state} onApply={(...a) => h.onApply(...a)} />
+          </div>
+        </div>
+      )}
+
+      {asked.length > 0 && (
+        <div data-ob-dnc style={{ marginTop: 12 }}>
+          <div style={{ ...head, marginBottom: 3 }}>🚫 ASKED NOT TO BE CALLED · {asked.length}</div>
+          {rows("dnc", asked, (v) => (
+            <div key={v.id} data-ob-dnc-row={v.id} style={{ display: "flex", gap: 8, alignItems: "baseline", padding: "5px 0", borderTop: `1px dashed ${C.panelEdge}` }}>
+              <div style={{ flex: 1, minWidth: 0, fontSize: 12.5, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                {who(v)}
+                {v.n && <span style={{ color: C.ink }}> — {v.n}</span>}
+              </div>
+              {dncNow(v) && <span style={{ fontFamily: mono, fontSize: 10, fontWeight: 700, color: C.red, whiteSpace: "nowrap", flexShrink: 0 }}>DNC</span>}
+            </div>
+          ))}
+          {untagged.length > 0 ? (
+            <button
+              type="button"
+              data-ob-dnc-tag={untagged.length}
+              onClick={() => h.onApply(untagged.map((v) => ({ type: "tag", id: v.id, add: ["dnc"] })), `🚫 ${untagged.length} tagged do-not-call`)}
+              title="Tag them #dnc so they're left out of call runs"
+              style={{ ...AGENT_SMALL_BTN, color: C.red, borderColor: C.red, fontWeight: 700, marginTop: 7 }}
+            >
+              🚫 Tag {untagged.length} do-not-call
+            </button>
+          ) : (
+            <div data-ob-dnc-done style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>
+              ✓ All tagged do-not-call — left out of call runs.
+            </div>
+          )}
+        </div>
+      )}
+
+      {skipped.length > 0 && (
+        <div data-ob-skipped style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 12, paddingTop: 8, borderTop: `1px solid ${C.panelEdge}` }}>
+          Not counted as objections: {skipped.join(" · ")}.
+        </div>
+      )}
+      {q.status === "error" && q.error && <div style={{ fontSize: 11, color: C.red, marginTop: 8 }}>⚠ {q.error}</div>}
+      {!running && !busy && latest && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+          {unread > 0 ? (
+            <Btn onClick={() => h.obCarryOn(m)} style={{ padding: "6px 11px", fontSize: 11 }}>
+              ▶ Carry on ({unread} left)
+            </Btn>
+          ) : q.playStatus !== "done" && (objectors > 0 || again.length > 0 || why.length > 0) ? (
+            <Btn onClick={() => h.obCarryOn(m)} style={{ padding: "6px 11px", fontSize: 11 }}>
+              ✍ Write how to get past them
+            </Btn>
+          ) : null}
+          <button type="button" data-ob-rerun onClick={() => h.obRerun(m)} title="Read everyone again, from the CRM as it is now" style={AGENT_SMALL_BTN}>
+            ↻ Go through them again
+          </button>
         </div>
       )}
     </div>
