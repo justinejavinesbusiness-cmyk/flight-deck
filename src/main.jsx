@@ -6168,73 +6168,103 @@ function DashSection({ id, icon, title, summary, open, onToggle, children }) {
   );
 }
 /* ---- past call runs ----
-   The last run on one line; every run, grouped by week, a tap away — so a
-   week of runs never pushes the queue down the screen. */
+   One line on the Calls page. Tap it for every day you called, in a popup;
+   tap a day for what happened on it, in a second one — so a month of runs
+   never pushes the queue down the screen. */
+const runTime = (iso) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 function PastRunsBar({ runs, onOpen }) {
-  const [open, setOpen] = useState(false);
-  const list = (runs || []).filter((r) => r && r.startedAt);
-  if (!list.length) return null;
-  const n = (r) => r.summary?.counts || {};
-  const day = (r) => localDayOf(r.startedAt);
+  const days = useMemo(() => runsByDay(runs), [runs]);
+  if (!days.length) return null;
+  const n = days.reduce((x, d) => x + d.runs.length, 0);
+  const last = days[0];
+  return (
+    <button
+      type="button"
+      data-runs-open
+      onClick={onOpen}
+      title="Every day you called, and what happened on each"
+      style={{ display: "flex", width: "100%", alignItems: "center", gap: 8, background: "transparent", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "7px 11px", marginBottom: 10, cursor: "pointer", textAlign: "left", fontFamily: sans, boxSizing: "border-box" }}
+    >
+      <span style={{ fontSize: 13, flexShrink: 0 }}>🕘</span>
+      <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        <strong>Past call runs</strong>
+        <span style={{ color: C.muted }}>
+          {" "}
+          · {n} {n === 1 ? "run" : "runs"} on {days.length} {days.length === 1 ? "day" : "days"} · last {actDayName(last.day)}, {last.calls} calls
+        </span>
+      </span>
+      <span style={{ color: C.blue, fontSize: 11.5, fontWeight: 700, flexShrink: 0 }}>Open ▸</span>
+    </button>
+  );
+}
+/* the first popup: every day you called, grouped by week, then by month */
+function PastRunsModal({ runs, onClose, onPickDay }) {
+  const days = useMemo(() => runsByDay(runs), [runs]);
   const t = today();
   const mon = addDays(t, -((new Date(`${t}T12:00:00`).getDay() + 6) % 7));
-  const bucket = (r) => {
-    const d = day(r);
-    if (d >= mon) return "This week";
-    if (d >= addDays(mon, -7)) return "Last week";
-    return new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "long", year: d.slice(0, 4) === t.slice(0, 4) ? undefined : "numeric" });
-  };
+  const bucket = (d) => (d >= mon ? "This week" : d >= addDays(mon, -7) ? "Last week" : new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "long", year: d.slice(0, 4) === t.slice(0, 4) ? undefined : "numeric" }));
   const groups = [];
-  list.forEach((r) => {
-    const b = bucket(r);
+  days.forEach((d) => {
+    const b = bucket(d.day);
     const g = groups.find((x) => x.label === b);
-    if (g) g.runs.push(r);
-    else groups.push({ label: b, runs: [r] });
+    if (g) g.days.push(d);
+    else groups.push({ label: b, days: [d] });
   });
-  const when = (r) => `${new Date(r.startedAt).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })} · ${new Date(r.startedAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`;
-  const last = list[0];
-  const chip = { background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 10, fontSize: 11, padding: "3px 9px", cursor: "pointer", fontFamily: sans };
+  const max = Math.max(1, ...days.map((d) => d.calls));
+  const runsN = days.reduce((x, d) => x + d.runs.length, 0);
+  const calls = days.reduce((x, d) => x + d.calls, 0);
   return (
-    <div data-runs-bar style={{ marginBottom: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11, color: C.muted }}>
-        <span>🕘 Last run</span>
-        <button type="button" data-run-last={last.id} onClick={() => onOpen(last)} title="Open the run's summary" style={chip}>
-          {when(last)} · {n(last).calls || 0} calls · {n(last).connected || 0} reached{n(last).booked ? ` · ${n(last).booked} booked` : ""}
-        </button>
-        {list.length > 1 && (
-          <button type="button" data-runs-toggle aria-expanded={open} onClick={() => setOpen((v) => !v)} style={{ ...chip, color: C.blue, borderColor: "transparent", fontWeight: 700 }}>
-            {open ? "Hide past runs ▴" : `All ${list.length} runs ▾`}
+    <div data-runs-modal onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 62, padding: 16 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 520, maxHeight: "88vh", overflowY: "auto", background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 16, fontWeight: 800, color: C.ink }}>☎ Past call runs</div>
+            <div data-runs-total style={{ fontSize: 11, color: C.muted }}>
+              {runsN} {runsN === 1 ? "run" : "runs"} on {days.length} {days.length === 1 ? "day" : "days"} · {calls} calls — pick a day
+            </div>
+          </div>
+          <button onClick={onClose} aria-label="Close past runs" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 22, cursor: "pointer", flexShrink: 0 }}>
+            ×
           </button>
-        )}
-      </div>
-      {open && (
-        <div data-runs-list style={{ marginTop: 6, border: `1px solid ${C.panelEdge}`, borderRadius: 10, maxHeight: 280, overflowY: "auto", background: C.panel }}>
-          {groups.map((g) => {
-            const calls = g.runs.reduce((s, r) => s + (n(r).calls || 0), 0);
-            return (
-              <div key={g.label} data-runs-group={g.label}>
-                <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, padding: "7px 10px 3px", position: "sticky", top: 0, background: C.panel }}>
-                  {g.label.toUpperCase()} · {g.runs.length} {g.runs.length === 1 ? "RUN" : "RUNS"} · {calls} CALLS
-                </div>
-                {g.runs.map((r) => (
-                  <button
-                    key={r.id}
-                    type="button"
-                    data-run-row={r.id}
-                    onClick={() => onOpen(r)}
-                    style={{ display: "flex", width: "100%", alignItems: "baseline", gap: 8, padding: "6px 10px", background: "transparent", border: "none", borderTop: `1px solid ${C.panelEdge}`, cursor: "pointer", textAlign: "left", fontFamily: sans, opacity: (n(r).calls || 0) < 3 ? 0.65 : 1 }}
-                  >
-                    <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.ink, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{when(r)}</span>
-                    <span style={{ fontFamily: mono, fontSize: 11, color: C.ink, flexShrink: 0 }}>{n(r).calls || 0} calls</span>
-                    <span style={{ fontFamily: mono, fontSize: 11, color: n(r).connected ? C.green : C.muted, flexShrink: 0 }}>{n(r).connected || 0} reached</span>
-                    {n(r).booked > 0 && <span style={{ fontFamily: mono, fontSize: 11, color: C.green, flexShrink: 0 }}>{n(r).booked} 📅</span>}
-                  </button>
-                ))}
-              </div>
-            );
-          })}
         </div>
-      )}
+        {groups.map((g) => (
+          <div key={g.label} data-runs-group={g.label} style={{ marginTop: 12 }}>
+            <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 3 }}>
+              {g.label.toUpperCase()} · {g.days.reduce((x, d) => x + d.calls, 0)} CALLS
+            </div>
+            {g.days.map((d) => (
+              <button
+                key={d.day}
+                type="button"
+                data-runs-day={d.day}
+                onClick={() => onPickDay(d.day)}
+                style={{ display: "block", width: "100%", background: "transparent", border: "none", borderTop: `1px solid ${C.panelEdge}`, padding: "8px 2px", cursor: "pointer", textAlign: "left", fontFamily: sans, opacity: d.calls < 3 ? 0.7 : 1 }}
+              >
+                <span style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <span style={{ display: "block", fontSize: 13, fontWeight: 700, color: C.ink }}>{actDayName(d.day)}</span>
+                    <span style={{ display: "block", fontSize: 11, color: C.muted, overflowWrap: "anywhere" }}>
+                      {d.runs.length === 1 ? `1 run at ${runTime(d.runs[0].startedAt)}` : `${d.runs.length} runs — ${d.runs.map((r) => runTime(r.startedAt)).join(", ")}`}
+                    </span>
+                  </span>
+                  <span style={{ fontFamily: mono, fontSize: 11, color: C.ink, flexShrink: 0, textAlign: "right" }}>
+                    {d.calls} calls
+                    <span style={{ display: "block", color: d.connected ? C.green : C.muted }}>
+                      {d.connected} reached{d.booked ? ` · ${d.booked} 📅` : ""}
+                    </span>
+                  </span>
+                  <span aria-hidden="true" style={{ color: C.muted, fontSize: 11, flexShrink: 0 }}>
+                    ▸
+                  </span>
+                </span>
+                <span style={{ display: "block", height: 3, background: C.bg, borderRadius: 2, marginTop: 5, overflow: "hidden" }}>
+                  <span style={{ display: "block", height: "100%", width: `${Math.max(4, Math.round((100 * d.calls) / max))}%`, background: d.connected ? C.green : C.muted, opacity: 0.7 }} />
+                </span>
+              </button>
+            ))}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -13795,6 +13825,25 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
   /* ---- start / pause / stop ---- */
   const [confirmStopRun, setConfirmStopRun] = useState(false);
   const [runSummary, setRunSummary] = useState(null);
+  /* past runs: the days popup, and the day picked from it ({ day, pick }) */
+  const [runsOpen, setRunsOpen] = useState(false);
+  const [runDay, setRunDay] = useState(null);
+  const closeRun = () => {
+    setRunSummary(null);
+    setRunDay(null);
+  };
+  /* what the summary popup shows: the day picked (the whole day, or one of
+     its runs), or the run that just ended — each re-read from the CRM */
+  const shownDay = runDay ? runsByDay(state.callRuns).find((d) => d.day === runDay.day) || null : null;
+  const shownRun = runDay
+    ? shownDay
+      ? runDay.pick === "all"
+        ? dayRun(state, shownDay.runs, runDay.day)
+        : { ...liveRun(state, shownDay.runs.find((r) => r.id === runDay.pick) || shownDay.runs[0]), day: runDay.day }
+      : null
+    : runSummary
+    ? liveRun(state, runSummary)
+    : null;
   const runSession = state.callRunSession || null;
   const startCallRun = () =>
     mutate((st) => ({ ...st, callRunSession: { id: uid(), startedAt: new Date().toISOString(), status: "running", pausedAt: null, pausedMs: 0, pausedCount: 0, plannedCount: (st.callSession || []).length } }), "▶ Run started — calls you log now count toward it");
@@ -14681,7 +14730,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
               </div>
             )}
             {/* past runs: the last one on a line, the rest a tap away */}
-            {!runSession && <PastRunsBar runs={state.callRuns} onOpen={setRunSummary} />}
+            {!runSession && <PastRunsBar runs={state.callRuns} onOpen={() => setRunsOpen(true)} />}
 
             {(() => {
               /* the plan lives on its own view; here just the count */
@@ -15138,23 +15187,37 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         </div>
       )}
 
-      {runSummary && (
+      {runsOpen && (
+        <PastRunsModal
+          runs={state.callRuns}
+          onClose={() => setRunsOpen(false)}
+          onPickDay={(day) => {
+            setRunsOpen(false);
+            setRunDay({ day, pick: "all" });
+          }}
+        />
+      )}
+      {shownRun && (
         <RunSummaryModal
-          run={(() => {
-            /* re-read when opened, so a call-back that came in after the run
-               ended shows up — but never fewer calls than were saved */
-            if (!runSummary.endedAt) return runSummary;
-            const live = summarizeCallRun(state, runSummary, runSummary.endedAt);
-            const saved = runSummary.summary;
-            return !saved || (live.counts.calls >= (saved.counts?.calls || 0) && live.calls.length >= (saved.calls || []).length) ? { ...runSummary, summary: { ...live, activeMs: saved?.activeMs ?? live.activeMs } } : runSummary;
-          })()}
-          onClose={() => setRunSummary(null)}
+          run={shownRun}
+          onBack={
+            runDay
+              ? () => {
+                  setRunDay(null);
+                  setRunsOpen(true);
+                }
+              : undefined
+          }
+          dayRuns={runDay ? shownDay?.runs : undefined}
+          pick={runDay?.pick || "all"}
+          onPick={(id) => setRunDay((d) => (d ? { ...d, pick: id } : d))}
+          onClose={closeRun}
           canAsk={!!agentControl.current}
           onDraftEmails={
             agentControl.current?.draftEmails
               ? (ids) => {
                   agentControl.current.draftEmails(ids, `✍ Draft follow-up emails for the ${ids.length} who asked for one on this run`);
-                  setRunSummary(null);
+                  closeRun();
                   setAgentOpen(true);
                 }
               : null
@@ -15173,8 +15236,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           onAskAssistant={() => {
             /* a plan per prospect, each streamed onto one card in the assistant */
             if (agentControl.current?.busy) flash("The assistant is still on something — stop it or let it finish, then ask again");
-            else agentControl.current?.nextSteps(runSummary);
-            setRunSummary(null);
+            else agentControl.current?.nextSteps(shownRun);
+            closeRun();
             setAgentOpen(true);
           }}
         />
@@ -20946,6 +21009,8 @@ function summarizeCallRun(st, session, endedAt = new Date().toISOString()) {
       const next = nextFollowUpOn(rec, "Phone call");
       calls.push({
         id: rec.id,
+        /* the call itself, so the same call is never counted twice when a day's runs are put together */
+        tid: t.id || "",
         kind,
         name: kind === "contact" ? rec.name || "Unnamed" : rec.contact || rec.role || "Lead",
         company: kind === "contact" ? acc?.company || "" : rec.company || "",
@@ -20965,6 +21030,11 @@ function summarizeCallRun(st, session, endedAt = new Date().toISOString()) {
   (st.accounts || []).forEach((acc) => (acc.contacts || []).forEach((c) => take(c, "contact", acc)));
   (st.applications || []).filter((a) => !a.fromAccountContact).forEach((a) => take(a, "lead", null));
   calls.sort((a, b) => a.at.localeCompare(b.at));
+  return runSummaryFrom(calls, sessionActiveMs({ ...session, endedAt }));
+}
+/* what a run's calls add up to: who's in which group, and the counts —
+   for one run, or a day's runs put together */
+function runSummaryFrom(calls, activeMs = 0) {
   /* a person reached later in the run (or who rang back) isn't also listed
      as "didn't reach" — their latest call tells the story */
   const reachedLater = (c) => {
@@ -20993,8 +21063,57 @@ function summarizeCallRun(st, session, endedAt = new Date().toISOString()) {
     calls,
     groups,
     counts: { calls: dials.length, people: new Set(calls.map((c) => c.id)).size, connected, returned: calls.filter((c) => c.inbound).length, booked: calls.filter((c) => c.stage === "booked").length, emails: calls.filter((c) => c.wantsEmail).length },
-    activeMs: sessionActiveMs({ ...session, endedAt }),
+    activeMs,
   };
+}
+/* a run as it is now: re-read from the CRM, so a call-back that came in
+   after it ended shows up — but never fewer calls than were saved */
+function liveRun(st, run) {
+  if (!run?.endedAt) return run;
+  const live = summarizeCallRun(st, run, run.endedAt);
+  const saved = run.summary;
+  return !saved || (live.counts.calls >= (saved.counts?.calls || 0) && live.calls.length >= (saved.calls || []).length) ? { ...run, summary: { ...live, activeMs: saved?.activeMs ?? live.activeMs } } : run;
+}
+/* the runs by the day they started on (the app's own day), latest first */
+function runsByDay(runs) {
+  const by = new Map();
+  (runs || [])
+    .filter((r) => r && r.startedAt)
+    .forEach((r) => {
+      const d = localDayOf(r.startedAt);
+      if (!d) return;
+      if (!by.has(d)) by.set(d, []);
+      by.get(d).push(r);
+    });
+  return [...by.entries()]
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .map(([day, rs]) => {
+      const list = rs.sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
+      const n = (k) => list.reduce((s, r) => s + (r.summary?.counts?.[k] || 0), 0);
+      return { day, runs: list, calls: n("calls"), connected: n("connected"), booked: n("booked"), activeMs: list.reduce((s, r) => s + (r.summary?.activeMs || 0), 0) };
+    });
+}
+/* A day's runs as one: each re-read, their calls put together once each.
+   One run that day is just that run. The day has no end of its own, so
+   next steps for it go by the calls shown here, not by a time window that
+   would take in calls made between the runs. */
+function dayRun(st, runs, day) {
+  const list = (runs || []).map((r) => liveRun(st, r)).filter(Boolean);
+  if (!list.length) return null;
+  if (list.length === 1) return { ...list[0], day };
+  const seen = new Set();
+  const calls = list
+    .flatMap((r) => r.summary?.calls || [])
+    .filter((c) => {
+      /* runs saved before calls carried their own id are told apart by what happened */
+      const k = c.tid ? `${c.id}|${c.tid}` : `${c.id}|${c.at}|${c.outcome}|${c.inbound ? "in" : "out"}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  const first = [...list].sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)))[0];
+  return { id: `day:${day}`, day, startedAt: first.startedAt, runCount: list.length, pausedCount: list.reduce((n, r) => n + (r.pausedCount || 0), 0), summary: runSummaryFrom(calls, list.reduce((n, r) => n + (r.summary?.activeMs || 0), 0)) };
 }
 
 /* ============================================================
@@ -22651,7 +22770,7 @@ const FIND_DOC = `{"type":"find","criteria":{ ...any of these, all must match...
   overdueMinDays / overdueMaxDays: N  (their oldest due follow-up was due at least / at most N days ago; implies dueFollowUp)
   who: "contacts" | "leads" | "all" (default all)   includeClosed: true (default false)
   plus any add_to_run_where criteria: temperature, attemptsMin/Max, connected, lastOutcome, lastStage, callDue, touchesMin/Max, sent, wantsEmail, qualified, status, tags, lists, industry
-  account contacts only: onCadence: true|false · dnc: true|false (tagged do-not-call, on them or their company) · liStatus: ["requested","connected","declined","withdrawn","na","blocked","none"] · liPendingMinDays: N (LinkedIn request pending N+ days; 7 = the app's "Pending 7d+") · liRetryReady: true (withdrawn/declined 21+ days ago, can be requested again) · meetingBooked: true|false (a meeting was booked on a call) · noNextStep: true (contacted, open, no pending follow-up and no cadence) · nurtureNoPlan: true (in nurture, no plan running) · neverWorked: true (nothing done toward them yet) · accountNeverWorked: true (nobody at their account has been worked)
+  account contacts only: onCadence: true|false · dnc: true|false (tagged do-not-call, on them or their company) · liStatus: ["requested","connected","declined","withdrawn","na","blocked","none"] · liPendingMinDays: N (LinkedIn request pending N+ days; 7 = the app's "Pending 7d+") · liStatusWithinDays: N (their LinkedIn status above was set in the last N days, 0 = today — {"liStatus":["connected"],"liStatusWithinDays":30} = became a connection in the last 30 days; {"liStatus":["requested"],"liStatusWithinDays":7} = requests sent this past week) · liRetryReady: true (withdrawn/declined 21+ days ago, can be requested again) · meetingBooked: true|false (a meeting was booked on a call) · noNextStep: true (contacted, open, no pending follow-up and no cadence) · nurtureNoPlan: true (in nurture, no plan running) · neverWorked: true (nothing done toward them yet) · accountNeverWorked: true (nobody at their account has been worked)
   nurture & cadences (account contacts): quietState: ["quiet","cold"] (going quiet = 60–89 days since you last reached out, gone cold = 90+, with no plan running — the app's own badges) · quietMinDays / quietMaxDays: N (days since you last reached out, any status) · nurturePlan: ["30","60","90","refresh","custom","none","any"] (in nurture on that plan; "none" = in nurture with no plan) · planState: ["running","finished","none"] (finished = every touch sent, nothing ahead) · nurtureDue: true (a plan touch due today or overdue) · nurtureUpcomingDays: N (next plan touch within N days) · nurtureCycleMin: N (put on a plan N+ times) · cadence: ["standard","highvalue","quick","none","any"] (none = never on one) · cadenceState: ["active","due","finished","stopped"] (finished = ran the whole cadence, never reached) · nothingBooked: true|false (no follow-up ahead or due and no cadence running)
   limit: N`;
 const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
@@ -22791,6 +22910,18 @@ function crmDigest(st) {
   if (!lists.length) lines.push("(none)");
   lists.forEach((l) => lines.push(`${l.id} | ${listName(l)} | ${l.industry || "-"} | ${accountsInList(st, l.id).length}`));
   const run = runOrder(st);
+  /* LinkedIn connections, by when they connected — "who did I connect with lately" */
+  {
+    const li = [];
+    (st.accounts || []).forEach((acc) => (acc.contacts || []).forEach((c) => c && !c.archivedAt && !c.tombstoned && li.push(c)));
+    const conn = li.filter((c) => c.liStatus === "connected");
+    const within = (n) => conn.filter((c) => isIsoDay(c.liStatusAt) && daysSince(c.liStatusAt) <= n).length;
+    const pending = li.filter((c) => c.liStatus === "requested").length;
+    if (conn.length || pending)
+      lines.push(
+        `\nLINKEDIN: ${conn.length} connected — ${within(0)} today, ${within(7)} in the last 7 days, ${within(30)} in the last 30 · ${pending} request${pending === 1 ? "" : "s"} pending. The date after a contact's linkedin status is the day it was set ("connected 2026-11-29" = connected that day). Who connected when: find {"liStatus":["connected"],"liStatusWithinDays":N}.`
+      );
+  }
   lines.push(`\nCALL RUN (${run.length}, in calling order — pos | contact id | name | company):`);
   if (!run.length) lines.push("(empty)");
   run.forEach((r) => lines.push(`${r.pos} | ${r.id} | ${r.c.name || "?"} | ${r.acc.company || "?"}`));
@@ -22814,7 +22945,7 @@ function crmDigest(st) {
         const cs = callStanding(c);
         const last = [...(c.touchpoints || [])].map((t) => t.date).sort().pop() || "-";
         lines.push(
-          `  ${c.id} | ${c.name || "?"} | ${c.position || "-"} | ${c.status || "not contacted"} | ${c.contacted || "-"} | ${c.temperature || "-"} | ${tagsOf(c).join(",") || "-"} | ${hasPhone(c) ? "yes" : "no"} | ${c.email ? "yes" : "no"} | ${cs.count}(${cs.connectedCount}) ${cs.lastOutcome || "-"} ${cs.talkStage || "-"} | ${(c.touchpoints || []).filter((t) => !t.engage).length} | ${sentKindsOf(c).join(",") || "-"} | ${emailRequestOpen(c) ? "yes" : "-"} | ${last} | ${fuDigest(c)} | ${c.liStatus || "-"} | ${nurtureCol(c)} | ${(() => {
+          `  ${c.id} | ${c.name || "?"} | ${c.position || "-"} | ${c.status || "not contacted"} | ${c.contacted || "-"} | ${c.temperature || "-"} | ${tagsOf(c).join(",") || "-"} | ${hasPhone(c) ? "yes" : "no"} | ${c.email ? "yes" : "no"} | ${cs.count}(${cs.connectedCount}) ${cs.lastOutcome || "-"} ${cs.talkStage || "-"} | ${(c.touchpoints || []).filter((t) => !t.engage).length} | ${sentKindsOf(c).join(",") || "-"} | ${emailRequestOpen(c) ? "yes" : "-"} | ${last} | ${fuDigest(c)} | ${c.liStatus ? `${c.liStatus}${isIsoDay(c.liStatusAt) ? ` ${c.liStatusAt}` : ""}` : "-"} | ${nurtureCol(c)} | ${(() => {
             const w = callWindowOf(c, acc);
             return w.tz ? `${w.tz}${w.guess ? "?" : ""} ${w.local} ${w.window}` : "tz unknown";
           })()}`
@@ -24827,6 +24958,7 @@ Rules:
   For a whole group use criteria ({"quietState":["cold"],"status":["outreach","replied"]} from the groups); for individuals, ids — one action per person when each gets something different. Leave anyone mid-conversation (replied, discovery call, ongoing, unless they've gone quiet) alone unless the user asks. Add {"type":"nurture_report"} when the user wants the overview — unless the card was just shown. Every change waits for the user's approval.
 - GAME PLANS — how to approach, follow up with, call, or get a meeting with a specific person (or whoever they pointed to) is a game plan: use start_game_plan with their id, rather than writing the plan in the reply. If their id isn't in CRM DATA, look them up with the query tool first.
 - COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
+- LINKEDIN CONNECTIONS — "who did I connect with on LinkedIn (recently, this week, in the last 30 days)", "who accepted my request" is about when their LinkedIn status became connected: use find with {"liStatus":["connected"],"liStatusWithinDays":N} (0 = today). Not touchedWithinDays or touchedBy — those are touches you logged, and most people who accept never get one. The LINKEDIN line in the CRM DATA has the counts.
 - OBJECTIONS — the most common objections, the pushback they keep hearing, why people say no, or how to handle the objections they get (from a list, or everyone): use start_objections with the scope ({"lists":["…"]} for a list), rather than search_notes or an answer from the CRM DATA. search_notes is for finding WHO said a particular thing.
 - READING NOTES BY MEANING — the CRM DATA has no notes, and find's noteText only matches exact words. For anything about what was said or written — being away, busy, in a meeting, at an event, on leave, sick or in hospital, a reason, an objection, a competitor, a timing — use search_notes, and think past the user's words to what they stand for: their examples are examples. Widen it to the whole kind of situation (with "concepts":["unavailable"] for being away or busy) unless they clearly want only that one thing, and say in one line what you're looking for.
 - Keep replies tight. For lists of people, one line each: name (company) — the specific thing from their notes. If more than 25, give the count and the most relevant 25.`;
@@ -24897,6 +25029,8 @@ function findPeople(st, crit = {}) {
     if (given(k.dnc) && (contact ? isDnc(p.rec, p.acc) : tagsOf(p.rec).some(isDncTag)) !== yes(k.dnc)) return false;
     if (liStatuses.length && (!contact || !liStatuses.includes(p.rec.liStatus || "none"))) return false;
     if (num(k.liPendingMinDays) != null && (!contact || p.rec.liStatus !== "requested" || !p.rec.linkedin || !p.rec.liStatusAt || daysSince(p.rec.liStatusAt) < num(k.liPendingMinDays))) return false;
+    /* when their LinkedIn status was set — with "connected", when they became a connection */
+    if (num(k.liStatusWithinDays) != null && (!contact || !p.rec.liStatus || !isIsoDay(p.rec.liStatusAt) || daysSince(p.rec.liStatusAt) > num(k.liStatusWithinDays))) return false;
     if (yes(k.liRetryReady) && (!contact || !(liRetryDays(p.rec) > 0))) return false;
     if (given(k.meetingBooked) && (!contact || meetingBookedOnCall(p.rec) !== yes(k.meetingBooked))) return false;
     if (yes(k.noNextStep) && (!contact || !lacksNextStep(p.rec))) return false;
@@ -25057,7 +25191,10 @@ function findSummary(crit = {}, st = { accountLists: [] }) {
   if (flag(k.nothingBooked) !== null) parts.push(flag(k.nothingBooked) ? "nothing booked" : "something booked");
   if (flag(k.neverWorked)) parts.push("never worked");
   if (flag(k.accountNeverWorked)) parts.push("at accounts nobody has worked");
-  if (arr(k.liStatus).length) parts.push(`LinkedIn ${arr(k.liStatus).map((s) => (s === "none" || s === "not sent" ? "not sent" : LI_META(s).label.toLowerCase())).join(" / ")}`);
+  const liWithin = num(k.liStatusWithinDays);
+  const liWhen = liWithin == null ? "" : liWithin === 0 ? " today" : ` in the last ${liWithin} day${liWithin === 1 ? "" : "s"}`;
+  if (arr(k.liStatus).length) parts.push(`LinkedIn ${arr(k.liStatus).map((s) => (s === "none" || s === "not sent" ? "not sent" : LI_META(s).label.toLowerCase())).join(" / ")}${liWhen}`);
+  else if (liWhen) parts.push(`LinkedIn status changed${liWhen}`);
   if (num(k.liPendingMinDays) != null) parts.push(`LinkedIn request pending ${num(k.liPendingMinDays)}+ days`);
   if (flag(k.liRetryReady)) parts.push("LinkedIn can be re-requested");
   if (flag(k.onCadence) !== null) parts.push(flag(k.onCadence) ? "on a cadence" : "not on a cadence");
@@ -25517,7 +25654,7 @@ function prospectDetail(st, id, { touches = 12, notes = 500 } = {}) {
   const cs = callStanding(x);
   const lines = [
     head,
-    `status: ${x.status || "not contacted"} | contacted: ${x.contacted || "-"} | temp: ${x.temperature || "-"} | tags: ${tagsOf(x).join(", ") || "-"}${lists.length ? ` | lists: ${lists.join(", ")}` : ""} | replied: ${x.gotReply ? "yes" : "no"}${x.qualifiedAt ? ` | qualified ${x.qualifiedAt}` : ""}${emailRequestOpen(x) ? ` | asked for email ${x.emailRequested}` : ""}`,
+    `status: ${x.status || "not contacted"} | contacted: ${x.contacted || "-"} | temp: ${x.temperature || "-"} | tags: ${tagsOf(x).join(", ") || "-"}${lists.length ? ` | lists: ${lists.join(", ")}` : ""} | replied: ${x.gotReply ? "yes" : "no"}${x.liStatus ? ` | LinkedIn: ${LI_META(x.liStatus).label.toLowerCase()}${isIsoDay(x.liStatusAt) ? ` ${x.liStatusAt}` : ""}` : ""}${x.qualifiedAt ? ` | qualified ${x.qualifiedAt}` : ""}${emailRequestOpen(x) ? ` | asked for email ${x.emailRequested}` : ""}`,
     `calls: ${cs.count} (${cs.connectedCount} connected)${cs.lastOutcome ? `, last: ${cs.lastOutcome}` : ""}${cs.talkStage ? `, last talk got to: ${cs.talkStage}` : ""} | follow-ups: ${fuDigest(x)}`,
     /* the plan and the cadence, when there's one to speak of */
     ...(r.kind === "contact" ? nurtureDetail(x) : []),
@@ -29447,7 +29584,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
 }
 
 /* The end-of-run report: numbers first, then who needs what next. */
-function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAsk, onDraftEmails }) {
+function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAsk, onDraftEmails, onBack, dayRuns, pick = "all", onPick }) {
   const sm = run.summary || { calls: [], groups: [], counts: {} };
   const k = sm.counts || {};
   const started = new Date(run.startedAt);
@@ -29461,11 +29598,19 @@ function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAs
   return (
     <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 62, padding: 16 }}>
       <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 560, maxHeight: "88vh", overflowY: "auto", background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+        {onBack && (
+          <button type="button" data-run-back onClick={onBack} style={{ background: "transparent", border: "none", color: C.blue, fontSize: 12, fontWeight: 700, cursor: "pointer", padding: 0, marginBottom: 8, fontFamily: sans }}>
+            ← All days
+          </button>
+        )}
+        <div data-run-summary={run.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
           <div>
-            <div style={{ fontSize: 16, fontWeight: 800, color: C.ink }}>☎ Call run summary</div>
+            <div style={{ fontSize: 16, fontWeight: 800, color: C.ink }}>{run.day ? `☎ ${actDayName(run.day)} · ${run.runCount > 1 ? `${run.runCount} call runs` : "call run"}` : "☎ Call run summary"}</div>
             <div style={{ fontSize: 11, color: C.muted }}>
-              {started.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} · {started.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · {fmtDuration(sm.activeMs || 0)} on the phone
+              {run.runCount > 1
+                ? `${run.runCount} runs, the first at ${runTime(run.startedAt)}`
+                : `${started.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} · ${started.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}{" "}
+              · {fmtDuration(sm.activeMs || 0)} on the phone
               {run.pausedCount ? ` · paused ${run.pausedCount}×` : ""}
             </div>
           </div>
@@ -29473,6 +29618,22 @@ function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAs
             ×
           </button>
         </div>
+        {dayRuns?.length > 1 && (
+          <div data-run-picks style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+            {[{ id: "all", label: "Whole day", calls: dayRuns.reduce((x, r) => x + (r.summary?.counts?.calls || 0), 0) }, ...dayRuns.map((r) => ({ id: r.id, label: runTime(r.startedAt), calls: r.summary?.counts?.calls || 0 }))].map((x) => (
+              <button
+                key={x.id}
+                type="button"
+                data-run-pick={x.id}
+                aria-pressed={pick === x.id}
+                onClick={() => onPick && onPick(x.id)}
+                style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "4px 10px", borderRadius: 999, cursor: "pointer", border: `1px solid ${pick === x.id ? C.amber : C.panelEdge}`, background: pick === x.id ? "rgba(245,185,66,0.12)" : "transparent", color: pick === x.id ? C.amber : C.muted }}
+              >
+                {x.label} · {x.calls}
+              </button>
+            ))}
+          </div>
+        )}
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", margin: "12px 0" }}>
           {stat("CALLS", k.calls || 0)}
           {stat("PEOPLE", k.people || 0)}
