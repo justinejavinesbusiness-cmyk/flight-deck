@@ -6779,6 +6779,10 @@ function PastRunsModal({ runs, onClose, onPickDay }) {
                     <span style={{ display: "block", fontSize: 13, fontWeight: 700, color: C.ink }}>{actDayName(d.day)}</span>
                     <span style={{ display: "block", fontSize: 11, color: C.muted, overflowWrap: "anywhere" }}>
                       {d.runs.length === 1 ? `1 run at ${runTime(d.runs[0].startedAt)}` : `${d.runs.length} runs — ${d.runs.map((r) => runTime(r.startedAt)).join(", ")}`}
+                      {(() => {
+                        const added = d.runs.reduce((n, r) => n + (r.addedCalls || 0), 0);
+                        return added ? ` · ${added} added from outside a run` : "";
+                      })()}
                     </span>
                   </span>
                   <span style={{ fontFamily: mono, fontSize: 11, color: C.ink, flexShrink: 0, textAlign: "right" }}>
@@ -21683,7 +21687,184 @@ function dayRun(st, runs, day) {
     })
     .sort((a, b) => String(a.at).localeCompare(String(b.at)));
   const first = [...list].sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)))[0];
-  return { id: `day:${day}`, day, startedAt: first.startedAt, runCount: list.length, pausedCount: list.reduce((n, r) => n + (r.pausedCount || 0), 0), summary: runSummaryFrom(calls, list.reduce((n, r) => n + (r.summary?.activeMs || 0), 0)) };
+  return {
+    id: `day:${day}`,
+    day,
+    startedAt: first.startedAt,
+    runCount: list.length,
+    pausedCount: list.reduce((n, r) => n + (r.pausedCount || 0), 0),
+    addedCalls: list.reduce((n, r) => n + (r.addedCalls || 0), 0),
+    fromLog: list.every((r) => r.fromLog),
+    summary: runSummaryFrom(calls, list.reduce((n, r) => n + (r.summary?.activeMs || 0), 0)),
+  };
+}
+
+/* ============================================================
+   CALLS MADE WHILE NO CALL RUN WAS GOING
+
+   A run is a window — every call logged between play and stop — so forget
+   to press play and the calls you log belong to no run. These find a day's
+   calls (dials, who you reached, call-backs) and the ones no run takes in,
+   and put those into a run: the one they were made next to — its start or
+   end moved out to them, when they came within RUN_STRAY_GAP of it with no
+   other run between — or else a past run of their own, one for each
+   stretch of calls. A call typed in by hand with no time can't be placed.
+   ============================================================ */
+const RUN_STRAY_GAP = 30 * 60000;
+const callAtKey = (id, at) => `${id}|${at}`;
+/* every call a saved run, or the one going now, takes in */
+function callsInRuns(st, now = new Date().toISOString()) {
+  const keys = new Set();
+  const add = (calls) => (calls || []).forEach((c) => c?.id && c.at && keys.add(callAtKey(c.id, c.at)));
+  (st.callRuns || []).forEach((r) => {
+    if (!r?.startedAt || !r.endedAt) return;
+    add(summarizeCallRun(st, r, r.endedAt).calls);
+    add(r.summary?.calls);
+  });
+  if (st.callRunSession?.startedAt) add(summarizeCallRun(st, st.callRunSession, now).calls);
+  return keys;
+}
+/* the calls logged on each of the given days (the app's days), and the ones no run takes in */
+function callsOnDays(st, days, now = new Date().toISOString()) {
+  const by = new Map(days.map((d) => [d, { all: [], outside: [], untimed: 0 }]));
+  const inRuns = callsInRuns(st, now);
+  const take = (rec, kind, acc) => {
+    if (!rec || rec.tombstoned) return;
+    (rec.touchpoints || []).forEach((t) => {
+      if (!isCallTouch(t)) return;
+      if (!t.at) {
+        if (by.has(t.date)) by.get(t.date).untimed++;
+        return;
+      }
+      const d = by.get(localDayOf(t.at));
+      if (!d) return;
+      const row = {
+        id: rec.id,
+        kind,
+        name: kind === "contact" ? rec.name || "Unnamed" : rec.contact || rec.role || "Lead",
+        company: kind === "contact" ? acc?.company || "" : rec.company || "",
+        at: t.at,
+        inbound: isInboundCall(t),
+        connected: callInfo(t).connected,
+      };
+      d.all.push(row);
+      if (!inRuns.has(callAtKey(rec.id, t.at))) d.outside.push(row);
+    });
+  };
+  (st.accounts || []).filter((acc) => !acc.tombstoned).forEach((acc) => (acc.contacts || []).forEach((c) => take(c, "contact", acc)));
+  (st.applications || []).filter((a) => !a.fromAccountContact).forEach((a) => take(a, "lead", null));
+  by.forEach((d) => {
+    d.all.sort((x, y) => x.at.localeCompare(y.at));
+    d.outside.sort((x, y) => x.at.localeCompare(y.at));
+  });
+  return by;
+}
+/* a day's calls in numbers: dials are the calls you made, reached the
+   people you spoke to, call-backs the calls that came in */
+function callDayCounts(d) {
+  const dials = d.all.filter((c) => !c.inbound).length;
+  return { dials, callbacks: d.all.length - dials, reached: new Set(d.all.filter((c) => c.connected).map((c) => c.id)).size, inRuns: d.all.length - d.outside.length, outside: d.outside.length, untimed: d.untimed };
+}
+/* where each of a day's calls from outside any run goes */
+function strayCallPlan(st, day = today(), now = new Date().toISOString()) {
+  const d = callsOnDays(st, [day], now).get(day);
+  const plan = { day, total: d.all.length, untimed: d.untimed, moves: [] };
+  if (!d.outside.length) return plan;
+  const ms = (iso) => new Date(iso).getTime();
+  /* the day's runs as windows — the one going now runs to now */
+  const s = st.callRunSession;
+  const wins = [
+    ...(st.callRuns || []).filter((r) => r?.startedAt && r.endedAt && localDayOf(r.startedAt) === day).map((r) => ({ id: r.id, live: false, from: r.startedAt, to: r.endedAt })),
+    ...(s?.startedAt && localDayOf(s.startedAt) === day ? [{ id: s.id, live: true, from: s.startedAt, to: now }] : []),
+  ].sort((a, b) => a.from.localeCompare(b.from));
+  /* stretches: calls close together with no run between them */
+  const stretches = [];
+  d.outside.forEach((c) => {
+    const last = stretches[stretches.length - 1];
+    const prev = last?.[last.length - 1];
+    if (prev && ms(c.at) - ms(prev.at) <= RUN_STRAY_GAP && !wins.some((w) => w.from > prev.at && w.from < c.at)) last.push(c);
+    else stretches.push([c]);
+  });
+  plan.moves = stretches.map((calls) => {
+    const first = calls[0].at;
+    const last = calls[calls.length - 1].at;
+    /* the run you pressed play on just after them, or stopped just before */
+    const next = wins.find((w) => w.from > last);
+    const prev = [...wins].reverse().find((w) => !w.live && w.to < first);
+    const gapNext = next ? ms(next.from) - ms(last) : Infinity;
+    const gapPrev = prev ? ms(first) - ms(prev.to) : Infinity;
+    if (Math.min(gapNext, gapPrev) > RUN_STRAY_GAP) return { kind: "new", calls, from: first, to: last };
+    return gapNext <= gapPrev ? { kind: "start", run: next, calls, at: first } : { kind: "end", run: prev, calls, at: last };
+  });
+  return plan;
+}
+/* the plan in words, for the change to approve */
+function strayPlanWords(plan) {
+  const n = (k) => `${k} call${k === 1 ? "" : "s"}`;
+  const who = (calls) => {
+    const names = calls.map((c) => `${c.name}${c.company ? ` (${c.company})` : ""}`);
+    return `${names.slice(0, 5).join(", ")}${names.length > 5 ? ` +${names.length - 5} more` : ""}`;
+  };
+  const runName = (w) => (w.live ? "the call run you have going" : `your ${nsClock(w.from)} call run`);
+  return plan.moves
+    .map((m) =>
+      m.kind === "start"
+        ? `${n(m.calls.length)} made before you pressed play → into ${runName(m.run)}, which now starts at ${nsClock(m.at)}: ${who(m.calls)}`
+        : m.kind === "end"
+          ? `${n(m.calls.length)} made after you stopped → into ${runName(m.run)}, which now ends at ${nsClock(m.at)}: ${who(m.calls)}`
+          : `${n(m.calls.length)} with no run near them → a past call run of their own, ${nsClock(m.from)}${m.calls.length > 1 ? `–${nsClock(m.to)}` : ""}: ${who(m.calls)}`
+    )
+    .join(" · ");
+}
+/* puts them in: runs moved out to take them in, or new runs made of them —
+   each one's summary read again from its new window */
+function addStrayCalls(st, day = today(), now = new Date().toISOString()) {
+  const plan = strayCallPlan(st, day, now);
+  if (!plan.moves.length) return { st, plan };
+  const grow = new Map();
+  plan.moves.forEach((m) => {
+    if (m.kind === "new") return;
+    const g = grow.get(m.run.id) || { n: 0 };
+    if (m.kind === "start") g.from = m.at;
+    else g.to = m.at;
+    g.n += m.calls.length;
+    grow.set(m.run.id, g);
+  });
+  const moved = (r) => {
+    const g = grow.get(r.id);
+    return g ? { ...r, startedAt: g.from || r.startedAt, ...(r.endedAt ? { endedAt: g.to || r.endedAt } : {}), addedCalls: (r.addedCalls || 0) + g.n } : r;
+  };
+  const fresh = plan.moves
+    .filter((m) => m.kind === "new")
+    .map((m) => ({ id: uid(), startedAt: m.from, endedAt: m.to, status: "ended", pausedAt: null, pausedMs: 0, pausedCount: 0, plannedCount: m.calls.length, fromLog: true, addedCalls: m.calls.length }));
+  const changed = new Set([...grow.keys(), ...fresh.map((r) => r.id)]);
+  let next = { ...st, callRunSession: st.callRunSession ? moved(st.callRunSession) : st.callRunSession, callRuns: [...(st.callRuns || []).map(moved), ...fresh] };
+  next = {
+    ...next,
+    callRuns: next.callRuns
+      .map((r) => (changed.has(r.id) && r.endedAt ? { ...r, summary: summarizeCallRun(next, r, r.endedAt) } : r))
+      .sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")))
+      .slice(0, 30),
+  };
+  return { st: next, plan };
+}
+/* for the assistant: today's calls, and the days this week with calls no run took in */
+function callDayLines(st) {
+  const t = today();
+  const days = Array.from({ length: 7 }, (_, i) => addDays(t, -i));
+  const by = callsOnDays(st, days);
+  const d = by.get(t);
+  const k = callDayCounts(d);
+  const pl = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const at = (c) => `${c.name}${c.company ? ` (${c.company})` : ""} ${nsClock(c.at)}`;
+  const runs = d.all.length ? ` — ${k.inRuns} in a call run, ${k.outside} made while no run was going${k.outside ? `: ${d.outside.slice(0, 8).map(at).join(", ")}${k.outside > 8 ? ` +${k.outside - 8} more` : ""}` : ""}` : "";
+  const lines = [`\nCALLS TODAY (${t}): ${pl(k.dials, "dial")} · ${k.reached} reached · ${pl(k.callbacks, "call-back")}${runs}${k.untimed ? ` · ${k.untimed} typed in by hand with no time (can't go in a run)` : ""}`];
+  const earlier = days
+    .slice(1)
+    .map((day) => [day, by.get(day).outside.length])
+    .filter(([, n]) => n);
+  if (earlier.length) lines.push(`Calls made while no run was going, earlier this week: ${earlier.map(([day, n]) => `${day} ${n}`).join(" · ")}`);
+  return lines;
 }
 
 /* ============================================================
@@ -23384,6 +23565,7 @@ CALL RUN (positions as numbered on the Calls page, listed under CALL RUN in the 
 - {"type":"clear_run"}
 - {"type":"move_in_run","contactId":"<id>","to":1}
 - {"type":"order_run","by":"due"|"hottest"|"fewest_attempts"|"longest_since_call"|"company"|"callable_now"}   (callable_now: in business hours first, then after hours, closed last)
+- {"type":"add_calls_to_run","day":"YYYY-MM-DD (default today)"}   (CALLS MADE WHILE NO CALL RUN WAS GOING — they forgot to press play, or kept calling after they stopped: puts those calls into their past call runs — into the run they were made next to (its start or end moves out to them), or a past run of their own when no run was near. CALLS TODAY in the data says how many there are.)
 PEOPLE — each takes "id", or "ids":[…], or "criteria":{ same as find } for everyone matching:
 - {"type":"set_status","id":"…","status":"outreach"}   contacts: "" (not contacted), outreach, nurture, replied, discovery call, ongoing, closed · leads: "", outreach, applied, followed up, replied, screening, interview, final round, offer, rejected, bad fit
 - {"type":"set_nurture","id":"…","plan":"30"|"60"|"90"|"refresh","channels":["Cold email","LinkedIn","Phone call"]}   (account contacts you've already reached out to. Starts a new nurture cycle today and replaces their pending follow-ups: 30/60/90 = that many days of space, then 3 touches a week apart; refresh = the 3-7-14 sequence again. "channels" is optional: one channel for every touch, or one per touch in order)
@@ -23501,9 +23683,11 @@ function crmDigest(st) {
     lines.push(`\nPAST CALL RUNS (latest first — run id | started | dials | people | connected | booked):`);
     pastRuns.forEach((r) => {
       const k = r.summary?.counts || {};
-      lines.push(`${r.id} | ${nsRunLabel(r).replace(/ call run$/, "")} ${nsClock(r.startedAt)} | ${k.calls || 0} | ${k.people || 0} | ${k.connected || 0} | ${k.booked || 0}`);
+      lines.push(`${r.id} | ${nsRunLabel(r).replace(/ call run$/, "")} ${nsClock(r.startedAt)} | ${k.calls || 0} | ${k.people || 0} | ${k.connected || 0} | ${k.booked || 0}${r.fromLog ? " | made from calls outside a run" : r.addedCalls ? ` | ${r.addedCalls} added from outside the run` : ""}`);
     });
   }
+  /* today's calls — and any made while no run was going */
+  callDayLines(st).forEach((l) => lines.push(l));
   lines.push(`\nACCOUNTS (id | company | industry | lists | status) with their contacts indented (id | name | position | status | contacted | temp | tags | phone | email | calls(connected) last-outcome last-stage | touches | sent | wants-email | last touch | fu | linkedin | nurture/cadence | tz, their local time now, window):`);
   lines.push(`  nurture/cadence reads: "plan 60 c2 1/3 next 2027-01-29 email" = on the 60-day plan, cycle 2, 1 of 3 touches sent, next one then · "no plan" = in nurture with none · "quiet 74d" / "cold 120d" = going quiet / gone cold, days since you last reached out · "cad standard 3/8 call 2026-12-01 pm" = cadence step 3 of 8 next, a call due then in their afternoon · "cad quick finished" = ran the whole cadence, never reached. The nurture tool has the full detail.`);
   (st.accounts || []).forEach((acc) => {
@@ -23699,6 +23883,14 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       const lines = per.slice(0, 4).map(({ r, hits }) => `${recordLabel(r)} — ${hits.slice(0, 3).map((h) => `${callDay(h.t.date)}: ${what(h)}`).join("; ")}${hits.length > 3 ? `; +${hits.length - 3} more` : ""}`);
       return { ok: true, text: `🗑 Delete the notes on ${n} ${n === 1 ? "call" : "calls"}${per.length > 1 ? ` for ${per.length} people` : ""}: ${lines.join(" · ")}${per.length > 4 ? ` · +${per.length - 4} more people` : ""}. The calls themselves stay.` };
     }
+    case "add_calls_to_run": {
+      const day = isIsoDay(a.day) ? a.day : today();
+      const plan = strayCallPlan(st, day);
+      const when = nsDay(day) || day;
+      if (!plan.moves.length) return bad(plan.total ? `☎ ${when}: all ${plan.total} of the calls are already in a call run` : `☎ ${when}: no calls logged${plan.untimed ? ` with a time (${plan.untimed} typed in by hand can't go in a run)` : ""}`);
+      const n = plan.moves.reduce((k, m) => k + m.calls.length, 0);
+      return { ok: true, text: `☎ ${when}: put ${n} call${n === 1 ? "" : "s"} made while no call run was going into your past call runs — ${strayPlanWords(plan)}` };
+    }
     case "remove_from_run": {
       const run = runOrder(st);
       const pos = parsePositions(a);
@@ -23891,6 +24083,9 @@ function runAgentActions(st0, reviewed) {
       }
       case "clear_run":
         st = withCallRun(st, []);
+        break;
+      case "add_calls_to_run":
+        st = addStrayCalls(st, isIsoDay(a.day) ? a.day : today()).st;
         break;
       case "move_in_run": {
         const live = runOrder(st).map((x) => x.id).filter((id) => id !== a.contactId);
@@ -25529,6 +25724,7 @@ Rules:
 - GAME PLANS — how to approach, follow up with, call, or get a meeting with a specific person (or whoever they pointed to) is a game plan: use start_game_plan with their id, rather than writing the plan in the reply. If their id isn't in CRM DATA, look them up with the query tool first.
 - COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
 - LINKEDIN CONNECTIONS — "who did I connect with on LinkedIn (recently, this week, in the last 30 days)", "who accepted my request" is about when their LinkedIn status became connected: use find with {"liStatus":["connected"],"liStatusWithinDays":N} (0 = today). Not touchedWithinDays or touchedBy — those are touches you logged, and most people who accept never get one. The LINKEDIN line in the CRM DATA has the counts.
+- CALLS TODAY — how many dials or calls they made today (or on a day), how many they reached: answer from CALLS TODAY in the CRM DATA — never count them yourself from the contacts. Calls made while no call run was going (they forgot to press play, or kept calling after they stopped) aren't in their past call runs: say how many there are and propose add_calls_to_run for that day, which puts them in. When all of them are already in a run, say so and propose nothing.
 - OBJECTIONS — the most common objections, the pushback they keep hearing, why people say no, or how to handle the objections they get (from a list, or everyone): use start_objections with the scope ({"lists":["…"]} for a list), rather than search_notes or an answer from the CRM DATA. search_notes is for finding WHO said a particular thing.
 - READING NOTES BY MEANING — the CRM DATA has no notes, and find's noteText only matches exact words. For anything about what was said or written — being away, busy, in a meeting, at an event, on leave, sick or in hospital, a reason, an objection, a competitor, a timing — use search_notes, and think past the user's words to what they stand for: their examples are examples. Widen it to the whole kind of situation (with "concepts":["unavailable"] for being away or busy) unless they clearly want only that one thing, and say in one line what you're looking for.
 - Keep replies tight. For lists of people, one line each: name (company) — the specific thing from their notes. If more than 25, give the count and the most relevant 25.`;
@@ -28281,6 +28477,7 @@ const AGENT_STARTERS = [
   "Tag everyone I've sent a video to as #video",
   "Make a list of my SaaS accounts",
   "Who are my hot leads?",
+  "How many dials did I make today — are they all in my call runs?",
   "Add hot and warm contacts with a number to my call run",
   "Call run: everyone who hung up after the pitch, plus anyone I've tried 3+ times without reaching",
   "Clear every overdue follow-up older than two weeks",
@@ -30180,8 +30377,9 @@ function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAs
               {run.runCount > 1
                 ? `${run.runCount} runs, the first at ${runTime(run.startedAt)}`
                 : `${started.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} · ${started.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}{" "}
-              · {fmtDuration(sm.activeMs || 0)} on the phone
+              {run.fromLog ? " · made from calls logged while no run was going" : ` · ${fmtDuration(sm.activeMs || 0)} on the phone`}
               {run.pausedCount ? ` · paused ${run.pausedCount}×` : ""}
+              {!run.fromLog && run.addedCalls ? <span data-run-added> · {run.addedCalls} added from outside the run</span> : null}
             </div>
           </div>
           <button onClick={onClose} aria-label="Close summary" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 22, cursor: "pointer" }}>
@@ -30190,7 +30388,7 @@ function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAs
         </div>
         {dayRuns?.length > 1 && (
           <div data-run-picks style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
-            {[{ id: "all", label: "Whole day", calls: dayRuns.reduce((x, r) => x + (r.summary?.counts?.calls || 0), 0) }, ...dayRuns.map((r) => ({ id: r.id, label: runTime(r.startedAt), calls: r.summary?.counts?.calls || 0 }))].map((x) => (
+            {[{ id: "all", label: "Whole day", calls: dayRuns.reduce((x, r) => x + (r.summary?.counts?.calls || 0), 0) }, ...dayRuns.map((r) => ({ id: r.id, label: `${runTime(r.startedAt)}${r.fromLog ? " · outside a run" : ""}`, calls: r.summary?.counts?.calls || 0 }))].map((x) => (
               <button
                 key={x.id}
                 type="button"
