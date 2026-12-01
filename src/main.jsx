@@ -183,11 +183,20 @@ const weekOptions = () => {
   }
   return out;
 };
+/* Remembered per date: the goal works its weeks out by asking this of every
+   entry for every week of the campaign — tens of thousands of calls, each
+   building four Dates, which made drawing the Dashboard take most of a
+   second on a phone. A date's Monday never changes, so it's worked out once. */
+const WEEK_START_MEMO = new Map();
 const weekStartOfDate = (isoDate) => {
   if (!isoDate) return null;
+  const hit = WEEK_START_MEMO.get(isoDate);
+  if (hit !== undefined) return hit;
   const d = new Date(isoDate + "T00:00:00");
-  if (isNaN(d)) return null;
-  return iso(mondayOf(d));
+  const v = isNaN(d) ? null : iso(mondayOf(d));
+  if (WEEK_START_MEMO.size > 20000) WEEK_START_MEMO.clear();
+  WEEK_START_MEMO.set(isoDate, v);
+  return v;
 };
 const addDays = (isoDate, n) => {
   if (!isoDate) return "";
@@ -417,6 +426,73 @@ function TpMemoLine({ text }) {
         <TpNoteIcon on size={11} />
       </span>
       <span style={{ minWidth: 0 }}>{text}</span>
+    </div>
+  );
+}
+/* ---- long touch-point lists ----
+   An editor lists the latest TP_SHOWN touch points (by date); the ones
+   before them sit behind "See N previous touch-points", in a list of their
+   own. Which ones go there is settled when the editor opens, so nothing
+   jumps while you edit — and anything you add stays in view. */
+const TP_SHOWN = 5;
+/* newest first: no date counts as newest (it's still being written); on the
+   same day, the one logged later */
+const tpNewer = (tps) => (a, b) => {
+  const x = String(tps[a]?.date || "~");
+  const y = String(tps[b]?.date || "~");
+  return x < y ? 1 : x > y ? -1 : b - a;
+};
+const newestFirst = (tps, idx) => [...idx].sort(tpNewer(tps));
+const earlierTouchIds = (tps) => {
+  const list = Array.isArray(tps) ? tps : [];
+  if (list.length <= TP_SHOWN) return [];
+  return newestFirst(list, list.map((_, i) => i))
+    .slice(TP_SHOWN)
+    .map((i) => list[i]?.id)
+    .filter(Boolean);
+};
+function EarlierTouchesModal({ who, count, onClose, children }) {
+  const box = useRef(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    box.current?.focus();
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      close.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  return (
+    <div
+      data-tp-earlier
+      onClick={onClose}
+      onTouchStart={(e) => e.stopPropagation()}
+      onTouchEnd={(e) => e.stopPropagation()}
+      style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 64, padding: 16 }}
+    >
+      <div
+        ref={box}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${count} previous touch-point${count === 1 ? "" : "s"}${who ? ` — ${who}` : ""}`}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
+        style={{ width: "100%", maxWidth: 560, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box", maxHeight: "82vh", overflowY: "auto", outline: "none" }}
+      >
+        <div style={{ fontFamily: sans, fontSize: 16, fontWeight: 800, color: C.ink }}>
+          {count} previous touch-point{count === 1 ? "" : "s"}
+        </div>
+        <div style={{ fontSize: 12, color: C.muted, marginBottom: 14 }}>
+          {who ? `${who} · ` : ""}newest first — the latest {TP_SHOWN} stay in the list
+        </div>
+        {children}
+        <Btn ghost onClick={onClose} style={{ width: "100%", marginTop: 8 }}>
+          Done
+        </Btn>
+      </div>
     </div>
   );
 }
@@ -5953,8 +6029,25 @@ const localDayOf = (iso) => {
   const ms = new Date(iso).getTime();
   return Number.isFinite(ms) ? new Date(ms + DAY_TZ_OFFSET_HOURS * 3600000).toISOString().slice(0, 10) : "";
 };
-const actDayName = (d) => new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
-function ActivityCard({ days, isDesktop }) {
+/* the heat map names every square (twice): one formatter, made once, and each
+   day's name kept — toLocaleDateString builds a new formatter on every call */
+const ACT_DAY_FMT = new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric" });
+const ACT_MONTH_FMT = new Intl.DateTimeFormat("en-US", { month: "short" });
+const ACT_NAME_MEMO = new Map();
+const actFmt = (fmt, d) => {
+  const key = `${fmt === ACT_MONTH_FMT ? "m" : "d"}${d}`;
+  let v = ACT_NAME_MEMO.get(key);
+  if (v === undefined) {
+    const dt = new Date(`${d}T12:00:00`);
+    v = isNaN(dt) ? "Invalid Date" : fmt.format(dt);
+    if (ACT_NAME_MEMO.size > 4000) ACT_NAME_MEMO.clear();
+    ACT_NAME_MEMO.set(key, v);
+  }
+  return v;
+};
+const actDayName = (d) => actFmt(ACT_DAY_FMT, d);
+function ActivityCard({ st, isDesktop }) {
+  const days = useMemo(() => activityDays(st), [st?.accounts, st?.applications]);
   const t = today();
   const [pick, setPick] = useState(t);
   const W = isDesktop ? 30 : 17;
@@ -5964,11 +6057,18 @@ function ActivityCard({ days, isDesktop }) {
   const streak = useMemo(() => activityStreak(days, t), [days, t]);
   const week = useMemo(() => activityWeek(days, t), [days, t]);
   const cols = Array.from({ length: W }, (_, w) => addDays(firstMon, 7 * w));
+  /* the drawing's own units: it scales to the card's width */
+  const CELL = 10;
+  const STEP = 13;
+  const LEFT = 12;
+  const TOP = 11;
+  const VW = LEFT + W * STEP - (STEP - CELL);
+  const VH = TOP + 7 * STEP - (STEP - CELL);
   const sel = days.get(pick) || null;
   const now = days.get(t)?.total || 0;
   const rest = isSunday(t);
   const head = { fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted };
-  const month = (d) => new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "short" });
+  const month = (d) => actFmt(ACT_MONTH_FMT, d);
   const nudge = rest
     ? "Sunday — a rest day. The streak waits for you."
     : now === 0
@@ -5989,60 +6089,77 @@ function ActivityCard({ days, isDesktop }) {
           {streak.best > streak.current ? ` · best ${streak.best}` : ""}
         </span>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8, marginTop: 8 }}>
+      {/* no CSS grid here: Safari 27 lays grids out very slowly (WebKit bug
+          269558), and a grid of a hundred-odd squares left iPhones on a
+          black screen — the tiles are a flex row, the days a drawing */}
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
         {[
           ["TODAY", String(now), week.usual ? `usual day ${week.usual}` : "logged today", now ? C.green : C.muted, "today"],
           ["THIS WEEK", `${week.active}/${week.workdays}`, `days worked · ${week.total} done`, week.active >= week.workdays ? C.green : C.ink, "week"],
           ["STREAK", String(streak.current), streak.today ? "days, today included" : streak.current ? "days — log one today" : "days in a row", streak.current ? C.amber : C.muted, "streak"],
         ].map(([k, v, sub, col, key]) => (
-          <div key={key} data-act-stat={key} style={{ border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 10px", minWidth: 0 }}>
+          <div key={key} data-act-stat={key} style={{ flex: "1 1 0", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 10px", minWidth: 0 }}>
             <div style={head}>{k}</div>
             <div style={{ fontFamily: mono, fontSize: 20, fontWeight: 800, color: col, lineHeight: 1.2 }}>{v}</div>
             <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.3, overflowWrap: "anywhere" }}>{sub}</div>
           </div>
         ))}
       </div>
-      <div data-act-grid role="grid" aria-label="Activity, day by day" style={{ display: "grid", gridTemplateColumns: `16px repeat(${W}, minmax(0, 1fr))`, gap: 3, marginTop: 12 }}>
-        <span />
-        {cols.map((c, w) => (
-          <span key={`m${c}`} style={{ ...head, fontSize: 8.5, letterSpacing: "0.04em", whiteSpace: "nowrap", overflow: "visible", lineHeight: 1.2 }}>
-            {w === 0 || month(c) !== month(cols[w - 1]) ? month(c).toUpperCase() : ""}
-          </span>
-        ))}
-        {[0, 1, 2, 3, 4, 5, 6].flatMap((r) => [
-            <span key={`r${r}`} style={{ ...head, fontSize: 8.5, letterSpacing: 0, alignSelf: "center" }}>
-              {["M", "", "W", "", "F", "", "S"][r]}
-            </span>,
-            ...cols.map((c) => {
-              const d = addDays(c, r);
-              if (d > t) return <span key={d} />;
-              const x = days.get(d);
-              const v = x?.total || 0;
-              const sun = r === 6;
-              const isPick = d === pick;
-              return (
-                <button
-                  key={d}
-                  type="button"
-                  data-act-day={d}
-                  data-act-level={level(v)}
-                  aria-label={`${actDayName(d)}: ${activityWords(x)}`}
-                  title={`${actDayName(d)} — ${v ? `${v}: ${activityWords(x)}` : sun ? "rest day" : "nothing logged"}`}
-                  onClick={() => setPick(d)}
-                  style={{
-                    aspectRatio: "1",
-                    width: "100%",
-                    padding: 0,
-                    borderRadius: 3,
-                    cursor: "pointer",
-                    background: sun && !v ? "transparent" : ACT_LEVEL[level(v)],
-                    border: isPick ? `1.5px solid ${C.ink}` : d === t ? `1.5px solid ${C.amber}` : sun && !v ? `1px dashed ${C.panelEdge}` : "1px solid transparent",
-                  }}
-                />
-              );
-            }),
-          ])}
-      </div>
+      <svg data-act-grid role="grid" aria-label="Activity, day by day" viewBox={`0 0 ${VW} ${VH}`} width="100%" style={{ display: "block", marginTop: 12, overflow: "visible" }}>
+        {cols.map((c, w) =>
+          w === 0 || month(c) !== month(cols[w - 1]) ? (
+            <text key={`m${c}`} x={LEFT + w * STEP} y={7} fontSize={6.5} fill={C.muted} fontFamily={mono} letterSpacing={0.3}>
+              {month(c).toUpperCase()}
+            </text>
+          ) : null
+        )}
+        {["M", "", "W", "", "F", "", "S"].map((l, r) =>
+          l ? (
+            <text key={`r${r}`} x={0} y={TOP + r * STEP + CELL - 2} fontSize={6.5} fill={C.muted} fontFamily={mono}>
+              {l}
+            </text>
+          ) : null
+        )}
+        {cols.flatMap((c, w) =>
+          [0, 1, 2, 3, 4, 5, 6].map((r) => {
+            const d = addDays(c, r);
+            if (d > t) return null;
+            const x = days.get(d);
+            const v = x?.total || 0;
+            const sun = r === 6;
+            const ring = d === pick ? C.ink : d === t ? C.amber : sun && !v ? C.panelEdge : "none";
+            return (
+              <rect
+                key={d}
+                data-act-day={d}
+                data-act-level={level(v)}
+                role="button"
+                tabIndex={0}
+                aria-label={`${actDayName(d)}: ${activityWords(x)}`}
+                x={LEFT + w * STEP}
+                y={TOP + r * STEP}
+                width={CELL}
+                height={CELL}
+                rx={2}
+                fill={sun && !v ? "transparent" : ACT_LEVEL[level(v)]}
+                stroke={ring}
+                strokeWidth={d === pick || d === t ? 1.2 : 0.8}
+                strokeDasharray={sun && !v && ring === C.panelEdge ? "2 1.5" : undefined}
+                onClick={() => setPick(d)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setPick(d);
+                  }
+                }}
+                style={{ cursor: "pointer", outline: "none" }}
+              >
+                <title>{`${actDayName(d)} — ${v ? `${v}: ${activityWords(x)}` : sun ? "rest day" : "nothing logged"}`}</title>
+              </rect>
+            );
+          })
+        )}
+      </svg>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 7, flexWrap: "wrap" }}>
         <div data-act-pick={pick} style={{ fontSize: 12, color: C.ink, lineHeight: 1.45, minWidth: 0 }}>
           <strong>{pick === t ? "Today" : actDayName(pick)}</strong>
@@ -6129,10 +6246,421 @@ function UpNextCard({ st, onOpen }) {
     </div>
   );
 }
+/* ---- loading: a skeleton first, then the app section by section ----
+   While your data syncs you see Flight Deck's own frame — the header, the
+   tabs and the 💬 button, all live — with grey placeholders where the page
+   will be; tap CRM, Calls or the assistant then and that's what opens.
+   Once the data is in, the CRM, the call run and the assistant are drawn
+   straight away, and the Dashboard fills in a section a frame, your CRM
+   work first (DASH_AT). Every section is drawn on its own: one that can't
+   be drawn shows a short notice, and the rest carry on. */
+const SKEL_CSS = `@keyframes fd-skel { 0%, 100% { opacity: 0.45; } 50% { opacity: 0.9; } }
+[data-skel] { animation: fd-skel 1.3s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { [data-skel] { animation: none; opacity: 0.7; } }`;
+function Skel({ w = "100%", h = 12, r, style }) {
+  return <div data-skel aria-hidden="true" style={{ width: w, height: h, borderRadius: r ?? Math.min(8, h / 2), background: C.panelEdge, flexShrink: 0, ...style }} />;
+}
+const skelPanel = () => ({ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, boxSizing: "border-box" });
+/* a card: a heading and a few lines */
+function SkelCard({ part, h = 120, lines = 3, style }) {
+  return (
+    <div data-skel-part={part} aria-hidden="true" style={{ ...skelPanel(), padding: "14px 16px", marginBottom: 14, minHeight: h, ...style }}>
+      <Skel w="34%" h={9} />
+      {Array.from({ length: lines }, (_, i) => (
+        <Skel key={i} w={`${[88, 72, 80, 60, 84][i % 5]}%`} h={12} style={{ marginTop: 12 }} />
+      ))}
+    </div>
+  );
+}
+/* a row of count tiles */
+function SkelTiles({ n = 4 }) {
+  return (
+    <div aria-hidden="true" style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+      {Array.from({ length: n }, (_, i) => (
+        <div key={i} style={{ ...skelPanel(), borderRadius: 12, flex: "1 1 0", minWidth: 0, padding: "10px 12px", height: 58 }}>
+          <Skel w="60%" h={7} />
+          <Skel w="40%" h={16} style={{ marginTop: 9 }} />
+        </div>
+      ))}
+    </div>
+  );
+}
+/* list rows: people in the CRM, the call queue */
+function SkelRows({ n = 6 }) {
+  return Array.from({ length: n }, (_, i) => (
+    <div key={i} aria-hidden="true" style={{ ...skelPanel(), borderRadius: 12, display: "flex", alignItems: "center", gap: 12, padding: "12px 14px", marginBottom: 8 }}>
+      <Skel w={30} h={30} r={15} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <Skel w={`${[46, 58, 40, 52][i % 4]}%`} h={11} />
+        <Skel w={`${[70, 62, 76, 66][i % 4]}%`} h={9} style={{ marginTop: 8 }} />
+      </div>
+      <Skel w={56} h={22} r={11} />
+    </div>
+  ));
+}
+/* the Dashboard's sections, in outline */
+const skelToday = () => (
+  <div data-skel-part="today" aria-hidden="true">
+    <SkelCard h={150} lines={3} />
+    <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+      {[0, 1, 2].map((i) => (
+        <div key={i} style={{ ...skelPanel(), borderRadius: 12, flex: "1 1 0", minWidth: 0, height: 86, padding: "14px 10px" }}>
+          <Skel w={22} h={20} r={6} />
+          <Skel w="70%" h={11} style={{ marginTop: 10 }} />
+        </div>
+      ))}
+    </div>
+    <SkelTiles n={4} />
+  </div>
+);
+const skelFolds = () => (
+  <div data-skel-part="folds" aria-hidden="true">
+    {[0, 1, 2, 3].map((i) => (
+      <div key={i} style={{ ...skelPanel(), display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", marginBottom: 14 }}>
+        <Skel w={20} h={20} r={6} />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <Skel w={`${[42, 50, 46, 54][i]}%`} h={11} />
+          <Skel w={`${[64, 72, 58, 68][i]}%`} h={9} style={{ marginTop: 7 }} />
+        </div>
+      </div>
+    ))}
+  </div>
+);
+/* the order the Dashboard fills in after a launch: your CRM work (Up next
+   with the call run, the follow-ups) first, then today's goal, then
+   Activity, then the numbers folded away below */
+const DASH_AT = { crm: 1, today: 2, activity: 3, folds: 4 };
+const DASH_DONE = 4;
+/* How far the Dashboard has filled in. It lives outside the app's own state,
+   so each step redraws only the section it reveals — not the whole app. One
+   step a frame, each once the last is on screen; between steps the browser
+   is free, so a tap goes first. It runs once per launch. */
+const dashFill = { stage: 0, subs: new Set(), running: false };
+const dashFillSub = (f) => {
+  dashFill.subs.add(f);
+  return () => dashFill.subs.delete(f);
+};
+const dashFillNow = () => dashFill.stage;
+const useDashFill = () => useSyncExternalStore(dashFillSub, dashFillNow, dashFillNow);
+const startDashFill = () => {
+  if (dashFill.running || dashFill.stage >= DASH_DONE) return;
+  dashFill.running = true;
+  const step = () =>
+    requestAnimationFrame(() =>
+      setTimeout(() => {
+        dashFill.stage = Math.min(DASH_DONE, dashFill.stage + 1);
+        dashFill.subs.forEach((f) => f());
+        if (dashFill.stage < DASH_DONE) step();
+        else dashFill.running = false;
+      }, 0)
+    );
+  step();
+};
+/* the Dashboard's outer box, marked with how far it has got */
+function DashRoot({ children }) {
+  const stage = useDashFill();
+  return (
+    <div data-dash data-stage={stage} style={{ paddingBottom: 8 }}>
+      {children}
+    </div>
+  );
+}
+/* one Dashboard section: its outline until its turn, then drawn inside its
+   own boundary, so one that can't be drawn doesn't take the others with it */
+function DashPart({ at, name, skel, render, resetKey }) {
+  const ready = useDashFill() >= at;
+  /* kept as it is while only the fill moves on */
+  const drawn = useMemo(
+    () => (
+      <Boundary name={name} resetKey={resetKey} label={`${name} couldn't be shown`}>
+        <DrawNow render={render} />
+      </Boundary>
+    ),
+    [name, resetKey, render]
+  );
+  return ready ? drawn : skel;
+}
+/* worked out again only when your data (or the day) changes — the Dashboard
+   redraws far more often than that */
+const onStateChange = (fn) => {
+  let last = { st: null, day: "", v: null };
+  return (st) => {
+    const day = today();
+    if (last.st !== st || last.day !== day) last = { st, day, v: fn(st) };
+    return last.v;
+  };
+};
+const goalNumbers = onStateChange((st) => ({ g: computeGoal(st.goal, st.applications, st), pg: st.settings?.goalMode === "pool" ? computePoolGoal(st, st.applications) : null }));
+const projNumbers = onStateChange((st) => computeProjections(st));
+/* the tabs: along the top on a desktop, a bar along the bottom of a phone */
+function ModeTabs({ mode, onMode, badge = 0 }) {
+  return (
+          <div data-mode-tabs style={{ display: "flex", gap: 6, margin: "16px 0 4px", borderBottom: `1px solid ${C.panelEdge}`, paddingBottom: 10 }}>
+            {NAV_ITEMS.map(([icon, label, i]) => {
+              const n = i === 2 ? badge : 0;
+              return (
+              <button
+                key={label}
+                onClick={() => onMode(i)}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 7,
+                  background: mode === i ? "rgba(245,185,66,0.12)" : "transparent",
+                  border: `1px solid ${mode === i ? C.amber : "transparent"}`,
+                  borderRadius: 20,
+                  padding: "8px 16px",
+                  cursor: "pointer",
+                  color: mode === i ? C.amber : C.muted,
+                  fontFamily: sans,
+                  fontSize: 13,
+                  fontWeight: mode === i ? 800 : 600,
+                  position: "relative",
+                }}
+              >
+                <span style={{ fontSize: 16, lineHeight: 1, opacity: mode === i ? 1 : 0.75 }}>{icon}</span>
+                {label}
+                {n > 0 && (
+                  <span style={{ minWidth: 16, height: 16, borderRadius: 8, background: C.red, color: "#2b0b0b", fontFamily: mono, fontSize: 9, fontWeight: 800, lineHeight: "16px", padding: "0 4px" }}>
+                    {n}
+                  </span>
+                )}
+              </button>
+              );
+            })}
+          </div>
+  );
+}
+function ModeBar({ mode, onMode, badge = 0 }) {
+  return (
+        <div
+          data-mode-bar
+          style={{
+            position: "fixed",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: "rgba(14,20,32,0.96)",
+            backdropFilter: "blur(10px)",
+            borderTop: `1px solid ${C.panelEdge}`,
+            display: "flex",
+            paddingBottom: "env(safe-area-inset-bottom, 0px)",
+            zIndex: 40,
+          }}
+        >
+          {NAV_ITEMS.map(([icon, label, i]) => {
+            const n = i === 2 ? badge : 0;
+            return (
+            <button
+              key={label}
+              onClick={() => onMode(i)}
+              style={{
+                flex: 1,
+                background: "transparent",
+                border: "none",
+                padding: "9px 0 7px",
+                cursor: "pointer",
+                color: mode === i ? C.amber : C.muted,
+                position: "relative",
+              }}
+            >
+              <div style={{ fontSize: 19, lineHeight: 1, opacity: mode === i ? 1 : 0.7 }}>{icon}</div>
+              <div style={{ fontFamily: sans, fontSize: 9, letterSpacing: "0.06em", marginTop: 3, fontWeight: mode === i ? 800 : 600 }}>{label}</div>
+              {n > 0 && (
+                <div style={{ position: "absolute", top: 4, left: "50%", marginLeft: 8, minWidth: 15, height: 15, borderRadius: 8, background: C.red, color: "#2b0b0b", fontFamily: mono, fontSize: 9, fontWeight: 800, lineHeight: "15px", padding: "0 3px" }}>
+                  {n}
+                </div>
+              )}
+            </button>
+            );
+          })}
+        </div>
+  );
+}
+/* the CRM in outline — its tabs are live, so you can pick Calls while it syncs */
+function SkelCrm({ crmView, onCrmView }) {
+  const tabs = [
+    ["applications", "📋 Applications"],
+    ["accounts", "🏢 Accounts"],
+    ["calls", "☎ Calls"],
+  ];
+  return (
+    <div data-skel-page="crm">
+      <SkelTiles n={4} />
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+        {tabs.map(([k, l]) => (
+          <button
+            key={k}
+            type="button"
+            data-boot-crm={k}
+            onClick={() => onCrmView(k)}
+            style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "7px 14px", borderRadius: 20, border: `1px solid ${crmView === k ? C.amber : C.panelEdge}`, background: crmView === k ? "rgba(245,185,66,0.12)" : "transparent", color: crmView === k ? C.amber : C.muted, cursor: "pointer" }}
+          >
+            {l}
+          </button>
+        ))}
+      </div>
+      {crmView === "calls" && (
+        <div aria-hidden="true" style={{ ...skelPanel(), padding: "14px 16px", marginBottom: 12, display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <Skel w="40%" h={12} />
+            <Skel w="64%" h={9} style={{ marginTop: 8 }} />
+          </div>
+          <Skel w={96} h={36} r={10} />
+        </div>
+      )}
+      <SkelRows n={crmView === "calls" ? 5 : 7} />
+    </div>
+  );
+}
+function SkelDashboard({ isDesktop }) {
+  return (
+    <div data-skel-page="dashboard">
+      <div style={isDesktop ? { display: "flex", gap: 14, alignItems: "flex-start" } : undefined}>
+        <div style={{ minWidth: 0, flex: "1 1 0" }}>
+          {skelToday()}
+          <SkelCard part="upnext" h={170} lines={4} />
+        </div>
+        <div style={{ minWidth: 0, flex: "1 1 0" }}>
+          <SkelCard part="activity" h={250} lines={5} />
+        </div>
+      </div>
+      <SkelCard part="todo" h={130} lines={3} />
+      {skelFolds()}
+    </div>
+  );
+}
+/* the assistant, opened while the data syncs: it fills in as soon as it can */
+function SkelAssistant({ isDesktop, onClose }) {
+  const shell = isDesktop ? { position: "fixed", top: 0, right: 0, bottom: 0, width: 440, borderLeft: `1px solid ${C.panelEdge}` } : { position: "fixed", inset: 0 };
+  return (
+    <div data-skel-assistant style={{ ...shell, background: C.bg, zIndex: 58, display: "flex", flexDirection: "column", boxShadow: "-12px 0 32px rgba(0,0,0,0.35)" }}>
+      <div style={{ padding: "12px 16px 10px", borderBottom: `1px solid ${C.panelEdge}`, display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>💬 CRM assistant</div>
+          <div style={{ fontSize: 11, color: C.muted }}>Opens as soon as your CRM has synced…</div>
+        </div>
+        <button type="button" onClick={onClose} aria-label="Close the assistant" style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 8, fontSize: 13, padding: "4px 10px", cursor: "pointer", flexShrink: 0 }}>
+          ✕
+        </button>
+      </div>
+      <div aria-hidden="true" style={{ flex: 1, padding: 16, display: "flex", flexDirection: "column", gap: 12 }}>
+        <Skel w="72%" h={46} r={12} />
+        <Skel w="52%" h={32} r={12} style={{ alignSelf: "flex-end" }} />
+        <Skel w="82%" h={64} r={12} />
+      </div>
+      <div aria-hidden="true" style={{ padding: 12, borderTop: `1px solid ${C.panelEdge}` }}>
+        <Skel h={44} r={12} />
+      </div>
+    </div>
+  );
+}
+/* what shows while your data syncs — Flight Deck's own frame, live */
+function BootScreen({ isDesktop, mode, onMode, crmView, onCrmView, agentOpen, onAgent }) {
+  const page = MODES[mode];
+  const content =
+    page === "DASHBOARD" ? (
+      <SkelDashboard isDesktop={isDesktop} />
+    ) : page === "PIPELINE" ? (
+      <SkelCrm crmView={crmView} onCrmView={onCrmView} />
+    ) : (
+      <>
+        <SkelCard h={140} lines={3} />
+        <SkelCard h={150} lines={4} />
+        <SkelCard h={110} lines={2} />
+      </>
+    );
+  return (
+    <div
+      data-boot-skel
+      aria-busy="true"
+      style={{
+        minHeight: "100vh",
+        background: C.bg,
+        color: C.ink,
+        fontFamily: sans,
+        paddingTop: "calc(env(safe-area-inset-top, 0px) + 18px)",
+        paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 18px)",
+        paddingLeft: "calc(env(safe-area-inset-left, 0px) + 16px)",
+        paddingRight: "calc(env(safe-area-inset-right, 0px) + 16px)",
+        boxSizing: "border-box",
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
+      <style>{`html, body { margin: 0; padding: 0; background: ${C.bg}; overflow-x: hidden; } button { -webkit-tap-highlight-color: transparent; }
+${SKEL_CSS}`}</style>
+      <div style={{ width: "100%", maxWidth: isDesktop ? (["PIPELINE", "CONTENT", "DASHBOARD"].includes(page) ? 1800 : 900) : 560, margin: "0 auto", flex: 1, paddingBottom: isDesktop ? 0 : 74 }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
+          <div>
+            <div style={{ fontFamily: mono, fontSize: 11, letterSpacing: "0.3em", color: C.amber }}>FLIGHT DECK</div>
+            <div style={{ fontSize: isDesktop ? 24 : 20, fontWeight: 800, letterSpacing: "-0.01em", marginTop: 2 }}>{TITLES[page]}</div>
+          </div>
+          <div aria-hidden="true" style={{ display: "flex", gap: 8 }}>
+            <Skel w={42} h={38} r={10} />
+            <Skel w={42} h={38} r={10} />
+            <Skel w={isDesktop ? 86 : 72} h={38} r={10} />
+          </div>
+        </div>
+        {isDesktop && <ModeTabs mode={mode} onMode={onMode} />}
+        <div data-boot-status role="status" style={{ margin: isDesktop ? "14px 2px 14px" : "12px 2px 14px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontFamily: mono, fontSize: 11, letterSpacing: "0.2em", color: C.muted }}>
+            <span data-skel aria-hidden="true" style={{ width: 7, height: 7, borderRadius: 4, background: C.amber, flexShrink: 0 }} />
+            SYNCING INSTRUMENTS…
+          </div>
+          <div style={{ fontSize: 12, color: C.muted, marginTop: 5, lineHeight: 1.45 }}>The CRM, your call run and the assistant open first — tap one to go straight there.</div>
+        </div>
+        {isDesktop ? <Panel title={`◈ ${TITLES[page].toUpperCase()}`}>{content}</Panel> : content}
+      </div>
+      {!isDesktop && <ModeBar mode={mode} onMode={onMode} />}
+      {agentOpen ? (
+        <SkelAssistant isDesktop={isDesktop} onClose={() => onAgent(false)} />
+      ) : (
+        <div style={{ position: "fixed", right: 16, bottom: `calc(env(safe-area-inset-bottom, 0px) + ${isDesktop ? 24 : page === "PIPELINE" ? 140 : 92}px)`, zIndex: 45 }}>
+          <button
+            type="button"
+            onClick={() => onAgent(true)}
+            aria-label="Open the CRM assistant"
+            title="CRM assistant"
+            style={{ position: "relative", width: 50, height: 50, borderRadius: 25, border: `1px solid ${C.blue}`, background: C.panel, color: C.blue, fontSize: 22, cursor: "pointer", boxShadow: "0 6px 18px rgba(0,0,0,0.35)", flexShrink: 0 }}
+          >
+            💬
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 /* ---- a folding section of the Dashboard ----
    Shut, it's one line: what it is and the numbers that matter. Open, the
    whole thing. Which ones you keep open is remembered on this device. */
 const DASH_OPEN_KEY = "fd-dash-open";
+/* ---- a launch that never finished ----
+   Flight Deck always opens on the Dashboard, so one card a browser can't lay
+   out (Safari 27's grid bug left iPhones on a black screen) would shut the
+   whole app. Every launch leaves a mark, cleared once the app has been up a
+   few seconds or the page is closed normally. A mark still there next time
+   means the last launch froze or was killed while drawing — that launch's
+   Dashboard opens without its newer cards until you ask for them. */
+const BOOT_KEY = "fd-boot";
+const bootSettled = () => {
+  try {
+    localStorage.removeItem(BOOT_KEY);
+  } catch (e) {
+    /* no storage — nothing to clear */
+  }
+};
+const SAFE_START = (() => {
+  try {
+    const prev = +localStorage.getItem(BOOT_KEY) || 0;
+    localStorage.setItem(BOOT_KEY, String(Date.now()));
+    /* a mark only seconds old is another tab opening at the same time */
+    return prev > 0 && Date.now() - prev > 12000;
+  } catch (e) {
+    return false;
+  }
+})();
+if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("pagehide", bootSettled);
 const readDashOpen = () => {
   try {
     const v = JSON.parse(localStorage.getItem(DASH_OPEN_KEY) || "{}");
@@ -6163,7 +6691,13 @@ function DashSection({ id, icon, title, summary, open, onToggle, children }) {
           ▶
         </span>
       </button>
-      {open && <div style={{ padding: "0 16px 16px" }}>{children}</div>}
+      {open && (
+        <div style={{ padding: "0 16px 16px" }}>
+          <Boundary name={title} label={`${title} couldn't be shown`}>
+            {children}
+          </Boundary>
+        </div>
+      )}
     </div>
   );
 }
@@ -7584,7 +8118,7 @@ export default function FlightDeck() {
      2.5% step. */
   useEffect(() => {
     if (!state.goal) return;
-    const g = computeGoal(state.goal, apps, state);
+    const g = goalNumbers(state).g;
     if (!g) return;
     const already = state.goal.milestonesCelebrated || [];
     let newMilestones = already;
@@ -8012,7 +8546,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
     if (!loaded || digestChecked.current) return;
     digestChecked.current = true;
     if (state.lastDigestShownDate === today()) return;
-    const g = state.goal ? computeGoal(state.goal, apps, state) : null;
+    const g = state.goal ? goalNumbers(state).g : null;
     const patterns = computeSynthesis(state, apps, zone);
     if (totalDueCount === 0 && !g && patterns.length === 0) return; /* nothing worth a digest today */
     setDigestOpen(true);
@@ -9789,6 +10323,13 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
   /* the Dashboard's own: which folding sections are open (on this device),
      every day's activity, and the projections' headline numbers */
   const [dashOpen, setDashOpen] = useState(readDashOpen);
+  /* the lighter Dashboard after a launch that never finished (see BOOT_KEY) */
+  const [liteDash, setLiteDash] = useState(SAFE_START);
+  useEffect(() => {
+    if (!loaded) return undefined;
+    const t = setTimeout(bootSettled, 3000);
+    return () => clearTimeout(t);
+  }, [loaded]);
   const toggleDash = (k) =>
     setDashOpen((o) => {
       const next = { ...o, [k]: !o[k] };
@@ -9799,34 +10340,52 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       }
       return next;
     });
-  const onDash = MODES[mode] === "DASHBOARD";
-  const actDays = useMemo(() => (onDash ? activityDays(state) : new Map()), [onDash, state.accounts, state.applications]);
-  const dashProj = useMemo(() => (onDash ? computeProjections(state) : null), [onDash, state]);
+  /* once the data is in, the Dashboard fills in a section a frame (DASH_AT) */
+  useEffect(() => {
+    if (loaded) startDashFill();
+  }, [loaded]);
 
   const renderDashboard = () => {
-    const g = computeGoal(state.goal, apps, state);
-    const poolMode = state.settings?.goalMode === "pool";
-    const pg = poolMode ? computePoolGoal(state, apps) : null;
-    /* shown when pool pacing is OFF: keeps the timeline visible as context so
-       switching back doesn't mean rebuilding your configuration */
-    const advisoryPhase = !poolMode && state.settings?.cycleStart ? cyclePhase(state.settings) : null;
-    const isRestDay = new Date(today() + "T00:00:00").getDay() === 0;
     /* a name on Up next opens their card */
     const openRecord = (x) => {
       const r = locateRecord(state, x.id);
       if (r?.kind === "contact") setContactCard({ contact: r.c, company: r.acc.company, accountId: r.acc.id });
       else if (r?.kind === "lead") setModal({ kind: "application", entry: r.app });
     };
-    const S = dashProj?.sales;
-    const J = dashProj?.jobs;
     const perMonth = (P) => `${fmtNeed(P.finalPerMonth)} ${finalNoun(P.final)}${fmtNeed(P.finalPerMonth) === "1" ? "" : "s"} a month at ${fmtNeed(P.pace)} a week`;
-    const two = isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", columnGap: 18, alignItems: "start" } : undefined;
+    const two = isDesktop ? { display: "flex", gap: 18, alignItems: "flex-start" } : undefined;
     /* Today first — the goal, what you've done, what's next — then the lists
        to work through, then the numbers, folded away until you want them. */
     return (
-    <div data-dash style={{ paddingBottom: 8 }}>
-      <div data-dash-today style={isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", columnGap: 14, alignItems: "start" } : undefined}>
-      <div style={{ minWidth: 0 }}>
+    <DashRoot>
+      {liteDash && (
+        <div data-dash-lite role="status" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, background: "rgba(245,185,66,0.07)", border: `1px solid ${C.amber}`, borderRadius: 12, padding: "10px 14px", marginBottom: 14 }}>
+          <div style={{ flex: "1 1 240px", minWidth: 0, fontSize: 12.5, color: C.ink, lineHeight: 1.5 }}>
+            Flight Deck didn&apos;t finish opening last time, so the Dashboard opened in a lighter view — Up next, Activity and the folded sections are held back.
+          </div>
+          <Btn onClick={() => setLiteDash(false)} style={{ padding: "8px 14px", fontSize: 12 }}>
+            Show everything
+          </Btn>
+        </div>
+      )}
+      {/* flex, not grid, all through the Dashboard: Safari 27 lays nested
+          grids out very slowly (WebKit bug 269558) */}
+      <div data-dash-today style={isDesktop ? { display: "flex", gap: 14, alignItems: "flex-start" } : undefined}>
+      <div style={{ minWidth: 0, flex: "1 1 0" }}>
+      <DashPart
+        at={DASH_AT.today}
+        name="Today"
+        resetKey={state}
+        skel={skelToday()}
+        render={() => {
+          const { g, pg } = goalNumbers(state);
+          const poolMode = state.settings?.goalMode === "pool";
+          /* shown when pool pacing is OFF: keeps the timeline visible as context so
+             switching back doesn't mean rebuilding your configuration */
+          const advisoryPhase = !poolMode && state.settings?.cycleStart ? cyclePhase(state.settings) : null;
+          const isRestDay = new Date(today() + "T00:00:00").getDay() === 0;
+          return (
+      <>
       {/* today's goal — featured front and center, not buried in the Goal tab.
           Sundays are a rest day with no quota at all, so this takes priority
           over both the active-goal and no-goal states — it's not something
@@ -10022,17 +10581,24 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           </div>
         ))}
       </div>
-        <UpNextCard st={state} onOpen={openRecord} />
+      </>
+          );
+        }}
+      />
+        {!liteDash && <DashPart at={DASH_AT.crm} name="Up next" resetKey={state} skel={<SkelCard part="upnext" h={170} lines={4} />} render={() => <UpNextCard st={state} onOpen={openRecord} />} />}
       </div>
-      <div style={{ minWidth: 0 }}>
-        <ActivityCard days={actDays} isDesktop={isDesktop} />
-      </div>
+      {!liteDash && (
+        <div style={{ minWidth: 0, flex: "1 1 0" }}>
+          <DashPart at={DASH_AT.activity} name="Activity" resetKey={state} skel={<SkelCard part="activity" h={250} lines={5} />} render={() => <ActivityCard st={state} isDesktop={isDesktop} />} />
+        </div>
+      )}
       </div>
 
 
       {/* ---- to do: follow-ups, the ones going quiet, the ones to engage ---- */}
       {(dueList.length > 0 || nurtureList.length > 0 || engageDueList.length > 0) && (
-        <div data-dash-todo style={isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", columnGap: 14, alignItems: "start" } : undefined}>
+        <DashPart at={DASH_AT.crm} name="Follow-ups" resetKey={state} skel={<SkelCard part="todo" h={130} lines={3} />} render={() => (
+        <div data-dash-todo style={isDesktop ? { display: "flex", flexWrap: "wrap", columnGap: 14, alignItems: "flex-start" } : undefined}>
           {dueList.length > 0 && (() => {
             /* show a realistic ask, not the whole backlog. dueList is sorted
                oldest-first, so the batch is genuinely the highest-priority slice —
@@ -10041,7 +10607,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
             const cap = state.settings?.followUpDailyCap ?? DEFAULT_FOLLOWUP_DAILY_CAP;
             const { batch, queued } = splitDueByCap(dueList, cap);
             return (
-              <div style={{ background: "rgba(248,113,113,0.07)", border: `1px solid ${C.red}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
+              <div style={{ flex: "0 1 calc(50% - 7px)", minWidth: 0, boxSizing: "border-box", background: "rgba(248,113,113,0.07)", border: `1px solid ${C.red}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
                 <Label>
                   ⚑ Follow-ups — {batch.length} for today{queued.length ? ` · ${queued.length} queued` : ""}
                 </Label>
@@ -10065,7 +10631,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
 
           {/* going quiet */}
           {nurtureList.length > 0 && (
-            <div style={{ background: "rgba(245,185,66,0.06)", border: `1px solid ${C.amber}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
+            <div style={{ flex: "0 1 calc(50% - 7px)", minWidth: 0, boxSizing: "border-box", background: "rgba(245,185,66,0.06)", border: `1px solid ${C.amber}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
               <Label>
                 🌱 Nurture
                 {nurtureList.filter((c) => c._state === "plan").length > 0 ? ` — ${nurtureList.filter((c) => c._state === "plan").length} need a plan` : ""}
@@ -10100,7 +10666,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           )}
 
           {engageDueList.length > 0 && (
-            <div style={{ background: "rgba(96,165,250,0.07)", border: `1px solid ${C.blue}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
+            <div style={{ flex: "0 1 calc(50% - 7px)", minWidth: 0, boxSizing: "border-box", background: "rgba(96,165,250,0.07)", border: `1px solid ${C.blue}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
               <Label>💬 Engage — {engageDueList.length} due</Label>
               <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
                 Comment on something they posted. Cheaper than a follow-up and it keeps you visible between messages.
@@ -10144,9 +10710,17 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           )}
 
         </div>
+        )} />
       )}
 
       {/* ---- the numbers, folded away ---- */}
+      {!liteDash && (
+      <DashPart at={DASH_AT.folds} name="The numbers" resetKey={state} skel={skelFolds()} render={() => {
+        const P = projNumbers(state);
+        const S = P?.sales;
+        const J = P?.jobs;
+        return (
+      <>
       <DashSection
         id="calls"
         icon="☎"
@@ -10160,7 +10734,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                   Only shown once you've actually made calls — an empty card teaching
                   you about connect rates before you've dialled anyone is clutter. */}
               {callStats.total > 0 && (
-                <div data-dash-calls style={{ minWidth: 0, marginBottom: 14 }}>
+                <div data-dash-calls style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
                   <Label>☎ Calls</Label>
                   <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
                     <div style={{ flex: "1 1 104px" }}>
@@ -10225,7 +10799,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
               {/* hidden when every lead opted out — a 0.0 average across an empty
                   denominator reads as failure rather than "nothing to measure" */}
               {outreachStats.leads > 0 && (
-                <div data-dash-outreach style={{ minWidth: 0, marginBottom: 14 }}>
+                <div data-dash-outreach style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
                   <Label>Outreach discipline</Label>
                   <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
                     <div style={{ flex: "1 1 118px" }}>
@@ -10296,7 +10870,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       <DashSection id="pipeline" icon="📊" title="Pipeline analytics & funnel" open={!!dashOpen.pipeline} onToggle={() => toggleDash("pipeline")} summary={`${apps.filter(isOpenApp).length} active · ${totals.offers} ${totals.offers === 1 ? "offer" : "offers"} · ${apps.length} in the pipeline`}>
         <div style={two}>
               {/* donut analytics — by status, by source, or warm/cold outreach */}
-              <div data-dash-donut style={{ minWidth: 0, marginBottom: 14 }}>
+              <div data-dash-donut style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
                   <Label>Pipeline analytics</Label>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -10365,20 +10939,24 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
               </div>
 
               {/* funnel tracker — fully derived from the pipeline, lives on the Dashboard now */}
-              <div style={{ marginBottom: 14 }}>
+              <div data-dash-funnel style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
                 <Label>Funnel (auto from Pipeline)</Label>
                 <div style={{ marginTop: 8 }}>{renderFunnelSection()}</div>
               </div>
 
         </div>
       </DashSection>
+      </>
+        );
+      }} />
+      )}
 
       {coachError && (
         <div style={{ marginTop: 12, background: "rgba(248,113,113,0.08)", border: `1px solid ${C.red}`, borderRadius: 10, padding: "10px 12px", fontSize: 13, color: C.red }}>
           {coachError}
         </div>
       )}
-    </div>
+    </DashRoot>
     );
   };
 
@@ -15000,12 +15578,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
      which opens the same editor. Nothing about the data changed. */
   const SECTIONS = { DASHBOARD: renderDashboard, GOAL: renderGoal, PIPELINE: renderPipeline, CONTENT: renderContent, EMOTIONS: renderEmotions, COPY: renderCopy, HISTORY: renderHistory };
 
-  if (!loaded)
-    return (
-      <div style={{ minHeight: "100vh", background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", color: C.muted, fontFamily: mono, fontSize: 13, letterSpacing: "0.2em" }}>
-        SYNCING INSTRUMENTS…
-      </div>
-    );
+  /* until the data is in: the frame, live, with the page in outline */
+  if (!loaded) return <BootScreen isDesktop={isDesktop} mode={mode} onMode={setMode} crmView={crmView} onCrmView={setCrmView} agentOpen={agentOpen} onAgent={setAgentOpen} />;
 
   return (
     <div
@@ -15049,6 +15623,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           button:hover { filter: brightness(1.12); }
           tbody tr:hover { background: rgba(125,176,247,0.05) !important; }
         }
+        ${SKEL_CSS}
       `}</style>
 
       {/* The dashboard is a set of independent cards, so on a wide screen it
@@ -15087,53 +15662,24 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         </div>
 
         {/* desktop: top tab navigation (mirrors the mobile bottom bar, one mode at a time) */}
-        {isDesktop && (
-          <div style={{ display: "flex", gap: 6, margin: "16px 0 4px", borderBottom: `1px solid ${C.panelEdge}`, paddingBottom: 10 }}>
-            {NAV_ITEMS.map(([icon, label, i]) => {
-              const badge = i === 2 ? totalDueCount : 0;
-              return (
-              <button
-                key={label}
-                onClick={() => setMode(i)}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 7,
-                  background: mode === i ? "rgba(245,185,66,0.12)" : "transparent",
-                  border: `1px solid ${mode === i ? C.amber : "transparent"}`,
-                  borderRadius: 20,
-                  padding: "8px 16px",
-                  cursor: "pointer",
-                  color: mode === i ? C.amber : C.muted,
-                  fontFamily: sans,
-                  fontSize: 13,
-                  fontWeight: mode === i ? 800 : 600,
-                  position: "relative",
-                }}
-              >
-                <span style={{ fontSize: 16, lineHeight: 1, opacity: mode === i ? 1 : 0.75 }}>{icon}</span>
-                {label}
-                {badge > 0 && (
-                  <span style={{ minWidth: 16, height: 16, borderRadius: 8, background: C.red, color: "#2b0b0b", fontFamily: mono, fontSize: 9, fontWeight: 800, lineHeight: "16px", padding: "0 4px" }}>
-                    {badge}
-                  </span>
-                )}
-              </button>
-              );
-            })}
-          </div>
-        )}
+        {isDesktop && <ModeTabs mode={mode} onMode={setMode} badge={totalDueCount} />}
 
         {/* mobile: content area (tab bar is fixed at bottom) */}
         {!isDesktop && <div style={{ height: 6 }} />}
 
         {/* content — one mode at a time on both mobile and desktop; Pipeline gets full width via the wrapper above */}
         <div style={{ flex: 1, marginTop: isDesktop ? 14 : 0 }}>
-          {isDesktop ? (
-            <Panel title={`◈ ${TITLES[MODES[mode]].toUpperCase()}`}>{SECTIONS[MODES[mode]]()}</Panel>
-          ) : (
-            SECTIONS[MODES[mode]]()
-          )}
+          {(() => {
+            /* each page is drawn inside its own boundary: one that can't be
+               drawn shows a notice, and the tabs, the call run and the
+               assistant keep working */
+            const page = (
+              <Boundary name={`${TITLES[MODES[mode]]} page`} resetKey={`${mode}|${crmView}`} label={`${TITLES[MODES[mode]]} couldn't be shown`}>
+                <DrawNow render={SECTIONS[MODES[mode]]} />
+              </Boundary>
+            );
+            return isDesktop ? <Panel title={`◈ ${TITLES[MODES[mode]].toUpperCase()}`}>{page}</Panel> : page;
+          })()}
         </div>
 
         {/* footer */}
@@ -15143,49 +15689,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       </div>
 
       {/* mobile bottom tab bar — tap any mode directly (swipe still works) */}
-      {!isDesktop && (
-        <div
-          style={{
-            position: "fixed",
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: "rgba(14,20,32,0.96)",
-            backdropFilter: "blur(10px)",
-            borderTop: `1px solid ${C.panelEdge}`,
-            display: "flex",
-            paddingBottom: "env(safe-area-inset-bottom, 0px)",
-            zIndex: 40,
-          }}
-        >
-          {NAV_ITEMS.map(([icon, label, i]) => {
-            const badge = i === 2 ? totalDueCount : 0;
-            return (
-            <button
-              key={label}
-              onClick={() => setMode(i)}
-              style={{
-                flex: 1,
-                background: "transparent",
-                border: "none",
-                padding: "9px 0 7px",
-                cursor: "pointer",
-                color: mode === i ? C.amber : C.muted,
-                position: "relative",
-              }}
-            >
-              <div style={{ fontSize: 19, lineHeight: 1, opacity: mode === i ? 1 : 0.7 }}>{icon}</div>
-              <div style={{ fontFamily: sans, fontSize: 9, letterSpacing: "0.06em", marginTop: 3, fontWeight: mode === i ? 800 : 600 }}>{label}</div>
-              {badge > 0 && (
-                <div style={{ position: "absolute", top: 4, left: "50%", marginLeft: 8, minWidth: 15, height: 15, borderRadius: 8, background: C.red, color: "#2b0b0b", fontFamily: mono, fontSize: 9, fontWeight: 800, lineHeight: "15px", padding: "0 3px" }}>
-                  {badge}
-                </div>
-              )}
-            </button>
-            );
-          })}
-        </div>
-      )}
+      {!isDesktop && <ModeBar mode={mode} onMode={setMode} badge={totalDueCount} />}
 
       {runsOpen && (
         <PastRunsModal
@@ -15534,7 +16038,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         <MorningDigestModal
           onClose={dismissDigest}
           dueCount={totalDueCount}
-          goalInfo={state.goal ? computeGoal(state.goal, apps, state) : null}
+          goalInfo={state.goal ? goalNumbers(state).g : null}
           topPattern={computeSynthesis(state, apps, zone)[0] || null}
         />
       )}
@@ -16177,6 +16681,10 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
   const [confirmRestore, setConfirmRestore] = useState("");
   /* the touch point whose note is open in the account editor ("contact:touch") */
   const [tpNote, setTpNote] = useState(null);
+  /* the touch points that start out behind "See N previous" (TP_SHOWN) —
+     settled when the editor opens — and whose earlier list is open */
+  const [tpEarlierIds] = useState(() => new Set([...earlierTouchIds(entry?.touchpoints), ...(entry?.contacts || []).flatMap((c) => earlierTouchIds(c?.touchpoints))]));
+  const [tpEarlier, setTpEarlier] = useState(null);
   const [appNurtureOpen, setAppNurtureOpen] = useState(false);
   /* settings sidebar: which section is highlighted, and the scroll container
      it jumps within */
@@ -16624,8 +17132,10 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
             {(f.touchpoints || []).length === 0 && (
               <div style={{ fontSize: 12, color: C.muted, marginBottom: 8 }}>No touch points logged yet.</div>
             )}
-            {(f.touchpoints || []).map((tp, i) => (
-              <div key={tp.id || i} style={{ display: "flex", gap: 6, marginBottom: 6, alignItems: "center", flexWrap: "wrap" }}>
+            {(() => {
+              const tps = f.touchpoints || [];
+              const row = (tp, i) => (
+              <div key={tp.id || i} data-tp-row style={{ display: "flex", gap: 6, marginBottom: 6, alignItems: "center", flexWrap: "wrap" }}>
                 <input
                   type="date"
                   value={tp.date}
@@ -16674,7 +17184,29 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                   ×
                 </button>
               </div>
-            ))}
+              );
+              const earlier = tps.map((_, i) => i).filter((i) => tpEarlierIds.has(tps[i]?.id));
+              return (
+                <>
+                  {earlier.length > 0 && (
+                    <button
+                      type="button"
+                      data-tp-earlier-open
+                      onClick={() => setTpEarlier("app")}
+                      style={{ background: "transparent", border: `1px solid ${C.blue}`, color: C.blue, borderRadius: 10, padding: "8px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", width: "100%", boxSizing: "border-box", marginBottom: 8 }}
+                    >
+                      See {earlier.length} previous touch-point{earlier.length === 1 ? "" : "s"}
+                    </button>
+                  )}
+                  {tps.map((tp, i) => (tpEarlierIds.has(tp?.id) ? null : row(tp, i)))}
+                  {tpEarlier === "app" && earlier.length > 0 && (
+                    <EarlierTouchesModal who={f.company || ""} count={earlier.length} onClose={() => setTpEarlier(null)}>
+                      {newestFirst(tps, earlier).map((i) => row(tps[i], i))}
+                    </EarlierTouchesModal>
+                  )}
+                </>
+              );
+            })()}
             <button
               onClick={() =>
                 setF((p) => ({ ...p, touchpoints: [...(p.touchpoints || []), { id: uid(), date: today(), channel: "", note: "" }] }))
@@ -18733,10 +19265,11 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                   <ContactTagRow contact={c} onChange={setContact} />
 
                   <div style={{ marginTop: 6, marginBottom: 2 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <span style={{ fontSize: 10, color: C.muted }}>Touch points:</span>
-                      {(c.touchpoints || []).map((tp, ti) => {
-                        const tps = c.touchpoints || [];
+                    {(() => {
+                      const tps = c.touchpoints || [];
+                      const listKey = `c:${c.id || i}`;
+                      const chip = (ti) => {
+                        const tp = tps[ti];
                         const noteKey = `${c.id || i}:${tp.id || ti}`;
                         const noteOpen = tpNote === noteKey;
                         const memo = tpMemo(tp);
@@ -18788,22 +19321,14 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                             </button>
                           </div>
                         );
-                      })}
-                      <button
-                        onClick={() => setContact({ touchpoints: [...(c.touchpoints || []), { id: uid(), date: today(), channel: "", note: "" }] })}
-                        style={{ background: "transparent", border: `1px dashed ${C.panelEdge}`, color: C.muted, fontSize: 10, borderRadius: 10, padding: "3px 8px", cursor: "pointer" }}
-                      >
-                        + touch point
-                      </button>
-                    </div>
-                    {(() => {
-                      /* the note being written, under the row it belongs to */
-                      const tps = c.touchpoints || [];
-                      const ti = tps.findIndex((tp, k) => `${c.id || i}:${tp.id || k}` === tpNote);
-                      if (ti === -1) return null;
-                      const tp = tps[ti];
-                      const logged = String(tp.note || "").trim();
-                      return (
+                      };
+                      /* the note being written, under the touch point it belongs to */
+                      const noteEditor = (within) => {
+                        const ti = tps.findIndex((tp, k) => `${c.id || i}:${tp.id || k}` === tpNote);
+                        if (ti === -1 || !within.includes(ti)) return null;
+                        const tp = tps[ti];
+                        const logged = String(tp.note || "").trim();
+                        return (
                         <div data-tp-note-editor style={{ marginTop: 6, background: "rgba(245,185,66,0.06)", border: "1px solid rgba(245,185,66,0.35)", borderRadius: 10, padding: "8px 10px" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 5 }}>
                             <TpNoteIcon on size={12} />
@@ -18827,6 +19352,51 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                           />
                           <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>Saved with the account. The CRM assistant reads it too.</div>
                         </div>
+                        );
+                      };
+                      const earlier = tps.map((_, ti) => ti).filter((ti) => tpEarlierIds.has(tps[ti]?.id));
+                      const shown = tps.map((_, ti) => ti).filter((ti) => !tpEarlierIds.has(tps[ti]?.id));
+                      return (
+                        <>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 10, color: C.muted }}>Touch points:</span>
+                            {earlier.length > 0 && (
+                              <button
+                                type="button"
+                                data-tp-earlier-open
+                                onClick={() => setTpEarlier(listKey)}
+                                style={{ background: "transparent", border: `1px solid ${C.blue}`, color: C.blue, fontSize: 10, fontWeight: 700, borderRadius: 10, padding: "3px 8px", cursor: "pointer" }}
+                              >
+                                See {earlier.length} previous touch-point{earlier.length === 1 ? "" : "s"}
+                              </button>
+                            )}
+                            {shown.map((ti) => chip(ti))}
+                            <button
+                              onClick={() => setContact({ touchpoints: [...(c.touchpoints || []), { id: uid(), date: today(), channel: "", note: "" }] })}
+                              style={{ background: "transparent", border: `1px dashed ${C.panelEdge}`, color: C.muted, fontSize: 10, borderRadius: 10, padding: "3px 8px", cursor: "pointer" }}
+                            >
+                              + touch point
+                            </button>
+                          </div>
+                          {noteEditor(shown)}
+                          {tpEarlier === listKey && earlier.length > 0 && (
+                            <EarlierTouchesModal who={c.name || ""} count={earlier.length} onClose={() => setTpEarlier(null)}>
+                              {newestFirst(tps, earlier).map((ti) => {
+                                const tp = tps[ti];
+                                const editing = tpNote === `${c.id || i}:${tp.id || ti}`;
+                                const logged = String(tp.note || "").trim();
+                                return (
+                                  <div key={tp.id || ti} data-tp-earlier-row style={{ paddingBottom: 10, marginBottom: 10, borderBottom: `1px solid ${C.panelEdge}` }}>
+                                    <div style={{ display: "flex" }}>{chip(ti)}</div>
+                                    {!editing && logged && <div style={{ fontSize: 11, color: C.muted, marginTop: 5, lineHeight: 1.45, overflowWrap: "anywhere" }}>{logged}</div>}
+                                    {!editing && tpMemo(tp) && <TpMemoLine text={tpMemo(tp)} />}
+                                    {noteEditor([ti])}
+                                  </div>
+                                );
+                              })}
+                            </EarlierTouchesModal>
+                          )}
+                        </>
                       );
                     })()}
                   </div>
@@ -30602,9 +31172,12 @@ function WhatIfCard({ m, h, busy }) {
   const unit = A.unit.toLowerCase();
   const head = { fontFamily: mono, fontSize: 9, letterSpacing: "0.1em", color: C.muted };
   const title = R.volume ? `${fmtNeed(R.volume.n)} ${A.rows[R.volume.at]?.name || ""}` : A.reach ? `${noun}s by ${fmtDay(A.reach.by)}` : `${fmtNeed(A.target?.n ?? 1)} ${noun}${(A.target?.n ?? 1) === 1 ? "" : "s"}`;
-  const cols = ways.length === 1 ? "minmax(0, 1fr) 96px" : "minmax(0, 1fr) 84px 84px";
+  /* flex rows with fixed value columns — no CSS grid (Safari 27, WebKit bug 269558) */
+  const colW = ways.length === 1 ? 96 : 84;
+  const val = { textAlign: "right", width: colW, flexShrink: 0, minWidth: 0 };
+  const row = { display: "flex", columnGap: 6, alignItems: "center" };
   const cell = (r, key) => (
-    <span key={key} style={{ textAlign: "right", minWidth: 0 }}>
+    <span key={key} style={val}>
       <span style={{ fontFamily: mono, fontSize: 12, color: C.ink }}>{fmtRate(r.rate)}</span>
       <span data-wi-src={r.src} style={{ display: "block", fontSize: 9.5, lineHeight: 1.3, color: WI_SRC[r.src]?.color || C.muted }}>
         {WI_SRC[r.src]?.label || r.src}
@@ -30632,11 +31205,11 @@ function WhatIfCard({ m, h, busy }) {
           ))}
         </div>
       )}
-      <div style={{ display: "grid", gridTemplateColumns: `repeat(${ways.length}, minmax(0, 1fr))`, gap: 6 }}>
+      <div style={{ display: "flex", gap: 6 }}>
         {ways.map(([k, sc, label]) => {
           const a = wiAnswer(sc, R);
           return (
-            <div key={k} data-wi-way={k} style={{ border: `1px solid ${k === "projected" ? C.green : C.panelEdge}`, borderRadius: 9, padding: "7px 9px", minWidth: 0 }}>
+            <div key={k} data-wi-way={k} style={{ flex: "1 1 0", border: `1px solid ${k === "projected" ? C.green : C.panelEdge}`, borderRadius: 9, padding: "7px 9px", minWidth: 0 }}>
               <div style={{ ...head, fontSize: 8.5, marginBottom: 3 }}>{label}</div>
               <div data-wi-big style={{ fontFamily: mono, fontSize: 19, fontWeight: 800, color: k === "projected" ? C.green : C.ink, lineHeight: 1.15, overflowWrap: "anywhere" }}>
                 {a.big}
@@ -30653,20 +31226,20 @@ function WhatIfCard({ m, h, busy }) {
       </div>
 
       <div data-wi-rates style={{ marginTop: 11 }}>
-        <div style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, ...head, marginBottom: 4 }}>
-          <span>STAGE</span>
+        <div style={{ ...row, ...head, marginBottom: 4 }}>
+          <span style={{ flex: "1 1 0", minWidth: 0 }}>STAGE</span>
           {ways.map(([k]) => (
-            <span key={k} style={{ textAlign: "right" }}>
+            <span key={k} style={val}>
               {k === "projected" ? "PROJECTED" : k === "actual" ? "ACTUAL" : "RATE"}
             </span>
           ))}
         </div>
-        <div data-wi-row="pace" style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, alignItems: "center", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
-          <span style={{ minWidth: 0, fontSize: 12.5, fontWeight: 700, color: C.ink }}>
+        <div data-wi-row="pace" style={{ ...row, padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
+          <span style={{ flex: "1 1 0", minWidth: 0, fontSize: 12.5, fontWeight: 700, color: C.ink }}>
             {A.unit} a week
           </span>
           {ways.map(([k, sc]) => (
-            <span key={k} style={{ textAlign: "right", minWidth: 0 }}>
+            <span key={k} style={val}>
               <span style={{ fontFamily: mono, fontSize: 12, color: C.ink }}>{fmtNeed(sc.pace)}</span>
               <span data-wi-src={sc.paceSrc} style={{ display: "block", fontSize: 9.5, lineHeight: 1.3, color: WI_SRC[sc.paceSrc]?.color || C.muted }}>
                 {sc.paceSrc === "actual" ? "last 28 days" : WI_SRC[sc.paceSrc]?.label}
@@ -30675,20 +31248,20 @@ function WhatIfCard({ m, h, busy }) {
           ))}
         </div>
         {A.rows.slice(1).map((r, i) => (
-          <div key={r.sid} data-wi-row={r.sid} style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, alignItems: "center", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
-            <span style={{ minWidth: 0 }}>
+          <div key={r.sid} data-wi-row={r.sid} style={{ ...row, padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
+            <span style={{ flex: "1 1 0", minWidth: 0 }}>
               <span style={{ fontSize: 12.5, fontWeight: 700, color: C.ink }}>{r.name}</span>
               <span style={{ display: "block", fontSize: 10.5, color: C.muted, lineHeight: 1.3 }}>of {A.rows[i].name.toLowerCase()}</span>
             </span>
             {ways.map(([k, sc]) => cell(sc.rows[i + 1], k))}
           </div>
         ))}
-        <div data-wi-row="overall" style={{ display: "grid", gridTemplateColumns: cols, columnGap: 6, alignItems: "center", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
-          <span style={{ minWidth: 0, fontSize: 12.5, fontWeight: 700, color: C.ink }}>
+        <div data-wi-row="overall" style={{ ...row, padding: "5px 0", borderTop: `1px solid ${C.panelEdge}` }}>
+          <span style={{ flex: "1 1 0", minWidth: 0, fontSize: 12.5, fontWeight: 700, color: C.ink }}>
             {A.unit} per {noun}
           </span>
           {ways.map(([k, sc]) => (
-            <span key={k} style={{ fontFamily: mono, fontSize: 12, fontWeight: 800, textAlign: "right", color: C.amber }}>
+            <span key={k} style={{ ...val, fontFamily: mono, fontSize: 12, fontWeight: 800, color: C.amber }}>
               {fmtNeed(sc.overall)}
             </span>
           ))}
