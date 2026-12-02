@@ -6929,76 +6929,137 @@ function DashSection({ id, icon, title, summary, open, onToggle, children }) {
   );
 }
 /* ---- call sets on hold, on the Calls tab ----
-   All of it in one box that stays out of the queue's way: a single line
-   with the Hold switch and when the next set joins. The sets themselves
-   fold under that line (▾ to see them); with the switch on, the set being
-   built sits in the same box in three short rows, and taps in the queue
-   put people in it instead of the run. */
-function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCancel, news, onNews, isDesktop, children }) {
-  const [open, setOpen] = useState(false);
+   One line beside Past call runs: what's on hold and when the next set
+   joins, with the Hold switch. Everything else is in a popup — the sets
+   (edit, add now, drop) and the set being built. With the switch on, the
+   queue's + puts people in that set instead of the run; the line says how
+   many you've picked, and tapping it opens the popup to say when they join. */
+function HoldBar({ st, holds, draft, news, onOpen, onToggle, isDesktop, style }) {
   const next = holds
     .map((h) => holdNextMs(st, h))
     .filter(Number.isFinite)
     .sort((a, b) => a - b)[0];
-  const shown = holds.filter((h) => h.id !== editing);
-  const small = { padding: "3px 9px", fontSize: 11, whiteSpace: "nowrap" };
   const calls = holds.reduce((n, h) => n + (h.ids || []).length, 0);
+  const building = !!draft;
+  const n = draft?.ids?.length || 0;
+  /* half a phone's width: the same, in fewer words */
+  const title = building ? (isDesktop ? `${draft.editing ? "Editing a set" : "Building a set"} · ${n} ${n === 1 ? "person" : "people"}` : `${draft.editing ? "Editing" : "Building"} · ${n}`) : "On hold";
+  const sub = building
+    ? n
+      ? isDesktop
+        ? "tap here to say when they join"
+        : "tap to say when"
+      : isDesktop
+      ? "tap + on anyone below"
+      : "tap + below"
+    : holds.length
+    ? isDesktop
+      ? `${calls} ${calls === 1 ? "call" : "calls"} in ${holds.length} ${holds.length === 1 ? "set" : "sets"}${Number.isFinite(next) ? ` · next joins ${yourClock(next)}` : ""}`
+      : `${calls} ${calls === 1 ? "call" : "calls"}${Number.isFinite(next) ? ` · ${yourClock(next)}` : ""}`
+    : isDesktop
+    ? "build the next set for later"
+    : "set aside for later";
   return (
-    <div data-held-sets data-open={open ? "yes" : "no"} style={{ marginBottom: 10, background: C.panel, border: `1px solid ${drafting ? C.blue : C.panelEdge}`, borderRadius: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 7px 5px 11px" }}>
-        <div style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.muted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-          <span style={{ color: C.blue, fontWeight: 700 }}>⏸ On hold</span>
-          {" · "}
-          {holds.length ? `${calls} ${calls === 1 ? "call" : "calls"} in ${holds.length} ${holds.length === 1 ? "set" : "sets"}${Number.isFinite(next) ? ` · next joins ${yourClock(next)}` : ""}` : drafting ? "building the next set" : "build the next set for later"}
-        </div>
-        {shown.length > 0 && (
-          <button type="button" data-held-toggle aria-expanded={open} onClick={() => setOpen(!open)} style={{ background: "transparent", border: "none", color: C.blue, fontFamily: sans, fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 4px", flexShrink: 0, whiteSpace: "nowrap" }}>
-            {open ? "▴ Hide" : `▾ ${isDesktop ? "Show " : ""}${shown.length === 1 ? "it" : `all ${shown.length}`}`}
+    <div data-held-sets data-building={building ? "yes" : "no"} style={{ display: "flex", alignItems: "center", gap: 6, border: `1px solid ${building ? C.blue : C.panelEdge}`, background: building ? "rgba(96,165,250,0.08)" : "transparent", borderRadius: 10, padding: "0 6px 0 0", boxSizing: "border-box", ...style }}>
+      <button type="button" data-hold-open onClick={onOpen} title="Calls on hold — the sets, and the one you're building" style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 8, background: "transparent", border: "none", padding: isDesktop ? "7px 4px 7px 11px" : "6px 2px 6px 10px", cursor: "pointer", textAlign: "left", fontFamily: sans }}>
+        <span style={{ fontSize: 13, flexShrink: 0, color: C.blue }}>⏸</span>
+        <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", lineHeight: 1.35 }}>
+          <strong style={{ color: building ? C.blue : C.ink }}>{title}</strong>
+          {isDesktop ? <span style={{ color: C.muted }}> · </span> : <br />}
+          {news && !building ? (
+            <span data-hold-news style={{ color: C.blue, fontSize: isDesktop ? 12 : 10.5 }}>
+              {news.words} · {nsClock(news.at)}
+            </span>
+          ) : (
+            <span style={{ color: C.muted, fontSize: isDesktop ? 12 : 10.5 }}>{sub}</span>
+          )}
+        </span>
+        {isDesktop && <span style={{ color: C.blue, fontSize: 11.5, fontWeight: 700, flexShrink: 0 }}>Open ▸</span>}
+      </button>
+      <button
+        type="button"
+        data-hold-switch
+        role="switch"
+        aria-checked={building}
+        aria-label="Hold switch — build a call set for later"
+        onClick={onToggle}
+        style={{ display: "flex", alignItems: "center", gap: 6, background: building ? "rgba(96,165,250,0.16)" : "transparent", border: `1px solid ${building ? C.blue : C.panelEdge}`, color: building ? C.blue : C.muted, borderRadius: 16, padding: isDesktop ? "3px 6px 3px 10px" : "3px 5px", fontFamily: sans, fontSize: 11, fontWeight: 800, cursor: "pointer", flexShrink: 0 }}
+      >
+        {isDesktop ? "Hold" : null}
+        <span aria-hidden="true" style={{ width: 26, height: 14, borderRadius: 7, background: building ? C.blue : C.panelEdge, position: "relative", flexShrink: 0 }}>
+          <span style={{ position: "absolute", top: 2, left: building ? 14 : 2, width: 10, height: 10, borderRadius: 5, background: building ? "#0e1420" : C.muted }} />
+        </span>
+      </button>
+    </div>
+  );
+}
+/* the popup: the set being built (or edited), then every set on hold */
+function HoldModal({ st, holds, draft, setDraft, onSave, onCancelDraft, onBuild, onPick, onEdit, onNow, onDrop, news, onNews, onClose, isDesktop }) {
+  useEffect(() => {
+    const k = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, [onClose]);
+  const shown = holds.filter((h) => h.id !== draft?.editing);
+  const calls = holds.reduce((n, h) => n + (h.ids || []).length, 0);
+  const next = holds
+    .map((h) => holdNextMs(st, h))
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b)[0];
+  const small = { padding: "4px 10px", fontSize: 11, whiteSpace: "nowrap" };
+  const head = { fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted, margin: "16px 0 4px" };
+  return (
+    <div data-hold-modal onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: isDesktop ? "center" : "flex-end", justifyContent: "center", zIndex: 62, padding: isDesktop ? 16 : 0 }}>
+      <div role="dialog" aria-modal="true" aria-label="Calls on hold" onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 560, maxHeight: isDesktop ? "88vh" : "86vh", overflowY: "auto", background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: isDesktop ? 16 : "16px 16px 0 0", padding: isDesktop ? 18 : "16px 14px calc(env(safe-area-inset-bottom, 0px) + 16px)", boxSizing: "border-box" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 16, fontWeight: 800, color: C.ink }}>⏸ Calls on hold</div>
+            <div data-hold-total style={{ fontSize: 11, color: C.muted }}>
+              {holds.length ? `${calls} ${calls === 1 ? "call" : "calls"} in ${holds.length} ${holds.length === 1 ? "set" : "sets"}${Number.isFinite(next) ? ` · next joins ${yourClock(next)}` : ""}` : "Nothing on hold yet"}
+            </div>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close calls on hold" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 22, cursor: "pointer", flexShrink: 0 }}>
+            ×
           </button>
+        </div>
+        {news && (
+          <div role="status" data-hold-news-full style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: C.ink, background: "rgba(96,165,250,0.07)", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "6px 8px 6px 11px", marginTop: 12 }}>
+            <span style={{ flex: 1, minWidth: 0, lineHeight: 1.45 }}>
+              {news.words} <span style={{ color: C.muted }}>· {nsClock(news.at)}</span>
+            </span>
+            <button type="button" onClick={onNews} aria-label="Dismiss" style={{ background: "transparent", border: "none", color: C.muted, cursor: "pointer", fontSize: 13, flexShrink: 0 }}>
+              ✕
+            </button>
+          </div>
         )}
-        <button
-          type="button"
-          data-hold-switch
-          role="switch"
-          aria-checked={drafting}
-          aria-label="Hold switch — build a call set for later"
-          onClick={onToggle}
-          style={{ display: "flex", alignItems: "center", gap: 7, background: drafting ? "rgba(96,165,250,0.16)" : "transparent", border: `1px solid ${drafting ? C.blue : C.panelEdge}`, color: drafting ? C.blue : C.muted, borderRadius: 16, padding: "3px 6px 3px 10px", fontFamily: sans, fontSize: 11, fontWeight: 800, cursor: "pointer", flexShrink: 0 }}
-        >
-          Hold
-          <span aria-hidden="true" style={{ width: 26, height: 14, borderRadius: 7, background: drafting ? C.blue : C.panelEdge, position: "relative", flexShrink: 0 }}>
-            <span style={{ position: "absolute", top: 2, left: drafting ? 14 : 2, width: 10, height: 10, borderRadius: 5, background: drafting ? "#0e1420" : C.muted }} />
-          </span>
-        </button>
-      </div>
-      {news && (
-        <div data-hold-news role="status" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: C.ink, borderTop: `1px dashed ${C.panelEdge}`, padding: "5px 7px 5px 11px" }}>
-          <span style={{ flex: 1, minWidth: 0, lineHeight: 1.45 }}>
-            {news.words} <span style={{ color: C.muted }}>· {nsClock(news.at)}</span>
-          </span>
-          <button type="button" onClick={onNews} aria-label="Dismiss" style={{ background: "transparent", border: "none", color: C.muted, cursor: "pointer", fontSize: 13, flexShrink: 0 }}>
-            ✕
-          </button>
-        </div>
-      )}
-      {open &&
-        shown.map((h) => (
-          <div key={h.id} data-held-set={h.id} style={{ borderTop: `1px dashed ${C.panelEdge}`, padding: "6px 7px 6px 11px", display: "flex", flexDirection: isDesktop ? "row" : "column", alignItems: isDesktop ? "center" : "stretch", gap: isDesktop ? 10 : 5 }}>
+        {draft ? (
+          <HoldDraftBar st={st} draft={draft} setDraft={setDraft} onSave={onSave} onCancel={onCancelDraft} onPick={onPick} isDesktop={isDesktop} />
+        ) : (
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 14, padding: "10px 12px", border: `1px dashed ${C.panelEdge}`, borderRadius: 12 }}>
+            <div style={{ flex: "1 1 220px", minWidth: 0, fontSize: 12, color: C.muted, lineHeight: 1.45 }}>Put the next set of calls aside for later — they join the run when their business hours open, or at a time you pick.</div>
+            <Btn color={C.blue} onClick={onBuild} style={{ padding: "7px 14px", fontSize: 12, whiteSpace: "nowrap" }}>
+              ＋ Build the next set
+            </Btn>
+          </div>
+        )}
+        <div style={head}>{shown.length ? `ON HOLD · ${shown.length} ${shown.length === 1 ? "SET" : "SETS"}` : "ON HOLD"}</div>
+        {!shown.length && <div style={{ fontSize: 12, color: C.muted, padding: "6px 0" }}>{draft?.editing ? "Only the one you're editing." : "No sets on hold."}</div>}
+        {shown.map((h) => (
+          <div key={h.id} data-held-set={h.id} style={{ borderTop: `1px solid ${C.panelEdge}`, padding: "9px 0", display: "flex", flexDirection: isDesktop ? "row" : "column", alignItems: isDesktop ? "center" : "stretch", gap: isDesktop ? 10 : 6 }}>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: C.blue, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: C.blue }}>
                 {(h.ids || []).length} {(h.ids || []).length === 1 ? "call" : "calls"} · {h.mode === "replace" ? "replace all" : "add to the run"}
                 {h.released ? <span style={{ color: C.muted, fontWeight: 600 }}> · {h.released} in already</span> : null}
-                <span style={{ color: C.ink, fontWeight: 400 }}> · </span>
-                <span data-held-who style={{ color: C.ink, fontWeight: 400 }}>
-                  {(() => {
-                    const names = holdNames(st, h.ids).map((p) => p.name);
-                    return `${names.slice(0, 3).join(", ")}${names.length > 3 ? ` +${names.length - 3} more` : ""}`;
-                  })()}
-                </span>
               </div>
-              <div data-held-when title={holdWhenWords(st, h)} style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+              <div data-held-when style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginTop: 1 }}>
                 {holdWhenWords(st, h).replace(/^./, (x) => x.toUpperCase())}
                 {h.now ? " — due: goes in when you pause or stop the run" : ""}
+              </div>
+              <div data-held-who style={{ fontSize: 11, color: C.ink, lineHeight: 1.45, marginTop: 1, overflowWrap: "anywhere" }}>
+                {(() => {
+                  const names = holdNames(st, h.ids).map((p) => p.name);
+                  return `${names.slice(0, 6).join(", ")}${names.length > 6 ? ` +${names.length - 6} more` : ""}`;
+                })()}
               </div>
             </div>
             <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
@@ -7008,13 +7069,13 @@ function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCan
               <Btn ghost onClick={() => onNow(h)} style={small}>
                 {h.mode === "replace" ? "Swap in now" : "Add now"}
               </Btn>
-              <Btn ghost onClick={() => onCancel(h)} style={{ ...small, color: C.red, borderColor: C.panelEdge }} title="Drop this held set">
+              <Btn ghost onClick={() => onDrop(h)} style={{ ...small, color: C.red, borderColor: C.panelEdge }} title="Drop this held set">
                 ✕
               </Btn>
             </div>
           </div>
         ))}
-      {children}
+      </div>
     </div>
   );
 }
@@ -7024,57 +7085,49 @@ const holdNames = (st, ids) =>
     const r = locateRecord(st, id);
     return { id, name: r?.kind === "contact" ? r.c.name || "Unnamed" : "(deleted)" };
   });
-/* the set being built while the Hold switch is on — three short rows inside
-   the On hold box: who, when they join and what then, and the preview */
-function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, isDesktop }) {
-  const [more, setMore] = useState(false);
+/* the set being built (or edited), in the popup: who's in it, when they
+   join and what then, and when each one goes in. Pick people goes back to
+   the queue, where + adds them; the bar there brings you back here. */
+function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, onPick, isDesktop }) {
   const at = draft.when === "at" ? localInputToIso(draft.at) : null;
   const preview = { ...draft, at, from: new Date().toISOString() };
   const atOk = draft.when !== "at" || !!at;
-  const seg = (on) => ({ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "4px 9px", borderRadius: 14, border: `1px solid ${on ? C.blue : C.panelEdge}`, background: on ? "rgba(96,165,250,0.16)" : "transparent", color: on ? C.blue : C.muted, cursor: "pointer", whiteSpace: "nowrap" });
-  const tag = { fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted };
+  const seg = (on) => ({ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 11px", borderRadius: 16, border: `1px solid ${on ? C.blue : C.panelEdge}`, background: on ? "rgba(96,165,250,0.16)" : "transparent", color: on ? C.blue : C.muted, cursor: "pointer", whiteSpace: "nowrap" });
+  const tag = { fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted, minWidth: 38 };
   const n = draft.ids.length;
-  const words = n
-    ? `${holdWhenWords(st, preview).replace(/^./, (x) => x.toUpperCase())}${draft.mode === "replace" ? " — if a run is going then, it waits until you pause or stop" : ""}`
-    : draft.when === "business"
-    ? "Tap + on anyone below to put them in it. Each joins as their own business hours open — 9am on a working day in their time zone, or the company's own hours."
-    : "Tap + on anyone below to put them in it. Everyone joins at the time you pick, on your clock.";
+  const SHOW = 16;
   return (
-    <div data-hold-draft style={{ borderTop: `1px dashed ${C.panelEdge}`, background: "rgba(96,165,250,0.05)", borderRadius: "0 0 10px 10px", padding: "7px 9px 8px 11px" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        <span style={{ fontSize: 12, fontWeight: 800, color: C.blue, whiteSpace: "nowrap" }}>
-          {draft.editing ? "Editing a held set" : "Next set"} — {n} {n === 1 ? "person" : "people"}
-        </span>
-        {n > 0 && (
-          <span data-hold-names style={{ display: "contents" }}>
-            {holdNames(st, draft.ids.slice(0, isDesktop ? 8 : 4)).map((p, i) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => setDraft({ ...draft, ids: draft.ids.filter((x) => x !== p.id) })}
-                title="Take out of the set"
-                style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 12, padding: "2px 7px", fontSize: 11, cursor: "pointer", fontFamily: sans, maxWidth: 170, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-              >
-                <span style={{ color: C.blue, fontFamily: mono, fontWeight: 800 }}>H{i + 1}</span> {p.name} <span style={{ color: C.muted }}>×</span>
-              </button>
-            ))}
-            {n > (isDesktop ? 8 : 4) && <span style={{ fontSize: 11, color: C.muted }}>+{n - (isDesktop ? 8 : 4)} more</span>}
-          </span>
-        )}
-        <span style={{ display: "flex", gap: 6, marginLeft: "auto" }}>
-          <Btn ghost onClick={onCancel} style={{ padding: "4px 10px", fontSize: 11 }}>
-            Cancel
-          </Btn>
-          <Btn color={C.blue} onClick={onSave} disabled={!n || !atOk} style={{ padding: "4px 12px", fontSize: 11 }}>
-            {draft.editing ? "Save" : "⏸ Hold for later"}
-          </Btn>
-        </span>
+    <div data-hold-draft style={{ marginTop: 14, background: "rgba(96,165,250,0.07)", border: `1px solid ${C.blue}`, borderRadius: 12, padding: isDesktop ? "12px 13px" : "11px 11px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ fontSize: 13, fontWeight: 800, color: C.blue }}>
+          {draft.editing ? "Editing a held set" : "Next set, for later"} — {n} {n === 1 ? "person" : "people"}
+        </div>
+        <Btn ghost onClick={onPick} style={{ padding: "4px 10px", fontSize: 11, whiteSpace: "nowrap" }} title="Back to the queue — + on anyone puts them in this set">
+          ＋ Pick people in the queue
+        </Btn>
       </div>
-      <div style={{ display: "flex", gap: "6px 12px", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
-       <span style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+      {n > 0 ? (
+        <div data-hold-names style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 8 }}>
+          {holdNames(st, draft.ids.slice(0, SHOW)).map((p, i) => (
+            <button
+              key={p.id}
+              type="button"
+              onClick={() => setDraft({ ...draft, ids: draft.ids.filter((x) => x !== p.id) })}
+              title="Take out of the set"
+              style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 12, padding: "3px 8px", fontSize: 11, cursor: "pointer", fontFamily: sans, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            >
+              <span style={{ color: C.blue, fontFamily: mono, fontWeight: 800 }}>H{i + 1}</span> {p.name} <span style={{ color: C.muted }}>×</span>
+            </button>
+          ))}
+          {n > SHOW && <span style={{ fontSize: 11, color: C.muted, alignSelf: "center" }}>+{n - SHOW} more</span>}
+        </div>
+      ) : (
+        <div style={{ fontSize: 12, color: C.muted, marginTop: 6, lineHeight: 1.45 }}>Nobody yet — Pick people in the queue, then tap + on anyone to put them in this set.</div>
+      )}
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
         <span style={tag}>JOINS</span>
         <button type="button" data-hold-when="business" onClick={() => setDraft({ ...draft, when: "business" })} style={seg(draft.when === "business")}>
-          🕘 {isDesktop ? "At their business hours" : "Their hours"}
+          🕘 At their business hours
         </button>
         <button type="button" data-hold-when="at" onClick={() => setDraft({ ...draft, when: "at" })} style={seg(draft.when === "at")}>
           ⌚ At a time
@@ -7086,11 +7139,11 @@ function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, isDesktop }) {
             aria-label="When the held set joins, on your clock"
             value={draft.at}
             onChange={(e) => setDraft({ ...draft, at: e.target.value })}
-            style={{ background: C.bg, border: `1px solid ${atOk ? C.panelEdge : C.red}`, color: C.ink, borderRadius: 8, padding: "3px 7px", fontFamily: sans, colorScheme: "dark", maxWidth: "100%", boxSizing: "border-box" }}
+            style={{ background: C.bg, border: `1px solid ${atOk ? C.panelEdge : C.red}`, color: C.ink, borderRadius: 8, padding: "5px 8px", fontFamily: sans, colorScheme: "dark", maxWidth: "100%", boxSizing: "border-box" }}
           />
         )}
-       </span>
-       <span style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+      </div>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
         <span style={tag}>THEN</span>
         <button type="button" data-hold-mode="add" onClick={() => setDraft({ ...draft, mode: "add" })} style={seg(draft.mode === "add")}>
           ＋ Add to the run
@@ -7098,20 +7151,22 @@ function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, isDesktop }) {
         <button type="button" data-hold-mode="replace" onClick={() => setDraft({ ...draft, mode: "replace" })} style={seg(draft.mode === "replace")}>
           ⇄ Replace all
         </button>
-       </span>
       </div>
-      {/* the preview: one line, all of it a tap away */}
-      <div
-        data-hold-preview
-        role="button"
-        tabIndex={0}
-        aria-expanded={more}
-        title={more ? "" : words}
-        onClick={() => setMore(!more)}
-        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setMore(!more))}
-        style={{ fontSize: 11, color: n ? C.ink : C.muted, lineHeight: 1.45, marginTop: 6, cursor: "pointer", ...(more ? {} : { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }) }}
-      >
-        {words}
+      <div data-hold-preview style={{ fontSize: 11.5, color: n ? C.ink : C.muted, lineHeight: 1.5, marginTop: 10 }}>
+        {n
+          ? holdWhenWords(st, preview).replace(/^./, (x) => x.toUpperCase())
+          : draft.when === "business"
+          ? "Each person joins as their own business hours open — 9am on a working day in their time zone, or the company's own hours."
+          : "Everyone joins at the time you pick, on your clock."}
+        {n && draft.mode === "replace" ? " — if a run is going then, it waits until you pause or stop" : ""}
+      </div>
+      <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", marginTop: 12 }}>
+        <Btn ghost onClick={onCancel} style={{ padding: "6px 12px", fontSize: 12 }}>
+          Cancel
+        </Btn>
+        <Btn color={C.blue} onClick={onSave} disabled={!n || !atOk} style={{ padding: "6px 14px", fontSize: 12 }}>
+          {draft.editing ? "Save" : "⏸ Hold for later"}
+        </Btn>
       </div>
     </div>
   );
@@ -7121,7 +7176,7 @@ function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, isDesktop }) {
    tap a day for what happened on it, in a second one — so a month of runs
    never pushes the queue down the screen. */
 const runTime = (iso) => new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-function PastRunsBar({ runs, onOpen }) {
+function PastRunsBar({ runs, onOpen, isDesktop = true, style }) {
   const days = useMemo(() => runsByDay(runs), [runs]);
   if (!days.length) return null;
   const n = days.reduce((x, d) => x + d.runs.length, 0);
@@ -7132,17 +7187,18 @@ function PastRunsBar({ runs, onOpen }) {
       data-runs-open
       onClick={onOpen}
       title="Every day you called, and what happened on each"
-      style={{ display: "flex", width: "100%", alignItems: "center", gap: 8, background: "transparent", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "7px 11px", marginBottom: 10, cursor: "pointer", textAlign: "left", fontFamily: sans, boxSizing: "border-box" }}
+      style={{ display: "flex", width: "100%", alignItems: "center", gap: 8, background: "transparent", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: isDesktop ? "7px 11px" : "6px 10px", cursor: "pointer", textAlign: "left", fontFamily: sans, boxSizing: "border-box", ...style }}
     >
       <span style={{ fontSize: 13, flexShrink: 0 }}>🕘</span>
-      <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+      <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", lineHeight: 1.35 }}>
         <strong>Past call runs</strong>
-        <span style={{ color: C.muted }}>
-          {" "}
-          · {n} {n === 1 ? "run" : "runs"} on {days.length} {days.length === 1 ? "day" : "days"} · last {actDayName(last.day)}, {last.calls} calls
+        {isDesktop ? null : <br />}
+        <span style={{ color: C.muted, fontSize: isDesktop ? 12 : 10.5 }}>
+          {isDesktop ? " · " : ""}
+          {n} {n === 1 ? "run" : "runs"} on {days.length} {days.length === 1 ? "day" : "days"} · last {actDayName(last.day)}, {last.calls} calls
         </span>
       </span>
-      <span style={{ color: C.blue, fontSize: 11.5, fontWeight: 700, flexShrink: 0 }}>Open ▸</span>
+      {isDesktop && <span style={{ color: C.blue, fontSize: 11.5, fontWeight: 700, flexShrink: 0 }}>Open ▸</span>}
     </button>
   );
 }
@@ -14926,6 +14982,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
      queue's + puts people in it instead of the run */
   const [holdDraft, setHoldDraft] = useState(null);
   const [holdNews, setHoldNews] = useState(null);
+  /* the calls-on-hold popup */
+  const [holdOpen, setHoldOpen] = useState(false);
   const toggleHoldPick = (id) => setHoldDraft((d) => (d ? { ...d, ids: d.ids.includes(id) ? d.ids.filter((x) => x !== id) : [...d.ids, id] } : d));
   const toggleHoldSwitch = () => setHoldDraft((d) => (d ? null : { ids: [], when: "business", at: defaultHoldAt(), mode: "add", editing: null }));
   const editHold = (h) => setHoldDraft({ ids: [...(h.ids || [])], when: h.when === "at" ? "at" : "business", at: h.when === "at" && h.at ? localInput(Date.parse(h.at)) : defaultHoldAt(), mode: h.mode === "replace" ? "replace" : "add", editing: h.id });
@@ -15806,23 +15864,17 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
               </div>
             )}
             {/* the next set, put aside for later */}
-            <HeldSets
-              st={state}
-              holds={state.callHolds || []}
-              drafting={!!holdDraft}
-              editing={holdDraft?.editing || null}
-              onToggle={toggleHoldSwitch}
-              onEdit={editHold}
-              onNow={releaseHoldNow}
-              onCancel={cancelHold}
-              news={holdNews}
-              onNews={() => setHoldNews(null)}
-              isDesktop={isDesktop}
-            >
-              {holdDraft && <HoldDraftBar st={state} draft={holdDraft} setDraft={setHoldDraft} onSave={saveHoldDraft} onCancel={() => setHoldDraft(null)} isDesktop={isDesktop} />}
-            </HeldSets>
-            {/* past runs: the last one on a line, the rest a tap away */}
-            {!runSession && <PastRunsBar runs={state.callRuns} onOpen={() => setRunsOpen(true)} />}
+            {/* past runs and calls on hold, side by side — each a line, the rest in a popup */}
+            <div data-calls-bars style={{ display: "flex", gap: 8, marginBottom: 10, alignItems: "stretch" }}>
+              {!runSession && runsByDay(state.callRuns).length > 0 && (
+                <div style={{ flex: "1 1 0", minWidth: 0, display: "flex" }}>
+                  <PastRunsBar runs={state.callRuns} onOpen={() => setRunsOpen(true)} isDesktop={isDesktop} />
+                </div>
+              )}
+              <div style={{ flex: "1 1 0", minWidth: 0, display: "flex" }}>
+                <HoldBar st={state} holds={state.callHolds || []} draft={holdDraft} news={holdNews} onOpen={() => setHoldOpen(true)} onToggle={toggleHoldSwitch} isDesktop={isDesktop} style={{ width: "100%" }} />
+              </div>
+            </div>
 
             {(() => {
               /* the plan lives on its own view; here just the count */
@@ -16205,6 +16257,28 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       {/* mobile bottom tab bar — tap any mode directly (swipe still works) */}
       {!isDesktop && <ModeBar mode={mode} onMode={setMode} badge={totalDueCount} />}
 
+      {holdOpen && (
+        <HoldModal
+          st={state}
+          holds={state.callHolds || []}
+          draft={holdDraft}
+          setDraft={setHoldDraft}
+          onSave={saveHoldDraft}
+          onCancelDraft={() => setHoldDraft(null)}
+          onBuild={() => {
+            setHoldDraft({ ids: [], when: "business", at: defaultHoldAt(), mode: "add", editing: null });
+            setHoldOpen(false);
+          }}
+          onPick={() => setHoldOpen(false)}
+          onEdit={editHold}
+          onNow={releaseHoldNow}
+          onDrop={cancelHold}
+          news={holdNews}
+          onNews={() => setHoldNews(null)}
+          onClose={() => setHoldOpen(false)}
+          isDesktop={isDesktop}
+        />
+      )}
       {runsOpen && (
         <PastRunsModal
           runs={state.callRuns}
@@ -19484,6 +19558,15 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                   >
                     {c.gotReply ? "✉ They replied" : "☐ No reply yet"}
                   </button>
+                  {(() => {
+                    /* what your touch notes say, beside the flag */
+                    const rp = touchReplies(c).slice(-1)[0];
+                    return rp ? (
+                      <div data-contact-reply style={{ fontSize: 11, color: C.green, lineHeight: 1.45, margin: "-2px 0 8px" }}>
+                        ↩ Your notes say they replied {REPLY_WORDS[rp.channel] || ""} {pcDay(rp.date)} — “{clip(rp.said, 90)}”
+                      </div>
+                    ) : null;
+                  })()}
 
                   {/* 📄 Proposal sent / 🏆 Won, as on the contact card — saved with the account */}
                   <DealMarks contact={c} onToggle={(tag) => setContact(toggleDealTag(c, tag))} style={{ marginBottom: 6 }} />
@@ -24314,7 +24397,8 @@ const FIND_DOC = `{"type":"find","title":"the question in a few words, in the us
     since: "connected" (on or after the day they became a LinkedIn connection — only people who are connected) | "requested" (since their pending request was sent) | "YYYY-MM-DD"
     withinDays: N (in the last N days, 0 = today) · from / to: "YYYY-MM-DD" · min / max: N (touched only — how many)
     e.g. connected in the last 30 days and not messaged since: {"liStatus":["connected"],"liStatusWithinDays":30,"notTouched":{"channels":["linkedin_message"],"since":"connected"}} · nothing at all since connecting: {"liStatus":["connected"],"notTouched":{"since":"connected"}} · emailed but never called: {"touched":{"channels":["email"]},"notTouched":{"channels":["call"]}} · messaged on LinkedIn 2+ times, no reply: {"touched":{"channels":["linkedin_message"],"min":2},"replied":false} · called this week: {"touched":{"channels":["call"],"withinDays":7}} · liked their posts but never messaged: {"touched":{"channels":["linkedin_engage"]},"notTouched":{"channels":["linkedin_message"]}}
-  replied: true|false  (they've replied — the app's "They replied", or a status past it)
+  REPLIES — replied: { spec } (they wrote back on that channel, then — read from your touch notes: "he replied to my LinkedIn message…", "she got back to me", "called me back", and calls they made to you) · notReplied: { spec } (no such reply). The spec takes channels (linkedin, email, call, text, social), since, withinDays, from, to, min — as touched. e.g. who replied to my LinkedIn messages today: {"replied":{"channels":["linkedin"],"withinDays":0}} · replied by email this week: {"replied":{"channels":["email"],"withinDays":7}} · who called me back today: {"replied":{"channels":["call"],"withinDays":0}} · messaged on LinkedIn, no reply there yet: {"touched":{"channels":["linkedin_message"]},"notReplied":{"channels":["linkedin"]}}
+  replied: true|false  (ever, any channel: the "They replied" flag — a call you spoke on sets it — a stage past replied, or a reply in your notes. Never for "who replied today / on LinkedIn" — use the spec)
   dueFollowUp: true  (has a follow-up due today or overdue — exactly the people in the app's DUE count)
   overdueMinDays / overdueMaxDays: N  (their oldest due follow-up was due at least / at most N days ago; implies dueFollowUp)
   who: "contacts" | "leads" | "all" (default all)   includeClosed: true (default false)
@@ -24339,9 +24423,9 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - ${CALL_CRITERIA_DOC}
   Use add_to_run_where whenever the user describes WHO they want to call by a quality (warmth, attempts, outcome, stage, touches, list…) rather than naming people. The app finds the matches itself — don't list ids for it.
 - {"type":"note","id":"<account, contact or lead id>","text":"short note"}
-- {"type":"draft_emails","ids":["<contact or lead id>"],"criteria":{ same as find — instead of ids },"channel":"email"|"linkedin","purpose":"followup"|"outreach"|"reconnect"|"other","reference":"ask"|"none"|"best"|"<Copy library email title>","instructions":"anything the user said about tone, length or what to mention"}
+- {"type":"draft_emails","ids":["<contact or lead id>"],"criteria":{ same as find — instead of ids },"channel":"email"|"linkedin","purpose":"followup"|"outreach"|"reconnect"|"reply"|"other","reference":"ask"|"none"|"best"|"<Copy library email title>","instructions":"anything the user said about tone, length or what to mention"}
   Drafts one email per person from their call notes and history. Changes nothing — the user copies, edits and sends. reference: "ask" (default) lets the user choose whether to base them on an email from their Copy library; "none" if they said not to use one; "best" or a title if they said which. Use it for "draft emails for the people who asked for one", "write Ana a follow-up from my call notes".
-  "channel":"linkedin" drafts short LinkedIn messages instead (no subject; the card opens their profile and logs the message once it's sent) — "write messages for the people I connected with", "draft LinkedIn messages for them". purpose "outreach" for a first message to a new connection.
+  "channel":"linkedin" drafts short LinkedIn messages instead (no subject; the card opens their profile and logs the message once it's sent) — "write messages for the people I connected with", "draft LinkedIn messages for them". purpose "outreach" for a first message to a new connection, "reply" to answer what they wrote back (with a replied find's criteria).
 - {"type":"pipeline_report","scope":{ optional — same as find, for one part of the CRM },"label":"short heading for that part"}   (shows the pipeline numbers as a card under your reply — the funnel, channels, weekly dials, applications, lists, and what's missing with a button that lists each gap's people. Changes nothing.)
 - {"type":"what_if","target":5,"by":"YYYY-MM-DD","pace":50,"per":"day"|"week"|"month","volume":{"stage":"<stage id or name>","n":5000},"rates":{"<stage id or name>":12},"spans":[{"from":"<stage>","to":"<stage>","rate":2}]}   (A WHAT-IF ON THE SALES PROCESS, worked out by the app on its own card: "how long to get 5 clients?", "what if 2% of my dials booked a meeting?", "what would 5,000 dials bring?", "50 dials a day — when's my first client?". Put in only what the user said, in their terms: "target" a number of wins, "by" a date (with no target it asks how many by then); "pace" top-of-funnel units per "per" (day, week, fortnight, month, quarter or year); "volume" a one-off total at any stage ("5,000 dials", "10 meetings"); "rates" a stage's conversion from the stage before, in %; "spans" a rate across stages — a "booking rate" is meetings from dials unless they say from conversations. The card fills in everything else both ways — from what they've actually done, and from their projection — labelled, side by side. To compare scenarios ("2% or 3%?"), send one what_if each, up to 3. Changes nothing.)
 - {"type":"projection_report","show":"clients"|"jobs"|"both"}   (shows the projection as the card the Dashboard has — what one win takes, the closing rate, a month at the current pace, the target. Changes nothing.)
@@ -24477,7 +24561,25 @@ function crmDigest(st) {
       lines.push(
         `\nLINKEDIN: ${conn.length} connected — ${within(0).length} today, ${within(7).length} in the last 7 days, ${within(30).length} in the last 30 · ${pending} request${pending === 1 ? "" : "s"} pending · no LinkedIn message since connecting: ${quiet(within(7))} of the last 7 days' connections, ${quiet(within(30))} of the last 30 days', ${quiet(conn)} of all. The date after a contact's linkedin status is the day it was set ("connected 2026-11-29" = connected that day). Who connected when: find {"liStatus":["connected"],"liStatusWithinDays":N}. Closed contacts aren't counted (a find leaves them out too).`
       );
+  }  /* replies, read from your touch notes — who wrote back, where, and when.
+     Counted the way a find counts, so the line and the card agree. */
+  {
+    const reps = findPeople(st, {}).flatMap((p) => touchReplies(p.rec).map((r) => ({ ...r, p })));
+    if (reps.length) {
+      const people = (rs) => new Set(rs.map((r) => r.p.id)).size;
+      const within = (n) => reps.filter((r) => daysSince(r.date) <= n);
+      const by = (rs) =>
+        Object.entries(rs.reduce((m, r) => ((m[r.channel] = (m[r.channel] || 0) + 1), m), {}))
+          .map(([c, n]) => `${n} ${REPLY_WORDS[c] || "other"}`)
+          .join(", ");
+      const todays = [];
+      within(0).forEach((r) => !todays.some((x) => x.p.id === r.p.id && x.channel === r.channel) && todays.push(r));
+      lines.push(
+        `\nREPLIES (read from your touch notes — "he replied to my LinkedIn message…", "got back to me", "called me back" — and calls back; NOT the "They replied" flag, which a call you spoke on sets): today ${people(todays)}${todays.length ? ` — ${todays.slice(0, 12).map((r) => `${r.p.name || "?"} (${r.p.company || "?"}) ${REPLY_WORDS[r.channel] || ""}: “${clip(r.said, 80)}”`).join("; ")}` : ""} · last 7 days ${people(within(7))}${within(7).length ? ` (${by(within(7))})` : ""} · last 30 days ${people(within(30))}. Who replied where and when: find {"replied":{"channels":["linkedin"],"withinDays":0}}.`
+      );
+    }
   }
+
   lines.push(`\nCALL RUN (${run.length}, in calling order — pos | contact id | name | company):`);
   if (!run.length) lines.push("(empty)");
   run.forEach((r) => lines.push(`${r.pos} | ${r.id} | ${r.c.name || "?"} | ${r.acc.company || "?"}`));
@@ -26595,6 +26697,7 @@ Rules:
 - GAME PLANS — how to approach, follow up with, call, or get a meeting with a specific person (or whoever they pointed to) is a game plan: use start_game_plan with their id, rather than writing the plan in the reply. If their id isn't in CRM DATA, look them up with the query tool first.
 - COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
 - LINKEDIN CONNECTIONS — "who did I connect with on LinkedIn (recently, this week, in the last 30 days)", "who accepted my request" is about when their LinkedIn status became connected: use find with {"liStatus":["connected"],"liStatusWithinDays":N} (0 = today). Not touchedWithinDays — that's touches you logged, and most people who accept never get one. "…that I haven't messaged (yet / since)" adds "notTouched":{"channels":["linkedin_message"],"since":"connected"}; "…that I haven't followed up with at all" adds "notTouched":{"since":"connected"}. The LINKEDIN line in the CRM DATA has the counts.
+- REPLIES — "who replied (to my LinkedIn messages / emails / calls) today / this week", "who got back to me", "who called me back" is find's replied with a spec: {"replied":{"channels":["linkedin"],"withinDays":0}}. The app reads your touch notes for them writing back ("He replied to my LinkedIn message — he said Yes") and counts calls they made to you; the REPLIES line in the CRM DATA has today's. Never answer it with "replied":true — that's anyone who has ever answered on any channel (a call you spoke on sets it), which is how a reply-to-LinkedIn question came back with people who had only been messaged. Don't add touched for the message you sent: the reply is the question. "No reply on LinkedIn yet" is notReplied with the same spec.
 - TOUCH HISTORY — who did or didn't get a call, an email, a LinkedIn message or any touch (ever, since connecting, in the last N days, how many times), emailed but never called, messaged with no reply: that's find's touched / notTouched / replied. Never work it out by reading people's touch points with query or get, and never answer it as a list in your reply — the find card is the answer. To write to them, draft_emails ("channel":"linkedin" for LinkedIn messages) with the same criteria.
 - CALLS TODAY — how many dials or calls they made today (or on a day), how many they reached: answer from CALLS TODAY in the CRM DATA — never count them yourself from the contacts. Calls made while no call run was going (they forgot to press play, or kept calling after they stopped) aren't in their past call runs: say how many there are and propose add_calls_to_run for that day, which puts them in. When all of them are already in a run, say so and propose nothing.
 - CALLS FOR LATER (ON HOLD) — "hold these for tomorrow", "prepare the next set for 9am their time", "swap my run for the US list at 9pm": propose hold_run with the people, when ("business" = each joins as their own business hours open — the right choice when they're in different time zones; or a time on the user's clock, YYYY-MM-DDTHH:MM) and mode ("add" joins the end of the run; "replace" swaps the whole run, once, when the first opens — and waits while a run is going). HELD CALL SETS in the data is what's on hold: change one with update_hold, put it in now with release_hold, drop it with cancel_hold. A set only goes in while the app is open — if it's closed then, the set goes in when they next open it.
@@ -26745,6 +26848,104 @@ function touchSpecWords(spec, neg) {
   }
   return chans.length === 1 ? `${w(chans[0], 2)}${sp(when)}` : chans.length ? `a ${nouns(0)}${sp(when)}` : `touched${sp(when)}`;
 }
+/* ---- replies, read from what you wrote ----
+   "He replied to my LinkedIn message — he said Yes", "she got back to me",
+   "Replied: not right now", "called me back": a reply mostly lives in the
+   note you add to the message you sent. Each touch point is read clause by
+   clause for THEM writing back — not you ("I replied to him" is yours), not
+   a reply that hasn't come ("no reply yet", "if he replies"), not an
+   out-of-office — and on which channel: the touch point's own, unless the
+   line names another ("replied to my email"). A call they made to you, and
+   anything logged as coming in, is a reply too.
+   The "They replied" flag stays what it was — someone answered, on any
+   channel, some day (a call you spoke on sets it) — so "who replied to my
+   LinkedIn messages today" goes by these, never by the flag. */
+const REPLY_AUTO = /\b(auto[- ]?(reply|replied|response|responder)|automatic (reply|response)|out[- ]of[- ](the[- ])?office|ooo|bounced?|undeliverable|mailer[- ]daemon)\b/i;
+const REPLY_SELF = /\b(i|we)\s+(just\s+|also\s+|then\s+|finally\s+|quickly\s+)?(replied|responded|answered|wrote back|got back to (him|her|them))\b|\b(replied|responded|wrote back)\s+(back\s+)?to\s+(him|her|them)\b|\bmy (reply|response)\b/i;
+const REPLY_NEG = /\b(no|not|never|yet to|without|waiting (for|on)|wait(ing)? for|if|unless|until|till|when|once|in case|hopefully|hope|maybe|might|haven'?t|hasn'?t|didn'?t|did not|has not|have not|won'?t|wont|doesn'?t|does not|don'?t|do not|ignored|ghosted|chase|chasing)\b[^.!?\n]{0,32}\b(repl(y|ies|ied)|respon(d|ds|ded|se)|answer(s|ed)?|get(s)? back|got back|wr(ite|ote)s? back|call(s|ed)? back|r[ai]ng back|message(s|d)? back|email(s|ed)? back|text(s|ed)? back|heard back|hear back)\b/i;
+/* past tense only: "happy to get back to me", "he'll reply" haven't happened */
+const REPLY_POS = /\b(replied|responded|wrote back|got back to (me|us)|messaged (me )?back|dm'?d (me )?back|e-?mailed (me )?back|texted (me )?back|called (me )?back|rang (me )?back|returned my (call|e-?mail|message|dm|text)|answered (my|the) (message|e-?mail|dm|text|inmail|call)|(got|received|had|has) (a |an |his |her |their |the )?(reply|response|answer)|heard back|(reply|response) (from|came)|reached out to me|messaged me|dm'?d me|e-?mailed me|texted me|called me|rang me|wrote to me)\b|^\s*(reply|replied|response|responded)\s*[:—–-]/i;
+const REPLY_CHANNELS = [
+  ["linkedin", /\b(linked ?in|inmail|li (message|dm))\b/i],
+  ["email", /\be-?mail(s|ed)?\b|\binbox\b/i],
+  ["text", /\b(text(s|ed)?|sms|whats ?app|imessage|viber|telegram)\b/i],
+  ["call", /\b(call(s|ed)?|r[ai]ng|phoned?|voicemail|vm)\b/i],
+  ["social", /\b(instagram|insta|facebook|messenger|fb)\b/i],
+];
+/* which channel a reply came on: the one the line names ("to my email",
+   "on LinkedIn", "called me back"), else the touch point's own */
+function replyChannel(clause, lane) {
+  const named = REPLY_CHANNELS.filter(([, re]) => re.test(clause)).map(([k]) => k);
+  if (!named.length) return lane;
+  if (named.length === 1) return named[0];
+  const lead = clause.match(/\b(?:to (?:my|our|the)|on|by|via|over|through)\s+([a-z-]+(?: ?in)?)/i);
+  const hit = lead && REPLY_CHANNELS.find(([, re]) => re.test(lead[1]));
+  return hit ? hit[0] : named.includes(lane) ? lane : named[0];
+}
+/* the clauses of a note that say they wrote back */
+function replyClauses(text) {
+  return String(text || "")
+    .split(/(?<=[.!?])\s+|\n+|;|\s+but\s+|\s+however\s+/i)
+    .map((x) => x.trim())
+    .filter((x) => x && REPLY_POS.test(x) && !REPLY_SELF.test(x) && !REPLY_NEG.test(x) && !REPLY_AUTO.test(x));
+}
+const REPLY_CACHE = new WeakMap();
+/* every reply on a record: { date, at, channel, said, how, touchId }, oldest first */
+function touchReplies(rec) {
+  if (!rec || typeof rec !== "object") return [];
+  const hit = REPLY_CACHE.get(rec);
+  if (hit && hit.tps === rec.touchpoints) return hit.list;
+  const out = [];
+  (rec.touchpoints || []).forEach((t) => {
+    if (!t || !isIsoDay(t.date)) return;
+    const lane = /email/i.test(t.channel || "") ? "email" : laneOf(t.channel);
+    const memo = tpMemo(t);
+    /* the app's own line on a call holds your call notes after " — " */
+    const note = String(t.note || "");
+    const own = isCallTouch(t) ? note.split(" — ").slice(1).join(" — ") : /^(follow-up #\d+|🔁|engaged with a post|linkedin — messaged|sent a linkedin message|emailed)/i.test(note) ? "" : note;
+    const base = { date: t.date, at: t.at || "", touchId: t.id };
+    if (t.direction === "in") {
+      out.push({ ...base, channel: lane, how: isCallTouch(t) ? "called you back" : "came in", said: clip(memo || note.replace(/^↩\s*/, ""), 140) });
+      return;
+    }
+    const seen = new Set();
+    [memo, own].forEach((txt) =>
+      replyClauses(txt).forEach((cl) => {
+        const ch = replyChannel(cl, lane);
+        if (seen.has(ch)) return;
+        seen.add(ch);
+        out.push({ ...base, channel: ch, how: "note", said: clip(cl, 140) });
+      })
+    );
+  });
+  out.sort((a, b) => (a.at || a.date).localeCompare(b.at || b.date));
+  REPLY_CACHE.set(rec, { tps: rec.touchpoints, list: out });
+  return out;
+}
+/* a reply spec: { channels, since, withinDays, from, to, min } — the same
+   words as touched, about their replies; true is any reply, ever */
+const REPLY_LANE = (c) => (String(c).startsWith("linkedin") ? "linkedin" : c);
+function replySpecHits(rec, spec) {
+  const s = spec && typeof spec === "object" ? spec : {};
+  const chans = touchSpecChans(s).map(REPLY_LANE);
+  const since = touchSince(rec, s.since);
+  if (since === null) return null;
+  const w = num(s.withinDays);
+  const from = [since, isIsoDay(s.from) ? s.from : "", w != null ? addDays(today(), -Math.max(0, Math.round(w))) : ""].filter(Boolean).sort().pop() || "";
+  const to = isIsoDay(s.to) ? s.to : "";
+  return touchReplies(rec).filter((r) => (!from || r.date >= from) && (!to || r.date <= to) && (!chans.length || chans.includes(r.channel)));
+}
+const REPLY_WORDS = { linkedin: "on LinkedIn", email: "by email", call: "by phone", text: "by text", social: "on social", meeting: "in person", other: "" };
+function replySpecWords(spec, neg) {
+  const s = spec && typeof spec === "object" ? spec : {};
+  const chans = [...new Set(touchSpecChans(s).map(REPLY_LANE))];
+  const where = chans.map((c) => REPLY_WORDS[c] || "").filter(Boolean).join(" or ");
+  const when = touchWhenWords(s);
+  const lo = num(s.min);
+  const sp = (x) => (x ? ` ${x}` : "");
+  if (neg) return `no reply${sp(where)}${sp(when)}${when ? "" : " yet"}`;
+  return `${lo != null && lo > 1 ? `replied ${lo}+ times` : "replied"}${sp(where)}${sp(when)}`;
+}
 function findPeople(st, crit = {}) {
   const k = crit || {};
   const who = k.who || "all";
@@ -26791,7 +26992,17 @@ function findPeople(st, crit = {}) {
     /* the touch log: what they've had, and what they haven't */
     if (touchSpecs(k.touched).some((s) => !touchSpecFits(p.rec, s, false))) return false;
     if (touchSpecs(k.notTouched).some((s) => !touchSpecFits(p.rec, s, true))) return false;
-    if (given(k.replied) && (contact ? contactHadReply(p.rec) : hadReply(p.rec)) !== yes(k.replied)) return false;
+    /* replied: a spec is about their replies — where, when — read from your
+       touch notes; true / false is ever, any channel (the flag, the stage,
+       or a reply in your notes) */
+    if (k.replied && typeof k.replied === "object" && !Array.isArray(k.replied)) {
+      const hits = replySpecHits(p.rec, k.replied);
+      if (!hits || hits.length < Math.max(1, num(k.replied.min) ?? 1)) return false;
+    } else if (given(k.replied) && ((contact ? contactHadReply(p.rec) : hadReply(p.rec)) || touchReplies(p.rec).length > 0) !== yes(k.replied)) return false;
+    if (k.notReplied && typeof k.notReplied === "object" && !Array.isArray(k.notReplied)) {
+      const hits = replySpecHits(p.rec, k.notReplied);
+      if (hits === null || hits.length) return false;
+    }
     if (yes(k.liRetryReady) && (!contact || !(liRetryDays(p.rec) > 0))) return false;
     if (given(k.meetingBooked) && (!contact || meetingBookedOnCall(p.rec) !== yes(k.meetingBooked))) return false;
     if (yes(k.noNextStep) && (!contact || !lacksNextStep(p.rec))) return false;
@@ -26973,7 +27184,9 @@ function findSummaryParts(crit = {}, st = { accountLists: [] }) {
   if (flag(k.liRetryReady)) parts.push("LinkedIn can be re-requested");
   touchSpecs(k.touched).forEach((s) => parts.push(touchSpecWords(s, false)));
   touchSpecs(k.notTouched).forEach((s) => parts.push(touchSpecWords(s, true)));
-  if (flag(k.replied) !== null) parts.push(flag(k.replied) ? "replied" : "no reply yet");
+  if (k.replied && typeof k.replied === "object" && !Array.isArray(k.replied)) parts.push(replySpecWords(k.replied, false));
+  else if (flag(k.replied) !== null) parts.push(flag(k.replied) ? "replied (ever, any channel)" : "no reply yet");
+  if (k.notReplied && typeof k.notReplied === "object" && !Array.isArray(k.notReplied)) parts.push(replySpecWords(k.notReplied, true));
   if (flag(k.onCadence) !== null) parts.push(flag(k.onCadence) ? "on a cadence" : "not on a cadence");
   if (flag(k.dnc) !== null) parts.push(flag(k.dnc) ? "tagged DNC" : "not DNC");
   return [...parts, ...criteriaParts(st, { ...k, text: undefined, search: undefined })];
@@ -26997,9 +27210,11 @@ const PC_SORTS = {
 const pcSortOk = (k) => typeof k === "string" && Object.prototype.hasOwnProperty.call(PC_SORTS, k);
 function foundBase(st, crit = {}) {
   const k = crit || {};
-  if (!touchSpecs(k.notTouched).length && !(k.replied === false || k.replied === "false")) return null;
+  const noReplySpec = k.notReplied && typeof k.notReplied === "object";
+  if (!touchSpecs(k.notTouched).length && !(k.replied === false || k.replied === "false") && !noReplySpec) return null;
   const b = { ...k };
   delete b.notTouched;
+  delete b.notReplied;
   if (b.replied === false || b.replied === "false") delete b.replied;
   delete b.limit;
   const meaningful = Object.keys(b).filter((x) => !["who", "includeClosed", "limit"].includes(x) && b[x] !== undefined && b[x] !== null && b[x] !== "");
@@ -27495,6 +27710,10 @@ function prospectDetail(st, id, { touches = 12, notes = 500 } = {}) {
         .map((t) => `${t.date} ${t.channel || "?"}${isCallTouch(t) ? ` [${callConnected(t) ? "connected" : "not reached"}${t.id ? ` · call id ${t.id}` : ""}]` : ""}${t.wantsEmail ? " [ASKED FOR AN EMAIL on this call]" : ""}${sentOf(t).length ? ` [sent ${sentOf(t).join("+")}]` : ""}${t.engage ? " [engaged a post]" : ""}${(t.note || "").trim() ? `: ${clip(t.note, 160)}` : ""}${tpMemo(t) ? ` — MY NOTE: ${clip(tpMemo(t), 300)}` : ""}`)
         .join(" || ")}`
     );
+  /* their replies, as the app reads them from those notes */
+  const reps = touchReplies(x);
+  if (reps.length) lines.push(`replies (read from your notes): ${reps.slice(-4).map((rp) => `${rp.date} ${REPLY_WORDS[rp.channel] || rp.channel} “${clip(rp.said, 90)}”`).join(" · ")}`);
+  else if (x.gotReply) lines.push('replies (read from your notes): none — the "They replied" flag is on from an earlier answer, not a dated reply');
   if (x.emailRequested) lines.push(`email request: asked ${x.emailRequested} — ${emailRequestOpen(x) ? "NOT sent yet" : "emailed since"}`);
   return lines.join("\n");
 }
@@ -30738,7 +30957,7 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
       push(null, { role: "assistant", text: "I couldn't find anyone to write to — say who, or describe them (e.g. \"everyone who asked for an email\")." });
       return;
     }
-    const purpose = ["followup", "outreach", "reconnect", "other"].includes(spec.purpose) ? spec.purpose : "followup";
+    const purpose = ["followup", "outreach", "reconnect", "reply", "other"].includes(spec.purpose) ? spec.purpose : "followup";
     const linkedin = String(spec.channel || "").toLowerCase() === "linkedin";
     const draft = { ids: ids.slice(0, 40), purpose, instructions: String(spec.instructions || "").trim(), jobId: uid(), ...(linkedin ? { channel: "linkedin" } : {}) };
     /* the Copy library holds emails — LinkedIn messages are written fresh */
@@ -30771,7 +30990,7 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
               ? liDraftPrompt(st, job, batch, range)
               : `TODAY: ${today()}
 FROM: ${st.settings?.aiSenderName || "the user"} — ${st.settings?.aiPitch || "a designer offering design and creative services"}
-PURPOSE: ${job.purpose === "outreach" ? "first email" : job.purpose === "reconnect" ? "re-engage someone who went quiet" : job.purpose === "other" ? "as the user describes" : "follow-up after a phone call"}${job.instructions ? `\nTHE USER SAID: "${job.instructions}"` : ""}
+PURPOSE: ${job.purpose === "outreach" ? "first email" : job.purpose === "reconnect" ? "re-engage someone who went quiet" : job.purpose === "reply" ? "an answer to the reply they sent you — it's under replies, in their own words: respond to exactly that" : job.purpose === "other" ? "as the user describes" : "follow-up after a phone call"}${job.instructions ? `\nTHE USER SAID: "${job.instructions}"` : ""}
 ${
   ref
     ? `REFERENCE EMAIL from their Copy library ("${ref.title || "untitled"}", ${copyPurposeLabel(ref.purpose)}). Model each draft on its structure, tone, length and ask — but write it for THIS person from their notes. Fill its placeholders ([Company], [First name], [Position], [Hook], [Me]) with their real details; drop any line that doesn't fit what was said on the call.
@@ -31566,6 +31785,8 @@ function liDraftPrompt(st, job, batch, range) {
   const purpose =
     job.purpose === "outreach"
       ? "a first message to a new connection — most of them have just accepted a connection request"
+      : job.purpose === "reply"
+      ? "an answer to the reply they sent you — it's under replies, in their own words: respond to exactly that (a yes gets a next step, a not-now gets a light, gracious close)"
       : job.purpose === "reconnect"
       ? "re-engage someone who went quiet"
       : job.purpose === "other"
@@ -31884,6 +32105,13 @@ const pcNo = (v) => v === false || v === "false";
 /* what the list is waiting on you to do, read from what it searched for */
 function pcMove(crit = {}) {
   const k = crit || {};
+  /* people who wrote back: answer them where they wrote */
+  if (k.replied && typeof k.replied === "object") {
+    const ch = [...new Set(touchSpecChans(k.replied).map(REPLY_LANE))];
+    if (ch.length === 1 && ch[0] === "linkedin") return "linkedin";
+    if (ch.length === 1 && ch[0] === "email") return "email";
+    if (ch.length === 1 && ch[0] === "call") return "call";
+  }
   const nt = touchSpecs(k.notTouched);
   const chans = nt.flatMap(touchSpecChans);
   if (chans.some((c) => c.startsWith("linkedin"))) return "linkedin";
@@ -31897,7 +32125,7 @@ function pcMove(crit = {}) {
 }
 /* a list of people still waiting on something: dropping off it means it's done */
 const pcTodo = (k = {}) =>
-  touchSpecs(k.notTouched).length > 0 || pcYes(k.dueFollowUp) || num(k.overdueMinDays) != null || pcYes(k.noNextStep) || pcYes(k.nurtureNoPlan) || pcYes(k.neverWorked) || pcNo(k.emailedAfterAsk) || pcYes(k.nurtureDue) || num(k.liPendingMinDays) != null || arr(k.quietState).length > 0 || pcNo(k.replied);
+  touchSpecs(k.notTouched).length > 0 || pcYes(k.dueFollowUp) || num(k.overdueMinDays) != null || pcYes(k.noNextStep) || pcYes(k.nurtureNoPlan) || pcYes(k.neverWorked) || pcNo(k.emailedAfterAsk) || pcYes(k.nurtureDue) || num(k.liPendingMinDays) != null || arr(k.quietState).length > 0 || pcNo(k.replied) || !!(k.notReplied && typeof k.notReplied === "object");
 const pcWantsDue = (k = {}) => pcYes(k.dueFollowUp) || num(k.overdueMinDays) != null || num(k.overdueMaxDays) != null;
 const pcAboutLi = (k = {}) => arr(k.liStatus).length > 0 || num(k.liStatusWithinDays) != null || num(k.liStatusMinDays) != null || num(k.liPendingMinDays) != null || pcYes(k.liRetryReady);
 function pcDefaultSort(crit = {}) {
@@ -31965,9 +32193,19 @@ function pcFacts(r, crit = {}, move = "", due = null) {
     const w = callWindowOf(x, r.acc);
     if (w.tz) out.push({ key: "tz", icon: "🕐", tone: w.window === "business" ? "green" : w.window === "after" ? "amber" : "muted", text: `${String(w.local || "").replace(/^\w+ /, "")} in ${tzCity(w.tz)} · ${CALL_WINDOWS[w.window]?.label.toLowerCase() || w.window}` });
   }
-  if (k.replied !== undefined && k.replied !== null && k.replied !== "") {
-    const yes = r.kind === "contact" ? contactHadReply(x) : hadReply(x);
-    out.push({ key: "rep", icon: "✉", tone: yes ? "green" : "muted", text: yes ? "Replied" : "No reply yet" });
+  /* their reply, in your words — where it came, when, and what they said */
+  const replyFact = (rp, key) => ({ key, icon: "↩", tone: "green", text: `Replied ${REPLY_WORDS[rp.channel] || ""}${REPLY_WORDS[rp.channel] ? " " : ""}${pcDay(rp.date)}${rp.said ? ` — “${clip(rp.said, 70)}”` : ""}` });
+  if (k.replied && typeof k.replied === "object" && !Array.isArray(k.replied)) {
+    const hits = replySpecHits(x, k.replied) || [];
+    if (hits.length) out.push(replyFact(hits[hits.length - 1], "rep"));
+  } else if (k.replied !== undefined && k.replied !== null && k.replied !== "") {
+    const notes = touchReplies(x);
+    const yes = (r.kind === "contact" ? contactHadReply(x) : hadReply(x)) || notes.length > 0;
+    out.push(notes.length ? replyFact(notes[notes.length - 1], "rep") : { key: "rep", icon: "✉", tone: yes ? "green" : "muted", text: yes ? "Replied (marked on their card)" : "No reply yet" });
+  }
+  if (k.notReplied && typeof k.notReplied === "object" && !Array.isArray(k.notReplied)) {
+    const hits = replySpecHits(x, k.notReplied) || [];
+    out.push(hits.length ? replyFact(hits[hits.length - 1], "norep") : { key: "norep", icon: "○", tone: "muted", text: pcCap(replySpecWords(k.notReplied, true)) });
   }
   if (r.kind === "contact" && (arr(k.quietState).length || num(k.quietMinDays) != null || num(k.quietMaxDays) != null)) {
     const d = quietDaysOf(x);
@@ -32113,34 +32351,39 @@ function PeopleCard({ m, state, h, live: liveOn = true, canUndo = false }) {
       </>
     );
     if (isDone(x.id)) return chip(pcCap(doneWord || "off the list"), "done");
-    /* already messaged (or emailed) today — said, so it isn't logged twice */
-    if ((move === "linkedin" || move === "email") && touchSpecHits(c, { channels: [move === "email" ? "email" : "linkedin_message"], withinDays: 0 })?.length) return chip(move === "email" ? "Emailed today" : "Messaged today", "today");
-    if (move === "linkedin") {
-      const href = liHref(x.r.kind === "contact" ? c.linkedin : c.contactLinkedin);
+    if (move === "linkedin" || move === "email") {
+      const email = move === "email";
+      const kind = email ? "email" : "linkedin_message";
+      const href = email ? "" : liHref(x.r.kind === "contact" ? c.linkedin : c.contactLinkedin);
+      const to = email ? (x.r.kind === "contact" ? c.email : c.contactEmail || c.email) : "";
+      const open = href ? (
+        <a data-people-li={x.id} href={href} target="_blank" rel="noopener noreferrer" title={`Open ${first(x.name)}'s LinkedIn`} aria-label={`Open ${x.name}'s LinkedIn`} style={PC_ROW_BTN(C.blue)}>
+          <PcLiBadge color={C.blue} /> ↗
+        </a>
+      ) : to ? (
+        <a data-people-mail={x.id} href={`mailto:${encodeURIComponent(to)}`} title={`Email ${first(x.name)}`} aria-label={`Email ${x.name}`} style={PC_ROW_BTN(C.blue)}>
+          ✉
+        </a>
+      ) : null;
+      /* people who wrote back: answered once you've sent something after their reply */
+      const rp = crit.replied && typeof crit.replied === "object" ? (replySpecHits(c, crit.replied) || []).slice(-1)[0] : null;
+      const tps = c.touchpoints || [];
+      const from = rp ? tps.findIndex((t) => t.id === rp.touchId) : -1;
+      const answered = rp ? tps.some((t, i) => i > from && touchKindsOf(t).includes(kind)) : false;
+      /* already messaged (or emailed) today — said, so it isn't logged twice */
+      const today = !rp && touchSpecHits(c, { channels: [kind], withinDays: 0 })?.length;
+      if (answered || today)
+        return (
+          <>
+            {open}
+            {chip(answered ? "Replied back" : email ? "Emailed today" : "Messaged today", answered ? "answered" : "today")}
+          </>
+        );
       return (
         <>
-          {href && (
-            <a data-people-li={x.id} href={href} target="_blank" rel="noopener noreferrer" title={`Open ${first(x.name)}'s LinkedIn`} aria-label={`Open ${x.name}'s LinkedIn`} style={PC_ROW_BTN(C.blue)}>
-              <PcLiBadge color={C.blue} /> ↗
-            </a>
-          )}
-          <button type="button" data-people-mark={x.id} onClick={() => mark([x])} title={`Log a LinkedIn message to ${first(x.name)} today`} style={PC_ROW_BTN(C.green)}>
-            ✓ Messaged
-          </button>
-        </>
-      );
-    }
-    if (move === "email") {
-      const to = x.r.kind === "contact" ? c.email : c.contactEmail || c.email;
-      return (
-        <>
-          {to && (
-            <a data-people-mail={x.id} href={`mailto:${encodeURIComponent(to)}`} title={`Email ${first(x.name)}`} aria-label={`Email ${x.name}`} style={PC_ROW_BTN(C.blue)}>
-              ✉
-            </a>
-          )}
-          <button type="button" data-people-mark={x.id} onClick={() => mark([x])} title={`Log an email to ${first(x.name)} today`} style={PC_ROW_BTN(C.green)}>
-            ✓ Emailed
+          {open}
+          <button type="button" data-people-mark={x.id} onClick={() => mark([x])} title={rp ? `Log your answer to ${first(x.name)} today` : email ? `Log an email to ${first(x.name)} today` : `Log a LinkedIn message to ${first(x.name)} today`} style={PC_ROW_BTN(C.green)}>
+            {rp ? "✓ Replied back" : email ? "✓ Emailed" : "✓ Messaged"}
           </button>
         </>
       );
@@ -32310,8 +32553,8 @@ function PeopleCard({ m, state, h, live: liveOn = true, canUndo = false }) {
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
             {move === "linkedin" && todo.length > 0 && h.draftFor && (
-              <button type="button" data-people-draft-li={Math.min(todo.length, 40)} onClick={() => h.draftFor(todo.slice(0, 40).map((x) => x.id), { channel: "linkedin", purpose: touchSpecs(crit.notTouched).length ? "outreach" : "followup" })} style={PC_BTN(C.amber, true)}>
-                ✍ Write their LinkedIn messages · {Math.min(todo.length, 40)}
+              <button type="button" data-people-draft-li={Math.min(todo.length, 40)} onClick={() => h.draftFor(todo.slice(0, 40).map((x) => x.id), { channel: "linkedin", purpose: crit.replied && typeof crit.replied === "object" ? "reply" : touchSpecs(crit.notTouched).length ? "outreach" : "followup" })} style={PC_BTN(C.amber, true)}>
+                ✍ {crit.replied && typeof crit.replied === "object" ? "Write your answers" : "Write their LinkedIn messages"} · {Math.min(todo.length, 40)}
               </button>
             )}
             {(move === "linkedin" || move === "email") && nSel > 0 && todo.length > 0 && (
@@ -34994,6 +35237,11 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
             tone: LI_META(c.liStatus).color === "muted" ? C.muted : C[LI_META(c.liStatus).color],
           })}
           {line("CONTACTED", c.contacted || "not yet")}
+          {/* their last reply, as your touch notes tell it */}
+          {(() => {
+            const rp = touchReplies(c).slice(-1)[0];
+            return rp ? <div data-contact-reply>{line("REPLIED", `${REPLY_WORDS[rp.channel] ? `${REPLY_WORDS[rp.channel]} · ` : ""}${pcDay(rp.date)}`, null, { tone: C.green })}</div> : null;
+          })()}
           {/* separate from CONTACTED on purpose — first touch vs last restart */}
           {c.nurturedAt ? line("RESTARTED", `${c.nurturedAt}${nurtureCycle(c) > 1 ? ` · cycle ${nurtureCycle(c)}` : ""}`, null, { tone: C.muted }) : null}
           {c.notes ? line("NOTES", c.notes) : null}
