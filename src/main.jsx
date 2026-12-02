@@ -6929,24 +6929,33 @@ function DashSection({ id, icon, title, summary, open, onToggle, children }) {
   );
 }
 /* ---- call sets on hold, on the Calls tab ----
-   One line with the Hold switch: on, taps in the queue put people in the
-   set being built (HoldDraftBar) instead of the run. Below it, each held
-   set: who, when it goes in and what it does — edit it, put it in now, or
-   drop it. */
-function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCancel, news, onNews, isDesktop }) {
+   All of it in one box that stays out of the queue's way: a single line
+   with the Hold switch and when the next set joins. The sets themselves
+   fold under that line (▾ to see them); with the switch on, the set being
+   built sits in the same box in three short rows, and taps in the queue
+   put people in it instead of the run. */
+function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCancel, news, onNews, isDesktop, children }) {
+  const [open, setOpen] = useState(false);
   const next = holds
     .map((h) => holdNextMs(st, h))
     .filter(Number.isFinite)
     .sort((a, b) => a - b)[0];
-  const small = { padding: isDesktop ? "5px 10px" : "4px 9px", fontSize: 11, whiteSpace: "nowrap" };
+  const shown = holds.filter((h) => h.id !== editing);
+  const small = { padding: "3px 9px", fontSize: 11, whiteSpace: "nowrap" };
+  const calls = holds.reduce((n, h) => n + (h.ids || []).length, 0);
   return (
-    <div data-held-sets style={{ marginBottom: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.panel, border: `1px solid ${drafting ? C.blue : C.panelEdge}`, borderRadius: 10, padding: "6px 8px 6px 11px" }}>
+    <div data-held-sets data-open={open ? "yes" : "no"} style={{ marginBottom: 10, background: C.panel, border: `1px solid ${drafting ? C.blue : C.panelEdge}`, borderRadius: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 7px 5px 11px" }}>
         <div style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.muted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
           <span style={{ color: C.blue, fontWeight: 700 }}>⏸ On hold</span>
           {" · "}
-          {holds.length ? `${holds.length} ${holds.length === 1 ? "set" : "sets"}${Number.isFinite(next) ? ` · next joins ${yourClock(next)}` : ""}` : drafting ? "building the next set" : "build the next set for later"}
+          {holds.length ? `${calls} ${calls === 1 ? "call" : "calls"} in ${holds.length} ${holds.length === 1 ? "set" : "sets"}${Number.isFinite(next) ? ` · next joins ${yourClock(next)}` : ""}` : drafting ? "building the next set" : "build the next set for later"}
         </div>
+        {shown.length > 0 && (
+          <button type="button" data-held-toggle aria-expanded={open} onClick={() => setOpen(!open)} style={{ background: "transparent", border: "none", color: C.blue, fontFamily: sans, fontSize: 11, fontWeight: 700, cursor: "pointer", padding: "4px 4px", flexShrink: 0, whiteSpace: "nowrap" }}>
+            {open ? "▴ Hide" : `▾ ${isDesktop ? "Show " : ""}${shown.length === 1 ? "it" : `all ${shown.length}`}`}
+          </button>
+        )}
         <button
           type="button"
           data-hold-switch
@@ -6954,7 +6963,7 @@ function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCan
           aria-checked={drafting}
           aria-label="Hold switch — build a call set for later"
           onClick={onToggle}
-          style={{ display: "flex", alignItems: "center", gap: 7, background: drafting ? "rgba(96,165,250,0.16)" : "transparent", border: `1px solid ${drafting ? C.blue : C.panelEdge}`, color: drafting ? C.blue : C.muted, borderRadius: 16, padding: "4px 6px 4px 10px", fontFamily: sans, fontSize: 11, fontWeight: 800, cursor: "pointer", flexShrink: 0 }}
+          style={{ display: "flex", alignItems: "center", gap: 7, background: drafting ? "rgba(96,165,250,0.16)" : "transparent", border: `1px solid ${drafting ? C.blue : C.panelEdge}`, color: drafting ? C.blue : C.muted, borderRadius: 16, padding: "3px 6px 3px 10px", fontFamily: sans, fontSize: 11, fontWeight: 800, cursor: "pointer", flexShrink: 0 }}
         >
           Hold
           <span aria-hidden="true" style={{ width: 26, height: 14, borderRadius: 7, background: drafting ? C.blue : C.panelEdge, position: "relative", flexShrink: 0 }}>
@@ -6963,7 +6972,7 @@ function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCan
         </button>
       </div>
       {news && (
-        <div data-hold-news role="status" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: C.ink, background: "rgba(96,165,250,0.07)", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "6px 8px 6px 11px", marginTop: 6 }}>
+        <div data-hold-news role="status" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: C.ink, borderTop: `1px dashed ${C.panelEdge}`, padding: "5px 7px 5px 11px" }}>
           <span style={{ flex: 1, minWidth: 0, lineHeight: 1.45 }}>
             {news.words} <span style={{ color: C.muted }}>· {nsClock(news.at)}</span>
           </span>
@@ -6972,24 +6981,24 @@ function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCan
           </button>
         </div>
       )}
-      {holds
-        .filter((h) => h.id !== editing)
-        .map((h) => (
-          <div key={h.id} data-held-set={h.id} style={{ background: "rgba(96,165,250,0.06)", border: `1px solid ${C.blue}`, borderRadius: 12, padding: isDesktop ? "9px 12px" : "8px 10px", marginTop: 6, display: "flex", flexDirection: isDesktop ? "row" : "column", alignItems: isDesktop ? "center" : "stretch", gap: isDesktop ? 10 : 6 }}>
+      {open &&
+        shown.map((h) => (
+          <div key={h.id} data-held-set={h.id} style={{ borderTop: `1px dashed ${C.panelEdge}`, padding: "6px 7px 6px 11px", display: "flex", flexDirection: isDesktop ? "row" : "column", alignItems: isDesktop ? "center" : "stretch", gap: isDesktop ? 10 : 5 }}>
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 700, color: C.blue }}>
-                ⏸ {(h.ids || []).length} {(h.ids || []).length === 1 ? "call" : "calls"} · {h.mode === "replace" ? "replace all" : "add to the run"}
+              <div style={{ fontSize: 12, fontWeight: 700, color: C.blue, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {(h.ids || []).length} {(h.ids || []).length === 1 ? "call" : "calls"} · {h.mode === "replace" ? "replace all" : "add to the run"}
                 {h.released ? <span style={{ color: C.muted, fontWeight: 600 }}> · {h.released} in already</span> : null}
+                <span style={{ color: C.ink, fontWeight: 400 }}> · </span>
+                <span data-held-who style={{ color: C.ink, fontWeight: 400 }}>
+                  {(() => {
+                    const names = holdNames(st, h.ids).map((p) => p.name);
+                    return `${names.slice(0, 3).join(", ")}${names.length > 3 ? ` +${names.length - 3} more` : ""}`;
+                  })()}
+                </span>
               </div>
-              <div data-held-when style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginTop: 1 }}>
+              <div data-held-when title={holdWhenWords(st, h)} style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                 {holdWhenWords(st, h).replace(/^./, (x) => x.toUpperCase())}
                 {h.now ? " — due: goes in when you pause or stop the run" : ""}
-              </div>
-              <div data-held-who style={{ fontSize: 11, color: C.ink, lineHeight: 1.45, marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {(() => {
-                  const names = holdNames(st, h.ids).map((p) => p.name);
-                  return `${names.slice(0, 4).join(", ")}${names.length > 4 ? ` +${names.length - 4} more` : ""}`;
-                })()}
               </div>
             </div>
             <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
@@ -7005,6 +7014,7 @@ function HeldSets({ st, holds, drafting, editing, onToggle, onEdit, onNow, onCan
             </div>
           </div>
         ))}
+      {children}
     </div>
   );
 }
@@ -7014,42 +7024,57 @@ const holdNames = (st, ids) =>
     const r = locateRecord(st, id);
     return { id, name: r?.kind === "contact" ? r.c.name || "Unnamed" : "(deleted)" };
   });
-/* the set being built while the Hold switch is on */
+/* the set being built while the Hold switch is on — three short rows inside
+   the On hold box: who, when they join and what then, and the preview */
 function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, isDesktop }) {
+  const [more, setMore] = useState(false);
   const at = draft.when === "at" ? localInputToIso(draft.at) : null;
   const preview = { ...draft, at, from: new Date().toISOString() };
   const atOk = draft.when !== "at" || !!at;
-  const seg = (on) => ({ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 11px", borderRadius: 16, border: `1px solid ${on ? C.blue : C.panelEdge}`, background: on ? "rgba(96,165,250,0.16)" : "transparent", color: on ? C.blue : C.muted, cursor: "pointer" });
-  const tag = { fontFamily: mono, fontSize: 9, letterSpacing: "0.16em", color: C.muted, minWidth: 40 };
+  const seg = (on) => ({ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "4px 9px", borderRadius: 14, border: `1px solid ${on ? C.blue : C.panelEdge}`, background: on ? "rgba(96,165,250,0.16)" : "transparent", color: on ? C.blue : C.muted, cursor: "pointer", whiteSpace: "nowrap" });
+  const tag = { fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted };
   const n = draft.ids.length;
+  const words = n
+    ? `${holdWhenWords(st, preview).replace(/^./, (x) => x.toUpperCase())}${draft.mode === "replace" ? " — if a run is going then, it waits until you pause or stop" : ""}`
+    : draft.when === "business"
+    ? "Tap + on anyone below to put them in it. Each joins as their own business hours open — 9am on a working day in their time zone, or the company's own hours."
+    : "Tap + on anyone below to put them in it. Everyone joins at the time you pick, on your clock.";
   return (
-    <div data-hold-draft style={{ background: "rgba(96,165,250,0.08)", border: `1px solid ${C.blue}`, borderRadius: 12, padding: isDesktop ? "11px 13px" : "10px 11px", marginBottom: 10 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ fontSize: 13, fontWeight: 800, color: C.blue }}>
-          ⏸ {draft.editing ? "Editing a held set" : "Next set, for later"} — {n} {n === 1 ? "person" : "people"}
-        </div>
-        <div style={{ fontSize: 11, color: C.muted }}>Tap + on anyone below to put them in it</div>
+    <div data-hold-draft style={{ borderTop: `1px dashed ${C.panelEdge}`, background: "rgba(96,165,250,0.05)", borderRadius: "0 0 10px 10px", padding: "7px 9px 8px 11px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 12, fontWeight: 800, color: C.blue, whiteSpace: "nowrap" }}>
+          {draft.editing ? "Editing a held set" : "Next set"} — {n} {n === 1 ? "person" : "people"}
+        </span>
+        {n > 0 && (
+          <span data-hold-names style={{ display: "contents" }}>
+            {holdNames(st, draft.ids.slice(0, isDesktop ? 8 : 4)).map((p, i) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setDraft({ ...draft, ids: draft.ids.filter((x) => x !== p.id) })}
+                title="Take out of the set"
+                style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 12, padding: "2px 7px", fontSize: 11, cursor: "pointer", fontFamily: sans, maxWidth: 170, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              >
+                <span style={{ color: C.blue, fontFamily: mono, fontWeight: 800 }}>H{i + 1}</span> {p.name} <span style={{ color: C.muted }}>×</span>
+              </button>
+            ))}
+            {n > (isDesktop ? 8 : 4) && <span style={{ fontSize: 11, color: C.muted }}>+{n - (isDesktop ? 8 : 4)} more</span>}
+          </span>
+        )}
+        <span style={{ display: "flex", gap: 6, marginLeft: "auto" }}>
+          <Btn ghost onClick={onCancel} style={{ padding: "4px 10px", fontSize: 11 }}>
+            Cancel
+          </Btn>
+          <Btn color={C.blue} onClick={onSave} disabled={!n || !atOk} style={{ padding: "4px 12px", fontSize: 11 }}>
+            {draft.editing ? "Save" : "⏸ Hold for later"}
+          </Btn>
+        </span>
       </div>
-      {n > 0 && (
-        <div data-hold-names style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 8 }}>
-          {holdNames(st, draft.ids.slice(0, 12)).map((p, i) => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => setDraft({ ...draft, ids: draft.ids.filter((x) => x !== p.id) })}
-              title="Take out of the set"
-              style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.ink, borderRadius: 12, padding: "3px 8px", fontSize: 11, cursor: "pointer", fontFamily: sans, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
-            >
-              <span style={{ color: C.blue, fontFamily: mono, fontWeight: 800 }}>H{i + 1}</span> {p.name} <span style={{ color: C.muted }}>×</span>
-            </button>
-          ))}
-          {n > 12 && <span style={{ fontSize: 11, color: C.muted, alignSelf: "center" }}>+{n - 12} more</span>}
-        </div>
-      )}
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 9 }}>
+      <div style={{ display: "flex", gap: "6px 12px", flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
+       <span style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
         <span style={tag}>JOINS</span>
         <button type="button" data-hold-when="business" onClick={() => setDraft({ ...draft, when: "business" })} style={seg(draft.when === "business")}>
-          🕘 At their business hours
+          🕘 {isDesktop ? "At their business hours" : "Their hours"}
         </button>
         <button type="button" data-hold-when="at" onClick={() => setDraft({ ...draft, when: "at" })} style={seg(draft.when === "at")}>
           ⌚ At a time
@@ -7061,11 +7086,11 @@ function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, isDesktop }) {
             aria-label="When the held set joins, on your clock"
             value={draft.at}
             onChange={(e) => setDraft({ ...draft, at: e.target.value })}
-            style={{ background: C.bg, border: `1px solid ${atOk ? C.panelEdge : C.red}`, color: C.ink, borderRadius: 8, padding: "5px 8px", fontFamily: sans, colorScheme: "dark", maxWidth: "100%", boxSizing: "border-box" }}
+            style={{ background: C.bg, border: `1px solid ${atOk ? C.panelEdge : C.red}`, color: C.ink, borderRadius: 8, padding: "3px 7px", fontFamily: sans, colorScheme: "dark", maxWidth: "100%", boxSizing: "border-box" }}
           />
         )}
-      </div>
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
+       </span>
+       <span style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
         <span style={tag}>THEN</span>
         <button type="button" data-hold-mode="add" onClick={() => setDraft({ ...draft, mode: "add" })} style={seg(draft.mode === "add")}>
           ＋ Add to the run
@@ -7073,22 +7098,20 @@ function HoldDraftBar({ st, draft, setDraft, onSave, onCancel, isDesktop }) {
         <button type="button" data-hold-mode="replace" onClick={() => setDraft({ ...draft, mode: "replace" })} style={seg(draft.mode === "replace")}>
           ⇄ Replace all
         </button>
+       </span>
       </div>
-      <div data-hold-preview style={{ fontSize: 11.5, color: n ? C.ink : C.muted, lineHeight: 1.5, marginTop: 9 }}>
-        {n
-          ? holdWhenWords(st, preview).replace(/^./, (x) => x.toUpperCase())
-          : draft.when === "business"
-          ? "Each person joins as their own business hours open — 9am on a working day in their time zone, or the company's own hours."
-          : "Everyone joins at the time you pick, on your clock."}
-        {n && draft.mode === "replace" ? " — if a run is going then, it waits until you pause or stop" : ""}
-      </div>
-      <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", marginTop: 10 }}>
-        <Btn ghost onClick={onCancel} style={{ padding: "6px 12px", fontSize: 12 }}>
-          Cancel
-        </Btn>
-        <Btn color={C.blue} onClick={onSave} disabled={!n || !atOk} style={{ padding: "6px 14px", fontSize: 12 }}>
-          {draft.editing ? "Save" : "⏸ Hold for later"}
-        </Btn>
+      {/* the preview: one line, all of it a tap away */}
+      <div
+        data-hold-preview
+        role="button"
+        tabIndex={0}
+        aria-expanded={more}
+        title={more ? "" : words}
+        onClick={() => setMore(!more)}
+        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setMore(!more))}
+        style={{ fontSize: 11, color: n ? C.ink : C.muted, lineHeight: 1.45, marginTop: 6, cursor: "pointer", ...(more ? {} : { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }) }}
+      >
+        {words}
       </div>
     </div>
   );
@@ -15783,7 +15806,6 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
               </div>
             )}
             {/* the next set, put aside for later */}
-            {holdDraft && <HoldDraftBar st={state} draft={holdDraft} setDraft={setHoldDraft} onSave={saveHoldDraft} onCancel={() => setHoldDraft(null)} isDesktop={isDesktop} />}
             <HeldSets
               st={state}
               holds={state.callHolds || []}
@@ -15796,7 +15818,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
               news={holdNews}
               onNews={() => setHoldNews(null)}
               isDesktop={isDesktop}
-            />
+            >
+              {holdDraft && <HoldDraftBar st={state} draft={holdDraft} setDraft={setHoldDraft} onSave={saveHoldDraft} onCancel={() => setHoldDraft(null)} isDesktop={isDesktop} />}
+            </HeldSets>
             {/* past runs: the last one on a line, the rest a tap away */}
             {!runSession && <PastRunsBar runs={state.callRuns} onOpen={() => setRunsOpen(true)} />}
 
