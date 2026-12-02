@@ -2900,9 +2900,9 @@ function activityWeek(days, t = today()) {
   recent.sort((a, b) => a - b);
   return { from: mon, workdays: Math.min(dow + 1, 6), active, total, usual: recent.length ? recent[Math.floor(recent.length / 2)] : 0 };
 }
-/* how dark a day is: against your own busy days (the quartiles of the days
-   you worked in the window shown) */
-function activityLevels(days, from, to) {
+/* where each shade starts, against your own busy days: the quartiles of the
+   days you worked in the window shown */
+function activityStarts(days, from, to) {
   const vals = [];
   for (let d = from, n = 0; d <= to && n < 800; d = addDays(d, 1), n++) {
     const v = days.get(d)?.total || 0;
@@ -2910,8 +2910,12 @@ function activityLevels(days, from, to) {
   }
   vals.sort((a, b) => a - b);
   const q = (p) => (vals.length ? vals[Math.min(vals.length - 1, Math.floor(p * vals.length))] : 1);
-  const cuts = [q(0.25), q(0.5), q(0.75)];
-  return (v) => (!v ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4);
+  return [1, q(0.25) + 1, q(0.5) + 1, q(0.75) + 1];
+}
+const levelFrom = (starts) => (v) => (!v ? 0 : v >= starts[3] ? 4 : v >= starts[2] ? 3 : v >= starts[1] ? 2 : 1);
+/* how dark a day is: against your busy days, or by the counts you set */
+function activityLevels(days, from, to, heat = null) {
+  return levelFrom(heat?.mode === "count" && heat.from ? heat.from : activityStarts(days, from, to));
 }
 /* a day's tally in words */
 const activityWords = (x) =>
@@ -6027,7 +6031,78 @@ const statusDonutColor = (s) => (s ? `hsl(${STATUS_DONUT_HUE[s]}, 65%, 58%)` : C
    A square a day — the darker, the more you did against your own busy
    days — the streak, this week, and any day's tally with a tap. Sundays are
    rest days: an empty one is drawn as rest, not as a miss. */
-const ACT_LEVEL = ["rgba(122,134,153,0.14)", "rgba(74,222,128,0.26)", "rgba(74,222,128,0.46)", "rgba(74,222,128,0.7)", "rgba(74,222,128,0.96)"];
+/* ---- the heat map's colours ----
+   Which colour the squares are, and how strong a day's square is for how
+   much you did. By default the shades go by your own busy days (the
+   quartiles of the days you worked in the window shown); "by how much I
+   did" pins them to counts you choose — 1+, 5+, 10+, 20+ a day — so a
+   20-dial day always looks the same. How strong each shade is, is yours to
+   set as well. Kept in settings, so every device draws the same map. */
+const ACT_NONE = "rgba(122,134,153,0.14)";
+const HEAT_COLORS = [
+  { key: "green", hex: "#4ade80", label: "Green" },
+  { key: "teal", hex: "#2dd4bf", label: "Teal" },
+  { key: "blue", hex: "#60a5fa", label: "Blue" },
+  { key: "violet", hex: "#a78bfa", label: "Violet" },
+  { key: "pink", hex: "#f472b6", label: "Pink" },
+  { key: "red", hex: "#f87171", label: "Red" },
+  { key: "orange", hex: "#fb923c", label: "Orange" },
+  { key: "amber", hex: "#f5b942", label: "Amber" },
+];
+const HEAT_DEFAULT = { color: "#4ade80", mode: "auto", from: null, strength: [26, 46, 70, 96] };
+const HEAT_SUGGESTED_FROM = [1, 5, 10, 20];
+const isHexColor = (v) => /^#[0-9a-f]{6}$/i.test(String(v || ""));
+/* where each of the four shades starts: 1, then three counts that go up */
+function heatStarts(v) {
+  if (!Array.isArray(v)) return null;
+  const out = [1];
+  for (let i = 1; i < 4; i++) {
+    const n = Math.round(Number(v[i]));
+    out.push(Math.max(out[i - 1] + 1, Math.min(9999, Number.isFinite(n) ? n : out[i - 1] + 1)));
+  }
+  return out;
+}
+/* the saved settings, made safe to draw from — anything off is the default */
+function normHeat(h) {
+  const x = h && typeof h === "object" && !Array.isArray(h) ? h : {};
+  const s = Array.isArray(x.strength) ? x.strength : [];
+  return {
+    color: isHexColor(x.color) ? String(x.color).toLowerCase() : HEAT_DEFAULT.color,
+    mode: x.mode === "count" && heatStarts(x.from) ? "count" : "auto",
+    from: heatStarts(x.from),
+    strength: HEAT_DEFAULT.strength.map((d, i) => {
+      const n = Math.round(Number(s[i]));
+      return Number.isFinite(n) ? Math.max(5, Math.min(100, n)) : d;
+    }),
+  };
+}
+/* what's kept: the color, the mode, the strengths — and your own starts once you've set them */
+const heatForSave = (h) => {
+  const x = normHeat(h);
+  return { color: x.color, mode: x.mode, strength: x.strength, ...(x.from ? { from: x.from } : {}) };
+};
+const hexRgba = (hex, a) => {
+  const n = parseInt(String(hex).slice(1), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${Math.round(a * 100) / 100})`;
+};
+/* a shade: 0 is a day with nothing in it */
+const heatFill = (heat, level) => (level > 0 ? hexRgba(heat.color, heat.strength[level - 1] / 100) : ACT_NONE);
+/* the hue of a colour, 0–360 — so today's ring can stand out against it */
+const hexHue = (hex) => {
+  const n = parseInt(String(hex).slice(1), 16);
+  const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => v / 255);
+  const mx = Math.max(r, g, b);
+  const d = mx - Math.min(r, g, b);
+  if (!d) return 0;
+  const h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return (h * 60 + 360) % 360;
+};
+/* the counts each shade covers, in words: "1–4", "5–9", "10–19", "20+" */
+const heatRangeWords = (starts) =>
+  starts.map((lo, i) => {
+    const hi = i < 3 ? starts[i + 1] - 1 : Infinity;
+    return hi < lo ? "" : hi === Infinity ? `${lo}+` : lo === hi ? `${lo}` : `${lo}–${hi}`;
+  });
 /* the app's day (its own time zone) of a moment */
 const localDayOf = (iso) => {
   const ms = new Date(iso).getTime();
@@ -6050,14 +6125,39 @@ const actFmt = (fmt, d) => {
   return v;
 };
 const actDayName = (d) => actFmt(ACT_DAY_FMT, d);
-function ActivityCard({ st, isDesktop }) {
+function ActivityCard({ st, isDesktop, onHeat }) {
   const days = useMemo(() => activityDays(st), [st?.accounts, st?.applications]);
   const t = today();
   const [pick, setPick] = useState(t);
+  /* 🎨 the colors being tried out — the map shows them as you go, and they're
+     saved when you're done (or leave the Dashboard with the panel open) */
+  const [draft, setDraft] = useState(null);
+  const saved = useMemo(() => normHeat(st?.settings?.activityHeat), [st?.settings?.activityHeat]);
+  const heat = draft || saved;
+  const pending = useRef({ draft: null, onHeat });
+  pending.current = { draft, onHeat };
+  useEffect(
+    () => () => {
+      const p = pending.current;
+      if (p.draft && p.onHeat) p.onHeat(p.draft);
+    },
+    []
+  );
+  const finishHeat = () => {
+    if (draft && onHeat && JSON.stringify(draft) !== JSON.stringify(saved)) onHeat(draft);
+    setDraft(null);
+  };
   const W = isDesktop ? 30 : 17;
   const dow = (new Date(`${t}T12:00:00`).getDay() + 6) % 7;
   const firstMon = addDays(addDays(t, -dow), -7 * (W - 1));
-  const level = useMemo(() => activityLevels(days, firstMon, t), [days, firstMon, t]);
+  const auto = useMemo(() => activityStarts(days, firstMon, t), [days, firstMon, t]);
+  const starts = heat.mode === "count" && heat.from ? heat.from : auto;
+  const startsKey = starts.join(",");
+  const level = useMemo(() => levelFrom(starts), [startsKey]);
+  const ranges = heatRangeWords(starts);
+  /* today's ring is amber — on an amber or orange map it turns blue */
+  const hue = hexHue(heat.color);
+  const todayRing = hue >= 15 && hue <= 65 ? C.blue : C.amber;
   const streak = useMemo(() => activityStreak(days, t), [days, t]);
   const week = useMemo(() => activityWeek(days, t), [days, t]);
   const cols = Array.from({ length: W }, (_, w) => addDays(firstMon, 7 * w));
@@ -6131,7 +6231,7 @@ function ActivityCard({ st, isDesktop }) {
             const x = days.get(d);
             const v = x?.total || 0;
             const sun = r === 6;
-            const ring = d === pick ? C.ink : d === t ? C.amber : sun && !v ? C.panelEdge : "none";
+            const ring = d === pick ? C.ink : d === t ? todayRing : sun && !v ? C.panelEdge : "none";
             return (
               <rect
                 key={d}
@@ -6145,7 +6245,7 @@ function ActivityCard({ st, isDesktop }) {
                 width={CELL}
                 height={CELL}
                 rx={2}
-                fill={sun && !v ? "transparent" : ACT_LEVEL[level(v)]}
+                fill={sun && !v ? "transparent" : heatFill(heat, level(v))}
                 stroke={ring}
                 strokeWidth={d === pick || d === t ? 1.2 : 0.8}
                 strokeDasharray={sun && !v && ring === C.panelEdge ? "2 1.5" : undefined}
@@ -6169,16 +6269,139 @@ function ActivityCard({ st, isDesktop }) {
           <strong>{pick === t ? "Today" : actDayName(pick)}</strong>
           <span style={{ color: C.muted }}> — {sel?.total ? `${sel.total}: ${activityWords(sel)}` : isSunday(pick) ? "rest day" : "nothing logged"}</span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 3, fontSize: 10, color: C.muted, flexShrink: 0 }}>
+        <button
+          type="button"
+          data-heat-open
+          aria-expanded={!!draft}
+          onClick={() => (draft ? finishHeat() : setDraft(saved))}
+          title="Change the color, and how strong a day's square is for how much you did"
+          style={{ display: "flex", alignItems: "center", gap: 3, fontFamily: sans, fontSize: 10, color: C.muted, background: draft ? "rgba(122,134,153,0.12)" : "transparent", border: `1px solid ${draft ? C.muted : C.panelEdge}`, borderRadius: 8, padding: "3px 7px", cursor: "pointer", flexShrink: 0 }}
+        >
+          <span aria-hidden="true" style={{ marginRight: 2 }}>
+            🎨
+          </span>
           Less
-          {ACT_LEVEL.map((bg, i) => (
-            <span key={i} style={{ width: 10, height: 10, borderRadius: 2, background: bg }} />
+          {[0, 1, 2, 3, 4].map((i) => (
+            <span key={i} data-heat-legend={i} title={i ? `${ranges[i - 1] || "none"} a day` : "nothing logged"} style={{ width: 10, height: 10, borderRadius: 2, background: heatFill(heat, i) }} />
           ))}
           More
-        </div>
+        </button>
       </div>
+      {draft && <HeatPanel heat={draft} auto={auto} onChange={setDraft} onDone={finishHeat} onCancel={() => setDraft(null)} />}
       <div data-act-nudge style={{ fontSize: 12, color: now || rest ? C.muted : C.amber, lineHeight: 1.5, marginTop: 8, paddingTop: 8, borderTop: `1px solid ${C.panelEdge}` }}>
         {nudge}
+      </div>
+    </div>
+  );
+}
+/* 🎨 the heat map's color and shades: a color, whether the shades go by
+   your busy days or by counts you set, and how strong each one is */
+const HEAT_HEAD = { fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted, margin: "12px 0 7px" };
+function HeatNum({ value, min, onSet, label }) {
+  /* what you're typing, while you type it — otherwise the number itself */
+  const [txt, setTxt] = useState(null);
+  const commit = () => {
+    if (txt === null) return;
+    const n = Math.round(Number(txt));
+    if (txt !== "" && Number.isFinite(n)) onSet(Math.max(min, Math.min(9999, n)));
+    setTxt(null);
+  };
+  const btn = (off) => ({ width: 28, height: 30, background: "transparent", border: "none", color: off ? C.panelEdge : C.ink, fontFamily: mono, fontSize: 15, cursor: off ? "default" : "pointer", padding: 0, flexShrink: 0 });
+  return (
+    <span style={{ display: "inline-flex", alignItems: "center", border: `1px solid ${C.panelEdge}`, borderRadius: 8, overflow: "hidden", flexShrink: 0 }}>
+      <button type="button" aria-label={`${label}: one less`} disabled={value <= min} onClick={() => onSet(value - 1)} style={btn(value <= min)}>
+        −
+      </button>
+      <input
+        inputMode="numeric"
+        aria-label={label}
+        value={txt ?? String(value)}
+        onFocus={() => setTxt(String(value))}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") e.currentTarget.blur();
+        }}
+        onChange={(e) => setTxt(e.target.value.replace(/[^0-9]/g, "").slice(0, 4))}
+        style={{ width: 46, height: 30, boxSizing: "border-box", textAlign: "center", fontFamily: mono, color: C.ink, background: "transparent", border: "none", borderLeft: `1px solid ${C.panelEdge}`, borderRight: `1px solid ${C.panelEdge}`, outline: "none", padding: 0 }}
+      />
+      <button type="button" aria-label={`${label}: one more`} disabled={value >= 9999} onClick={() => onSet(value + 1)} style={btn(value >= 9999)}>
+        +
+      </button>
+    </span>
+  );
+}
+function HeatPanel({ heat, auto, onChange, onDone, onCancel }) {
+  const counted = heat.mode === "count" && heat.from;
+  const starts = counted ? heat.from : auto;
+  const ranges = heatRangeWords(starts);
+  const set = (patch) => onChange({ ...heat, ...patch });
+  /* a start moved: the shades after it move up with it, so they always climb */
+  const setStart = (i, n) => {
+    const next = [...starts];
+    next[i] = n;
+    set({ mode: "count", from: heatStarts(next) });
+  };
+  const preset = HEAT_COLORS.find((c) => c.hex === heat.color);
+  const ring = (on) => ({ width: 26, height: 26, borderRadius: 999, border: `2px solid ${on ? C.ink : "transparent"}`, boxShadow: on ? `inset 0 0 0 2px ${C.bg}` : "none", cursor: "pointer", padding: 0, flexShrink: 0 });
+  const seg = (on) => ({ flex: "1 1 0", minWidth: 0, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "8px 8px", border: "none", background: on ? "rgba(122,134,153,0.18)" : "transparent", color: on ? C.ink : C.muted, cursor: "pointer" });
+  return (
+    <div data-heat-panel={heat.mode} style={{ marginTop: 10, padding: "4px 12px 12px", border: `1px solid ${C.panelEdge}`, borderRadius: 12, background: C.bg }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8 }}>
+        <div style={HEAT_HEAD}>🎨 HEAT MAP COLOR</div>
+        <button type="button" data-heat-reset onClick={() => onChange({ ...HEAT_DEFAULT, strength: [...HEAT_DEFAULT.strength] })} style={{ background: "none", border: "none", padding: 0, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.blue, cursor: "pointer" }}>
+          RESET
+        </button>
+      </div>
+      <div data-heat-colors role="group" aria-label="Heat map color" style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+        {HEAT_COLORS.map((c) => (
+          <button key={c.key} type="button" data-heat-color={c.key} aria-label={c.label} aria-pressed={heat.color === c.hex} title={c.label} onClick={() => set({ color: c.hex })} style={{ ...ring(heat.color === c.hex), background: c.hex }} />
+        ))}
+        <label title="Any color" style={{ ...ring(!preset), position: "relative", display: "inline-block", background: preset ? "conic-gradient(#f87171, #f5b942, #4ade80, #2dd4bf, #60a5fa, #a78bfa, #f472b6, #f87171)" : heat.color }}>
+          <input type="color" data-heat-custom aria-label="Pick any color" value={heat.color} onChange={(e) => isHexColor(e.target.value) && set({ color: e.target.value.toLowerCase() })} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", opacity: 0, border: "none", padding: 0, cursor: "pointer" }} />
+        </label>
+      </div>
+      <div style={HEAT_HEAD}>HOW STRONG EACH DAY IS</div>
+      <div role="group" aria-label="How the shades are set" style={{ display: "flex", border: `1px solid ${C.panelEdge}`, borderRadius: 9, overflow: "hidden" }}>
+        <button type="button" data-heat-mode="auto" aria-pressed={!counted} onClick={() => set({ mode: "auto" })} style={seg(!counted)}>
+          Against my busy days
+        </button>
+        <button type="button" data-heat-mode="count" aria-pressed={!!counted} onClick={() => set({ mode: "count", from: heat.from || heatStarts(auto) })} style={{ ...seg(!!counted), borderLeft: `1px solid ${C.panelEdge}` }}>
+          By how much I did
+        </button>
+      </div>
+      <div data-heat-how style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, margin: "7px 0 2px" }}>
+        {counted ? "Every call, email, LinkedIn touch and application you log counts as one. Set where each shade starts, and how strong it is." : `Worked out from the days you worked on this map — right now ${ranges.filter(Boolean).join(" · ")} a day. Change a number to set your own.`}
+      </div>
+      {[0, 1, 2, 3].map((i) => (
+        <div key={i} data-heat-level={i + 1} style={{ display: "flex", alignItems: "center", gap: "6px 12px", flexWrap: "wrap", padding: "8px 0", borderTop: i ? `1px dashed ${C.panelEdge}` : "none" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 170px", minWidth: 0, fontSize: 12, color: C.ink }}>
+            <span aria-hidden="true" style={{ width: 18, height: 18, borderRadius: 4, background: heatFill(heat, i + 1), flexShrink: 0 }} />
+            {i === 0 ? (
+              <span style={{ lineHeight: "30px" }}>From 1 a day</span>
+            ) : (
+              <>
+                <span>From</span>
+                <HeatNum value={starts[i]} min={starts[i - 1] + 1} onSet={(n) => setStart(i, n)} label={`Shade ${i + 1} starts at`} />
+                <span>a day</span>
+              </>
+            )}
+            <span data-heat-range style={{ color: C.muted, fontSize: 11, whiteSpace: "nowrap" }}>
+              · {ranges[i] || "none"}
+            </span>
+          </div>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 150px", minWidth: 0 }}>
+            <input type="range" data-heat-strength={i + 1} aria-label={`Shade ${i + 1} strength`} min={5} max={100} step={1} value={heat.strength[i]} onChange={(e) => set({ strength: heat.strength.map((v, k) => (k === i ? Math.max(5, Math.min(100, Math.round(+e.target.value))) : v)) })} style={{ flex: 1, minWidth: 0, accentColor: heat.color, margin: 0 }} />
+            <span style={{ fontFamily: mono, fontSize: 11, color: C.muted, width: 34, textAlign: "right", flexShrink: 0 }}>{heat.strength[i]}%</span>
+          </label>
+        </div>
+      ))}
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button type="button" data-heat-done onClick={onDone} style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", padding: "7px 16px", borderRadius: 10, border: "none", background: C.amber, color: "#141a12", cursor: "pointer" }}>
+          Done
+        </button>
+        <button type="button" data-heat-cancel onClick={onCancel} style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 10, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "7px 14px", cursor: "pointer" }}>
+          Cancel
+        </button>
       </div>
     </div>
   );
@@ -7337,6 +7560,8 @@ export default function FlightDeck() {
     setTimeout(() => flash(`🔁 ${n} leads put back on a cadence — spread 40 a day`), 50);
   };
   const setCadenceSetting = (patch) => mutate((st) => ({ ...st, settings: { ...(st.settings || {}), ...patch } }), "Cadence settings saved");
+  /* 🎨 the heat map's color and shades, from the Activity card */
+  const saveHeat = (h) => mutate((st) => ({ ...st, settings: { ...(st.settings || {}), activityHeat: heatForSave(h) } }), "🎨 Heat map colors saved");
 
   /* Writes a call straight to state. The account modal has its own copy that
      works on unsaved form data; this is for the call queue and contact card,
@@ -10762,7 +10987,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       </div>
       {!liteDash && (
         <div style={{ minWidth: 0, flex: "1 1 0" }}>
-          <DashPart at={DASH_AT.activity} name="Activity" resetKey={state} skel={<SkelCard part="activity" h={250} lines={5} />} render={() => <ActivityCard st={state} isDesktop={isDesktop} />} />
+          <DashPart at={DASH_AT.activity} name="Activity" resetKey={state} skel={<SkelCard part="activity" h={250} lines={5} />} render={() => <ActivityCard st={state} isDesktop={isDesktop} onHeat={saveHeat} />} />
         </div>
       )}
       </div>
