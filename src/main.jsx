@@ -7484,6 +7484,17 @@ export default function FlightDeck() {
   /* the sales-process editor, opened from the Dashboard's client projection */
   const [processEditor, setProcessEditor] = useState(false);
   const [callQueueContact, setCallQueueContact] = useState(null); /* { contact, accountId, company } */
+  /* 🎯 a redraw when the run's focus ends, and again when the fade is done;
+     and, per run, whether the whole run was called inside the ten minutes and
+     who glows through the fade */
+  const [, setFocusTick] = useState(0);
+  const focusMem = useRef({ seen: null, done: null, ease: null });
+  useEffect(() => {
+    const ms = focusNextMs(state.callRunSession);
+    if (ms == null) return undefined;
+    const t = setTimeout(() => setFocusTick((x) => x + 1), ms + 60);
+    return () => clearTimeout(t);
+  });
   const [standaloneHistory, setStandaloneHistory] = useState(null); /* opened outside the account modal */
 
   /* ---- keep the pipeline in step ----
@@ -15532,11 +15543,36 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       flash(`⬇ ${chosen.length} ${chosen.length === 1 ? "contact" : "contacts"} exported`);
     };
 
+    /* 🎯 the first ten minutes: the next five, and nothing else */
+    const mem = focusMem.current;
+    let focus = runSession && mem.done === runSession.id ? { phase: "off" } : runFocus(runSession);
+    const five = focus.phase === "focus" ? focusFive(run, runSession) : [];
+    /* called everyone in the run inside the ten minutes (Log takes each one
+       out of it): the focus is over — adding more shouldn't bring it back and
+       hide the queue you're adding from */
+    if (focus.phase === "focus") {
+      if (five.length) mem.seen = runSession.id;
+      else if (mem.seen === runSession.id) {
+        mem.done = runSession.id;
+        focus = { phase: "off" };
+      }
+    }
+    const focusing = focus.phase === "focus" && five.length > 0;
+    const easing = focus.phase === "easing";
+    /* who glows through the fade is fixed as it starts — calling one of them
+       mid-fade shouldn't make their card jump */
+    if (easing) {
+      if (mem.ease?.run !== runSession.id) mem.ease = { run: runSession.id, ids: new Set(focusFive(run, runSession).map((r) => r.contact.id)) };
+    } else mem.ease = null;
+    const glowIds = focusing ? new Set(five.map((r) => r.contact.id)) : easing ? mem.ease.ids : null;
+    const fxOf = (r) => (!glowIds ? "" : glowIds.has(r.contact.id) ? "glow" : "fade");
+
     /* one row, used by both lists */
-    const callRow = (r, i) => (
-      <div key={r.contact.id} data-call-row={r.contact.id}>
+    const callRow = (r, i, fx = "") => (
+      <FocusFade key={r.contact.id} data-call-row={r.contact.id} data-focus={fx || undefined} fade={fx === "fade"} open session={runSession} style={fx === "glow" && focusing ? FOCUS_ENTER : undefined}>
       <div
         style={{
+          position: fx === "glow" ? "relative" : undefined,
           background: C.panel,
           /* Due beats never-called for the border: "you said you'd call today"
              outranks "you've not called yet". Picked rows keep the amber run
@@ -15554,7 +15590,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           alignItems: "center",
         }}
       >
-        {csvMode && (
+        {fx === "glow" && <FocusGlow fading={easing} session={runSession} />}
+        {csvMode && !focusing && (
           <button
             onClick={() => r.dialable && toggleCsvPick(r.contact.id)}
             disabled={!r.dialable}
@@ -15698,7 +15735,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           </Btn>
         </div>
       </div>
-      </div>
+      </FocusFade>
     );
     const seg = (
       <div data-calls-views style={{ display: "flex", gap: 4, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: 3, marginBottom: 12 }}>
@@ -15717,10 +15754,14 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         ))}
       </div>
     );
-    if (callsView === "plan") return <>{seg}{renderCallPlan()}</>;
-    if (callsView === "score") return <>{seg}{renderScoreboard()}</>;
+    /* while focusing, just the queue view — the run is the whole page */
+    if (!focusing && callsView === "plan") return <>{seg}{renderCallPlan()}</>;
+    if (!focusing && callsView === "score") return <>{seg}{renderScoreboard()}</>;
     return (
       <>
+        <FocusFade fade={easing} open session={runSession}>
+        {!focusing && (
+        <>
         {seg}
         <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 12 }}>
           Everyone with a phone number — today&apos;s due calls first, then never called, then longest since the last attempt. Closed and DNC leads are left out of plans.
@@ -15752,6 +15793,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             </div>
           </div>
         )}
+        </>
+        )}
+        </FocusFade>
         {callQueue.length === 0 ? (
           <div style={{ color: C.muted, fontSize: 13, padding: "20px 4px", textAlign: "center", lineHeight: 1.6 }}>
             No contacts have a phone number yet. Add one on a contact and they&apos;ll appear here.
@@ -15796,6 +15840,16 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                   ) : isDesktop ? (
                     <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginTop: 1 }}>Work down from the top. Numbers are the order you picked. Start the run to get a summary at the end.</div>
                   ) : null}
+                  {focusing && (
+                    <div data-run-focus="focus" style={{ fontSize: 11, color: C.amber, lineHeight: 1.45, marginTop: 2 }}>
+                      🎯 Focus — just the next {five.length} · everyone else is back in {Math.max(1, Math.ceil(focus.leftMs / 60000))} min{runSession.status === "paused" ? " of calling" : ""}
+                    </div>
+                  )}
+                  {easing && (
+                    <div data-run-focus="easing" style={{ fontSize: 11, color: C.amber, lineHeight: 1.45, marginTop: 2 }}>
+                      🎯 Ten minutes in — everyone's coming back
+                    </div>
+                  )}
                   {runSession?.status === "running" && holdsDue(state, clockNow.getTime()).some((d) => d.replace) && (
                     <div data-hold-waiting style={{ fontSize: 11, color: C.blue, lineHeight: 1.45, marginTop: 2, fontWeight: 700 }}>
                       ⏳ A held set is due — it replaces this run when you pause or stop
@@ -15863,6 +15917,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 </div>
               </div>
             )}
+            <FocusFade fade={easing} open session={runSession}>
+            {!focusing && (
+            <>
             {/* the next set, put aside for later */}
             {/* past runs and calls on hold, side by side — each a line, the rest in a popup */}
             <div data-calls-bars style={{ display: "flex", gap: 8, marginBottom: 10, alignItems: "stretch" }}>
@@ -15945,6 +16002,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 {unreachable > 0 && <div style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>Contacts without a usable number can&apos;t be ticked.</div>}
               </div>
             )}
+            </>
+            )}
+            </FocusFade>
 
             {/* Run and remainder are rendered as SEPARATE lists with the search
                 box between them. It used to sit inside a single map at the
@@ -15952,8 +16012,14 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 rendered nothing so the box vanished, and every keystroke
                 changed the key of the element holding it, so React remounted
                 the input and focus was lost after each character. */}
-            {run.map((r, i) => callRow(r, i))}
+            {/* its own layer, so the five's glow sits behind every card */}
+            <div data-run-list style={{ isolation: "isolate" }}>
+              {run.map((r, i) => (!focusing || glowIds.has(r.contact.id) ? callRow(r, i, fxOf(r)) : null))}
+            </div>
 
+            <FocusFade fade={easing} session={runSession}>
+            {!focusing && (
+            <>
             <div style={{ margin: "16px 0 8px" }}>
               {picked > 0 && <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.14em", color: C.muted, marginBottom: 6 }}>REST OF QUEUE</div>}
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -16064,6 +16130,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 Nobody in the queue matches &ldquo;{callSearch}&rdquo;. Only contacts with a phone number appear here.
               </div>
             )}
+            </>
+            )}
+            </FocusFade>
           </>
         )}
       </>
@@ -16172,6 +16241,12 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         .fd-cols > * { break-inside: avoid; -webkit-column-break-inside: avoid; page-break-inside: avoid; }
         * { scrollbar-width: none; -ms-overflow-style: none; }
         input, textarea, select { font-size: 16px !important; max-width: 100%; box-sizing: border-box; }
+        @keyframes fdFocusPulse { 0%, 100% { opacity: 0.22; } 50% { opacity: 1; } }
+        @keyframes fdFocusEnter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+        @keyframes fdFocusIn { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes fdFocusOut { from { opacity: 1; } to { opacity: 0; } }
+        @keyframes fdFocusOpen { from { grid-template-rows: 0fr; } to { grid-template-rows: 1fr; } }
+        @media (prefers-reduced-motion: reduce) { [data-focus-glow] > span { animation: none !important; opacity: 0.7; } [data-focus="glow"] { animation: none !important; } [data-focus-open] { grid-template-rows: 1fr !important; } }
         input[type="date"] { width: auto; }
         input[type="date"]::-webkit-calendar-picker-indicator { padding: 3px; margin-left: 4px; }
         input[type="date"]::-webkit-datetime-edit { padding: 0; }
@@ -22177,6 +22252,78 @@ const sessionActiveMs = (s, now = Date.now()) => {
   const pausedNow = s.status === "paused" && s.pausedAt ? end - new Date(s.pausedAt).getTime() : 0;
   return Math.max(0, end - new Date(s.startedAt).getTime() - (s.pausedMs || 0) - pausedNow);
 };
+/* ---- 🎯 the first ten minutes of a run ----
+   Pressing play narrows the Calls page to the next five people still to
+   call in the run, each with a soft pulsing glow — the rest of the run and
+   the queue below are out of sight. Call one and the next slides in. Ten
+   minutes of calling in (pauses don't count; once per run, so Resume
+   carries on where it was), the glow fades and everything else fades back
+   in over a minute. */
+const FOCUS_MS = 10 * 60 * 1000;
+const FOCUS_EASE_MS = 60 * 1000;
+const FOCUS_N = 5;
+function runFocus(s, now = Date.now()) {
+  if (!s?.startedAt || s.status === "ended" || s.endedAt) return { phase: "off" };
+  const a = sessionActiveMs(s, now);
+  if (a < FOCUS_MS) return { phase: "focus", leftMs: FOCUS_MS - a, activeMs: a };
+  if (a < FOCUS_MS + FOCUS_EASE_MS) return { phase: "easing", intoMs: a - FOCUS_MS, activeMs: a };
+  return { phase: "off", activeMs: a };
+}
+/* someone called since the run started drops out of the five */
+const calledInRun = (c, s) => !!s?.startedAt && (c?.touchpoints || []).some((t) => isOutboundCall(t) && t.at && t.at >= s.startedAt);
+/* the next five you can actually ring — no number, no slot */
+const focusFive = (run, s) => run.filter((r) => r.dialable !== false && !calledInRun(r.contact, s)).slice(0, FOCUS_N);
+/* when the focus next changes: its end, then the end of the fade */
+const focusNextMs = (s, now = Date.now()) => {
+  const f = runFocus(s, now);
+  if (s?.status !== "running") return null;
+  return f.phase === "focus" ? f.leftMs : f.phase === "easing" ? FOCUS_EASE_MS - f.intoMs : null;
+};
+const FOCUS_PULSE_MS = 2800;
+/* A CSS animation's clock starts when it's first applied, so each piece that
+   fades back in fixes where in the minute it starts, once, the first time
+   it's drawn fading — moving that on a later redraw would make it jump. */
+function useFadeFrom(on, session) {
+  const at = useRef(null);
+  if (!on) at.current = null;
+  else if (at.current == null) {
+    const f = runFocus(session);
+    at.current = f.phase === "easing" ? f.intoMs : 0;
+  }
+  return at.current;
+}
+/* paused with the run, so the minute is a minute of calling too */
+const fadeAnimation = (name, fromMs, session) => ({
+  animation: `${name} ${FOCUS_EASE_MS / 1000}s linear ${-(fromMs / 1000)}s both`,
+  animationPlayState: session?.status === "paused" ? "paused" : "running",
+});
+/* a block of the Calls page that comes back over the minute after the focus —
+   and, where it reappears above or between the five (open), first opens out
+   over a second and a half, so the cards you're on slide down to make room
+   instead of jumping */
+const FOCUS_OPEN_MS = 1500;
+function FocusFade({ fade, open = false, session, style, children, ...rest }) {
+  const from = useFadeFrom(fade, session);
+  const anim = fade ? fadeAnimation("fdFocusIn", from, session) : null;
+  if (anim && open) anim.animation = `fdFocusOpen ${FOCUS_OPEN_MS / 1000}s ease-in-out ${-(from / 1000)}s both, ${anim.animation}`;
+  return (
+    <div {...rest} data-focus-open={anim && open ? "" : undefined} style={anim ? { ...style, ...(open ? { display: "grid" } : null), ...anim } : style}>
+      {open ? <div style={anim ? { minHeight: 0, overflow: "hidden" } : undefined}>{children}</div> : children}
+    </div>
+  );
+}
+/* the soft pulse round each of the five — behind the card, and in step with
+   the others whenever this one arrived */
+function FocusGlow({ fading, session }) {
+  const from = useFadeFrom(fading, session);
+  const [beat] = useState(() => -((Date.now() % FOCUS_PULSE_MS) / 1000));
+  return (
+    <span data-focus-glow aria-hidden="true" style={{ position: "absolute", inset: -1, borderRadius: 10, pointerEvents: "none", zIndex: -1, ...(fading ? fadeAnimation("fdFocusOut", from, session) : null) }}>
+      <span style={{ position: "absolute", inset: 0, borderRadius: 10, boxShadow: "0 0 0 1px rgba(245,185,66,0.55), 0 0 20px 3px rgba(245,185,66,0.38)", animation: `fdFocusPulse ${FOCUS_PULSE_MS / 1000}s ease-in-out ${beat}s infinite` }} />
+    </span>
+  );
+}
+const FOCUS_ENTER = { animation: "fdFocusEnter 0.45s ease-out" };
 const fmtDuration = (ms) => {
   const m = Math.round(ms / 60000);
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
