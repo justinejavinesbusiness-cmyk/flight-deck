@@ -468,7 +468,10 @@ function EarlierTouchesModal({ who, count, onClose, children }) {
   return (
     <div
       data-tp-earlier
-      onClick={onClose}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
       onTouchStart={(e) => e.stopPropagation()}
       onTouchEnd={(e) => e.stopPropagation()}
       style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 64, padding: 16 }}
@@ -20816,6 +20819,115 @@ const NEXT_STEP_OPTIONS = [
   ["nurture:90", "🌱 Nurture — 90 days"],
   ["close", "✕ Nothing — close the lead"],
 ];
+/* the app's desktop line (1024px), for a component that needs it on its own */
+function useDesktopWidth() {
+  const q = "(min-width: 1024px)";
+  const [on, setOn] = useState(() => typeof window !== "undefined" && !!window.matchMedia && window.matchMedia(q).matches);
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return undefined;
+    const mq = window.matchMedia(q);
+    const fn = (e) => setOn(e.matches);
+    mq.addEventListener ? mq.addEventListener("change", fn) : mq.addListener(fn);
+    return () => (mq.removeEventListener ? mq.removeEventListener("change", fn) : mq.removeListener(fn));
+  }, []);
+  return on;
+}
+/* two lines, then … */
+const CLAMP2 = { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" };
+/* a contact's phone logs, newest first — by day, then the time it was logged */
+const callLogsNewest = (contact) =>
+  (Array.isArray(contact?.touchpoints) ? contact.touchpoints : [])
+    .map((t, i) => [t, i])
+    .filter(([t]) => t && t.channel === "Phone call")
+    .sort(([a, i], [b, j]) => String(b.date || "").localeCompare(String(a.date || "")) || String(b.at || "").localeCompare(String(a.at || "")) || j - i)
+    .map(([t]) => t);
+/* ---- every phone log, in a popup over the call card ----
+   See more on the call card opens it. Closing it — ×, Back, a tap outside it,
+   Escape — closes just this, back to the call you're logging. */
+function CallLogsModal({ contact, company, calls, onClose }) {
+  const box = useRef(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    box.current?.focus({ preventScroll: true });
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      close.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  const stop = (e) => e.stopPropagation();
+  const n = calls.length;
+  return (
+    <div
+      data-call-logs={n}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
+      onTouchStart={stop}
+      onTouchEnd={stop}
+      style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.6)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 66, padding: 16 }}
+    >
+      <div
+        ref={box}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Phone logs${contact?.name ? ` — ${contact.name}` : ""}`}
+        tabIndex={-1}
+        onClick={stop}
+        style={{ width: "100%", maxWidth: 440, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box", maxHeight: "82vh", overflowY: "auto", outline: "none" }}
+      >
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontFamily: sans, fontSize: 16, fontWeight: 800, color: C.ink }}>☎ Phone logs</div>
+            <div style={{ fontSize: 12, color: C.muted, marginTop: 2 }}>
+              {[contact?.name || "Unnamed contact", company].filter(Boolean).join(" · ")} · {n} call{n === 1 ? "" : "s"}, newest first
+            </div>
+          </div>
+          <button type="button" data-call-logs-x aria-label="Close phone logs" onClick={onClose} style={{ background: "none", border: "none", color: C.muted, fontSize: 22, lineHeight: 1, cursor: "pointer", padding: "0 2px", flexShrink: 0 }}>
+            ×
+          </button>
+        </div>
+        <div style={{ marginTop: 12 }}>
+          {calls.map((t, i) => {
+            const note = String(t.note || "");
+            const cut = note.indexOf(" — ");
+            const head = cut === -1 ? note || "Call" : note.slice(0, cut);
+            const said = cut === -1 ? "" : note.slice(cut + 3);
+            const memo = tpMemo(t);
+            const back = t.direction === "in";
+            return (
+              <div key={t.id || i} data-call-log={t.id} style={{ padding: "9px 0", borderTop: i ? `1px solid ${C.panelEdge}` : "none" }}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+                  <span style={{ fontFamily: mono, fontSize: 11, color: C.muted, flexShrink: 0 }}>{isIsoDay(t.date) ? pcDay(t.date) : t.date || "—"}</span>
+                  <span style={{ fontSize: 12.5, fontWeight: 700, color: callConnected(t) ? C.ink : C.muted }}>
+                    {back ? "↩ " : ""}
+                    {head}
+                  </span>
+                </div>
+                {said && <div style={{ fontSize: 12.5, color: C.ink, lineHeight: 1.5, marginTop: 3, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{said}</div>}
+                {memo && (
+                  <div style={{ display: "flex", gap: 6, alignItems: "flex-start", fontSize: 12, color: C.ink, lineHeight: 1.5, marginTop: 4 }}>
+                    <span style={{ paddingTop: 2, flexShrink: 0 }}>
+                      <TpNoteIcon on size={11} />
+                    </span>
+                    <span style={{ minWidth: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{memo}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <Btn ghost onClick={onClose} style={{ width: "100%", marginTop: 10 }}>
+          ← Back to Log a call
+        </Btn>
+      </div>
+    </div>
+  );
+}
 function ColdCallModal({ contact, company, account = null, onClose, onSave, closes = CALL_CLOSES }) {
   const [outcome, setOutcome] = useState("");
   /* "they called me back": a missed call of yours is what it usually answers */
@@ -20848,14 +20960,27 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
      rather than its index in the combined array */
   const phonePos = nextUnticked === -1 ? -1 : fus.slice(0, nextUnticked + 1).filter((x) => trackOf(x) === "Phone call").length;
   const toneCol = (t) => (t === "green" ? C.green : t === "red" ? C.red : t === "blue" ? C.blue : t === "amber" ? C.amber : C.muted);
-  const past = (contact.touchpoints || []).filter((t) => t.channel === "Phone call");
+  /* every phone log, newest first. On a phone the card shows the latest two
+     (a line or two each) and See more opens the lot in a popup of its own;
+     a desktop has the room for three. */
+  const past = callLogsNewest(contact);
+  const desktop = useDesktopWidth();
+  const shownN = desktop ? 3 : 2;
+  const moreAt = desktop ? 4 : 2;
+  const [logsOpen, setLogsOpen] = useState(false);
   return (
     <div
-      onClick={onClose}
+      data-call-card
+      onClick={(e) => {
+        /* outside the card closes the card — not whatever it was opened over */
+        e.stopPropagation();
+        onClose();
+      }}
       onTouchStart={(e) => e.stopPropagation()}
       onTouchEnd={(e) => e.stopPropagation()}
       style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 60, padding: 16 }}
     >
+      {logsOpen && <CallLogsModal contact={contact} company={company} calls={past} onClose={() => setLogsOpen(false)} />}
       <div
         onClick={(e) => e.stopPropagation()}
         style={{ width: "100%", maxWidth: 440, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box", maxHeight: "86vh", overflowY: "auto" }}
@@ -20882,23 +21007,35 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
           </div>
         )}
         {past.length > 0 && (
-          <div style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 10px", marginBottom: 12 }}>
+          <div data-past-calls={past.length} style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 10px", marginBottom: 12 }}>
             <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 4 }}>
               {past.length} PREVIOUS CALL{past.length === 1 ? "" : "S"}
             </div>
-            {past.slice(-3).reverse().map((t) => (
-              <div key={t.id} style={{ fontSize: 11, color: C.muted, lineHeight: 1.5 }}>
-                {t.date} — {t.note || "call"}
+            {past.slice(0, shownN).map((t) => (
+              <div key={t.id} data-past-call={t.id} style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 2 }}>
+                <div style={desktop ? undefined : CLAMP2}>
+                  {t.date} — {t.note || "call"}
+                </div>
                 {tpMemo(t) && (
                   <div style={{ display: "flex", gap: 5, alignItems: "flex-start", color: C.ink }}>
-                    <span style={{ paddingTop: 2 }}>
+                    <span style={{ paddingTop: 2, flexShrink: 0 }}>
                       <TpNoteIcon on size={10} />
                     </span>
-                    <span>{tpMemo(t)}</span>
+                    <span style={{ minWidth: 0, ...(desktop ? null : CLAMP2) }}>{tpMemo(t)}</span>
                   </div>
                 )}
               </div>
             ))}
+            {past.length >= moreAt && (
+              <button
+                type="button"
+                data-past-more
+                onClick={() => setLogsOpen(true)}
+                style={{ display: "block", width: "100%", marginTop: 6, background: "transparent", border: `1px solid ${C.panelEdge}`, borderRadius: 8, color: C.blue, fontSize: 12, fontWeight: 700, padding: "8px 10px", cursor: "pointer", textAlign: "center" }}
+              >
+                See more · all {past.length} calls
+              </button>
+            )}
           </div>
         )}
 
@@ -24555,7 +24692,7 @@ const FIND_DOC = `{"type":"find","title":"the question in a few words, in the us
     withinDays: N (in the last N days, 0 = today) · from / to: "YYYY-MM-DD" · min / max: N (touched only — how many)
     e.g. connected in the last 30 days and not messaged since: {"liStatus":["connected"],"liStatusWithinDays":30,"notTouched":{"channels":["linkedin_message"],"since":"connected"}} · nothing at all since connecting: {"liStatus":["connected"],"notTouched":{"since":"connected"}} · emailed but never called: {"touched":{"channels":["email"]},"notTouched":{"channels":["call"]}} · messaged on LinkedIn 2+ times, no reply: {"touched":{"channels":["linkedin_message"],"min":2},"replied":false} · called this week: {"touched":{"channels":["call"],"withinDays":7}} · liked their posts but never messaged: {"touched":{"channels":["linkedin_engage"]},"notTouched":{"channels":["linkedin_message"]}}
   REJECTIONS — rejected: { spec } (they said no — read from the call outcome and your notes: "not interested", "no thanks", "they already have someone in-house", "put me on the do-not-call list"; never the closed status, never someone who's left the company) · notRejected: { spec } (no such no). The spec: where — before anything was booked, the channel: call, linkedin, email, text, social, meeting; after that, the stage the deal had got to: discovery, talks, proposal · reasons: has (already have someone / in-house), elsewhere (went with someone else), budget, noneed (don't need it / all good), fit, timing (not right now), dnc (asked not to be contacted), hungup, none · withinDays, since, from, to, min — as touched · state, where they stand now: fresh (said no in the last 30 days), cooled (30+ days ago — could try again), back (interested again since), dnc (asked not to be contacted — never cools off), current (fresh or dnc). rejected brings in closed people too. e.g. who rejected me this week: {"rejected":{"withinDays":7}} · who said no on a cold call this month: {"rejected":{"where":["call"],"withinDays":30}} · who turned down a proposal: {"rejected":{"where":["proposal"]}} · who said no a while back I could try again: {"rejected":{"state":"cooled"}} · who said they already have someone: {"rejected":{"reasons":["has"]}}
-  REPLIES — replied: { spec } (they wrote back on that channel, then — read from your touch notes: "he replied to my LinkedIn message…", "she got back to me", "called me back", and calls they made to you) · notReplied: { spec } (no such reply). The spec takes channels (linkedin, email, call, text, social), since, withinDays, from, to, min — as touched. e.g. who replied to my LinkedIn messages today: {"replied":{"channels":["linkedin"],"withinDays":0}} · replied by email this week: {"replied":{"channels":["email"],"withinDays":7}} · who called me back today: {"replied":{"channels":["call"],"withinDays":0}} · messaged on LinkedIn, no reply there yet: {"touched":{"channels":["linkedin_message"]},"notReplied":{"channels":["linkedin"]}}
+  REPLIES — replied: { spec } (they wrote back on that channel, then — read from your touch notes: "he replied to my LinkedIn message…", "she got back to me", "called me back", and calls they made to you) · notReplied: { spec } (no such reply) · responded: { spec } (a reply, or a call of yours they picked up and talked on — use it for the phone). The spec takes channels (linkedin, email, call, text, social), since, withinDays, from, to, min — as touched — and tone, how they answered: positive (a yes, interest, asked for info / pricing / a call, booked — on a call also the Real interest / Meeting booked stage), neutral (no yes or no), notnow (not right now, all good for now), no (a no); or "negative" (no or notnow), "open" (positive or neutral); one or a list. e.g. who responded positively to my LinkedIn messages: {"replied":{"channels":["linkedin"],"tone":"positive"}} · who replied by email but said no: {"replied":{"channels":["email"],"tone":"negative"}} · who was interested on my calls this week: {"responded":{"channels":["call"],"tone":"positive","withinDays":7}} · replied on LinkedIn and still open: {"replied":{"channels":["linkedin"],"tone":"open"}} · e.g. who replied to my LinkedIn messages today: {"replied":{"channels":["linkedin"],"withinDays":0}} · replied by email this week: {"replied":{"channels":["email"],"withinDays":7}} · who called me back today: {"replied":{"channels":["call"],"withinDays":0}} · messaged on LinkedIn, no reply there yet: {"touched":{"channels":["linkedin_message"]},"notReplied":{"channels":["linkedin"]}}
   replied: true|false  (ever, any channel: the "They replied" flag — a call you spoke on sets it — a stage past replied, or a reply in your notes. Never for "who replied today / on LinkedIn" — use the spec)
   dueFollowUp: true  (has a follow-up due today or overdue — exactly the people in the app's DUE count)
   overdueMinDays / overdueMaxDays: N  (their oldest due follow-up was due at least / at most N days ago; implies dueFollowUp)
@@ -24733,8 +24870,17 @@ function crmDigest(st) {
           .join(", ");
       const todays = [];
       within(0).forEach((r) => !todays.some((x) => x.p.id === r.p.id && x.channel === r.channel) && todays.push(r));
+      /* how they answered, counted */
+      const toneBy = (rs) =>
+        RESP_TONES.map((t) => [t, rs.filter((r) => r.tone === t).length])
+          .filter(([, n]) => n)
+          .map(([t, n]) => `${RESP_TONE_LABEL[t]} ${n}`)
+          .join(", ");
+      const callResp = findPeople(st, {})
+        .flatMap((p) => touchResponses(p.rec).filter((r) => r.how === "call" && daysSince(r.date) <= 7))
+        .filter(Boolean);
       lines.push(
-        `\nREPLIES (read from your touch notes — "he replied to my LinkedIn message…", "got back to me", "called me back" — and calls back; NOT the "They replied" flag, which a call you spoke on sets): today ${people(todays)}${todays.length ? ` — ${todays.slice(0, 12).map((r) => `${r.p.name || "?"} (${r.p.company || "?"}) ${REPLY_WORDS[r.channel] || ""}: “${clip(r.said, 80)}”`).join("; ")}` : ""} · last 7 days ${people(within(7))}${within(7).length ? ` (${by(within(7))})` : ""} · last 30 days ${people(within(30))}. Who replied where and when: find {"replied":{"channels":["linkedin"],"withinDays":0}}.`
+        `\nREPLIES (read from your touch notes — "he replied to my LinkedIn message…", "got back to me", "called me back" — and calls back; NOT the "They replied" flag, which a call you spoke on sets). Each one carries how they answered — positive (a yes, interest, asked for info / pricing / a call), no yes or no, not right now, said no — read from the same notes: today ${people(todays)}${todays.length ? ` — ${todays.slice(0, 12).map((r) => `${r.p.name || "?"} (${r.p.company || "?"}) ${REPLY_WORDS[r.channel] || ""}, ${RESP_TONE_LABEL[r.tone] || "?"}: “${clip(r.said, 80)}”`).join("; ")}` : ""} · last 7 days ${people(within(7))}${within(7).length ? ` (${by(within(7))}; ${toneBy(within(7))})` : ""} · last 30 days ${people(within(30))}${within(30).length ? ` (${toneBy(within(30))})` : ""}.${callResp.length ? ` Calls of yours that connected, last 7 days: ${callResp.length} (${toneBy(callResp)}).` : ""} Who replied where, when and how: find {"replied":{"channels":["linkedin"],"withinDays":0,"tone":"positive"}}; a call they were positive on: {"responded":{"channels":["call"],"tone":"positive"}}.`
       );
     }
   }
@@ -26874,7 +27020,7 @@ Rules:
 - COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
 - LINKEDIN CONNECTIONS — "who did I connect with on LinkedIn (recently, this week, in the last 30 days)", "who accepted my request" is about when their LinkedIn status became connected: use find with {"liStatus":["connected"],"liStatusWithinDays":N} (0 = today). Not touchedWithinDays — that's touches you logged, and most people who accept never get one. "…that I haven't messaged (yet / since)" adds "notTouched":{"channels":["linkedin_message"],"since":"connected"}; "…that I haven't followed up with at all" adds "notTouched":{"since":"connected"}. The LINKEDIN line in the CRM DATA has the counts.
 - REJECTIONS — "how many rejections / no's did I get (this week / this month)", "tally my rejections", "where do I get rejected most", "why are people saying no" → {"type":"rejection_report"} with the period they asked about ({"withinDays":7}, {"from":…,"to":…}, "all"; leave it out for the last 30 days): the app counts them on a card — never count them yourself. "Who rejected me…", "who said no on LinkedIn / at the proposal / because they have someone in-house" → find with rejected and a spec. A rejection is what THEY said: the call outcome "Not interested" (or "Not interested — but qualified", a not-now) or your notes — "not interested", "no thanks", "they already have someone in-house", "put me on the do-not-call list". Never the closed status, nor a lead's "rejected" status — those are mostly wrong or dead numbers — and never someone who's left the company. It's about recency: a no is fresh for 30 days, then it cools off and they may be open again — "who can I try again" is {"rejected":{"state":"cooled"}}, and say when a fresh no cools off; anyone interested since (a reply that isn't a no, a call with real interest or a booking) isn't a rejection any more. Asked not to be contacted never cools off: never put them on a call run or suggest contacting them that way — and when the REJECTIONS line lists some not tagged DNC yet, offer to tag them so call runs leave them out: {"type":"tag_where","criteria":{"rejected":{"reasons":["dnc"]},"dnc":false},"add":["do-not-call"]} (a change to approve).
-- REPLIES — "who replied (to my LinkedIn messages / emails / calls) today / this week", "who got back to me", "who called me back" is find's replied with a spec: {"replied":{"channels":["linkedin"],"withinDays":0}}. The app reads your touch notes for them writing back ("He replied to my LinkedIn message — he said Yes") and counts calls they made to you; the REPLIES line in the CRM DATA has today's. Never answer it with "replied":true — that's anyone who has ever answered on any channel (a call you spoke on sets it), which is how a reply-to-LinkedIn question came back with people who had only been messaged. Don't add touched for the message you sent: the reply is the question. "No reply on LinkedIn yet" is notReplied with the same spec.
+- REPLIES — "who replied (to my LinkedIn messages / emails / calls) today / this week", "who got back to me", "who called me back" is find's replied with a spec: {"replied":{"channels":["linkedin"],"withinDays":0}}. The app reads your touch notes for them writing back ("He replied to my LinkedIn message — he said Yes") and counts calls they made to you; the REPLIES line in the CRM DATA has today's. Never answer it with "replied":true — that's anyone who has ever answered on any channel (a call you spoke on sets it), which is how a reply-to-LinkedIn question came back with people who had only been messaged. Don't add touched for the message you sent: the reply is the question. "No reply on LinkedIn yet" is notReplied with the same spec. HOW they replied matters as much as that they did: every reply has a tone, read from the same notes — positive (a yes, interest, asked for info / pricing / a call, booked), neutral (wrote back, no yes or no), notnow (not right now, all good for now, call back next year), no (No thanks, went with someone else, remove me). "Who responded positively / said yes / is interested / warm replies" is {"replied":{"channels":["linkedin"],"tone":"positive"}}; "who replied but said no" is tone "negative" (a no or a not-now); "who's still open" is tone "open" (positive or neutral). Never list a no or a not-now as a positive reply — "No thanks" and "all good for now" are not positive. On the phone it's responded: a reply, or a call of yours they picked up — "who was positive / interested on my calls this week" is {"responded":{"channels":["call"],"tone":"positive","withinDays":7}}, and the stage you logged (Real interest, Meeting booked) counts as positive. The same words work on every channel — linkedin, email, text, call.
 - TOUCH HISTORY — who did or didn't get a call, an email, a LinkedIn message or any touch (ever, since connecting, in the last N days, how many times), emailed but never called, messaged with no reply: that's find's touched / notTouched / replied. Never work it out by reading people's touch points with query or get, and never answer it as a list in your reply — the find card is the answer. To write to them, draft_emails ("channel":"linkedin" for LinkedIn messages) with the same criteria.
 - CALLS TODAY — how many dials or calls they made today (or on a day), how many they reached: answer from CALLS TODAY in the CRM DATA — never count them yourself from the contacts. Calls made while no call run was going (they forgot to press play, or kept calling after they stopped) aren't in their past call runs: say how many there are and propose add_calls_to_run for that day, which puts them in. When all of them are already in a run, say so and propose nothing.
 - CALLS FOR LATER (ON HOLD) — "hold these for tomorrow", "prepare the next set for 9am their time", "swap my run for the US list at 9pm": propose hold_run with the people, when ("business" = each joins as their own business hours open — the right choice when they're in different time zones; or a time on the user's clock, YYYY-MM-DDTHH:MM) and mode ("add" joins the end of the run; "replace" swaps the whole run, once, when the first opens — and waits while a run is going). HELD CALL SETS in the data is what's on hold: change one with update_hold, put it in now with release_hold, drop it with cancel_hold. A set only goes in while the app is open — if it's closed then, the set goes in when they next open it.
@@ -26933,12 +27079,35 @@ const normTouchKind = (v) => {
   const k = TOUCH_KIND_ALIASES[s] || TOUCH_KIND_ALIASES[s.replace(/_/g, " ")] || s;
   return TOUCH_KINDS.includes(k) ? k : "";
 };
-const isLiRequestTouch = (t) => laneOf(t?.channel) === "linkedin" && /connection request|connect request|request sent|sent (?:a |the )?request/i.test(t?.note || "");
-/* every kind one touch point counts as */
-function touchKindsOf(t) {
-  const lane = /email/i.test(t?.channel || "") ? "email" : laneOf(t?.channel);
-  if (lane !== "linkedin") return [lane];
-  return ["linkedin", isEngagementTouch(t) ? "linkedin_engage" : isLiRequestTouch(t) ? "linkedin_request" : "linkedin_message"];
+const LI_REQ_RE = /connection request|connect request|request sent|sent (?:a |the |him |her |them )?(?:connection |linkedin )?(?:request|invite|invitation)|invite sent|\b(?:li|linked ?in) connect(?:ion)?\b/i;
+const isLiRequestTouch = (t) => laneOf(t?.channel) === "linkedin" && LI_REQ_RE.test(`${t?.note || ""} ${tpMemo(t) || ""}`);
+/* A LinkedIn touch is a MESSAGE when it says so — "Sent a LinkedIn
+   message", "DM'd", "followed up with him", InMail, a reply either way —
+   or, once you were connected, when it's anything else you logged there
+   (the app's own "Follow-up #N" line, a blank, "sent intro"). You can't DM
+   someone who hasn't accepted, so a follow-up ticked while the request was
+   pending, withdrawn or declined was a like, a view, the request's note —
+   LinkedIn, not a message. A like or comment on a post is engagement; the
+   request is the request; a profile view is neither. */
+const LI_MSG_RE = /\b(?:messages?|messaged|messaging|dm['’]?d|dms?|direct\s+message|inmail|voice\s+(?:note|message)|followed\s+up\s+with|follow(?:ed)?[- ]?up\s+(?:on|via)\s+linked\s?in|wrote\s+(?:back|to\s+(?:him|her|them))|replied|responded|repl(?:y|ies))\b/i;
+const LI_NOT_MSG_RE = /\b(?:viewed|visited|checked)\s+(?:his|her|their|the)\s+(?:profile|page)\b|\bprofile\s+view|\bendorsed\b|\bfollowed\s+(?:his|her|their|the)\s+(?:page|company)\b/i;
+const LI_ENGAGE_RE = /\b(?:engaged\s+with|liked\s+(?:his|her|their|a|the)|commented\s+on|reacted\s+to|reposted)\b/i;
+const liConnectedBy = (rec, day) => !!rec && rec.liStatus === "connected" && (!isIsoDay(rec.liStatusAt) || rec.liStatusAt <= day);
+/* every kind one touch point counts as — the record, when there is one,
+   says whether you were connected by then */
+function touchKindsOf(t, rec = undefined) {
+  const words = `${t?.note || ""} ${tpMemo(t) || ""}`;
+  let lane = /email/i.test(t?.channel || "") ? "email" : laneOf(t?.channel);
+  /* logged with no channel, but the note says LinkedIn */
+  if (lane === "other" && /\blinked\s?in\b/i.test(words)) lane = "linkedin";
+  if (lane !== "linkedin") return lane !== "linkedin" && /\b(?:li|linked ?in) connect(?:ion)?(?: request)?\b/i.test(words) ? [lane, "linkedin", "linkedin_request"] : [lane];
+  const out = ["linkedin"];
+  const said = LI_MSG_RE.test(words);
+  if (isEngagementTouch(t) || (LI_ENGAGE_RE.test(words) && !said)) out.push("linkedin_engage");
+  else if (LI_REQ_RE.test(words) && !said) out.push("linkedin_request");
+  else if (said) out.push("linkedin_message");
+  else if (!LI_NOT_MSG_RE.test(words) && (rec === undefined || liConnectedBy(rec, t.date))) out.push("linkedin_message");
+  return out;
 }
 /* touched / notTouched take one spec or a list of them (each must hold) */
 const touchSpecs = (v) => (Array.isArray(v) ? v : v && typeof v === "object" ? [v] : []).filter((s) => s && typeof s === "object" && !Array.isArray(s));
@@ -26969,7 +27138,7 @@ function touchSpecHits(rec, spec) {
   const from = [since, isIsoDay(s.from) ? s.from : "", w != null ? addDays(today(), -Math.max(0, Math.round(w))) : ""].filter(Boolean).sort().pop() || "";
   const to = isIsoDay(s.to) ? s.to : "";
   return (rec?.touchpoints || [])
-    .filter((t) => t && isIsoDay(t.date) && (!from || t.date >= from) && (!to || t.date <= to) && (!chans.length || touchKindsOf(t).some((x) => chans.includes(x))))
+    .filter((t) => t && isIsoDay(t.date) && (!from || t.date >= from) && (!to || t.date <= to) && (!chans.length || touchKindsOf(t, rec || null).some((x) => chans.includes(x))))
     .sort((a, b) => (a.at || a.date || "").localeCompare(b.at || b.date || ""));
 }
 function touchSpecFits(rec, spec, neg) {
@@ -27073,6 +27242,9 @@ function touchReplies(rec) {
   const hit = REPLY_CACHE.get(rec);
   if (hit && hit.tps === rec.touchpoints) return hit.list;
   const out = [];
+  /* how they answered rides along: a no on the same touch point is read by
+     the rejection reader, a yes by respPosHit */
+  const nos = new Map(touchRejections(rec).map((e) => [e.touchId, e]));
   (rec.touchpoints || []).forEach((t) => {
     if (!t || !isIsoDay(t.date)) return;
     const lane = /email/i.test(t.channel || "") ? "email" : laneOf(t.channel);
@@ -27081,8 +27253,11 @@ function touchReplies(rec) {
     const note = String(t.note || "");
     const own = isCallTouch(t) ? note.split(" — ").slice(1).join(" — ") : /^(follow-up #\d+|🔁|engaged with a post|linkedin — messaged|sent a linkedin message|emailed)/i.test(note) ? "" : note;
     const base = { date: t.date, at: t.at || "", touchId: t.id };
+    const all = [memo, own].filter(Boolean).flatMap(rejClauses);
     if (t.direction === "in") {
-      out.push({ ...base, channel: lane, how: isCallTouch(t) ? "called you back" : "came in", said: clip(memo || note.replace(/^↩\s*/, ""), 140) });
+      const said = memo || note.replace(/^↩\s*/, "");
+      const cls = rejClauses(said);
+      out.push({ ...base, channel: lane, how: isCallTouch(t) ? "called you back" : "came in", said: clip(said, 140), tone: isCallTouch(t) && !cls.length ? callToneOf(t, nos.get(t.id), []) : replyToneOf(cls[0] || said, cls, nos.get(t.id)) });
       return;
     }
     const seen = new Set();
@@ -27091,7 +27266,7 @@ function touchReplies(rec) {
         const ch = replyChannel(cl, lane);
         if (seen.has(ch)) return;
         seen.add(ch);
-        out.push({ ...base, channel: ch, how: "note", said: clip(cl, 140) });
+        out.push({ ...base, channel: ch, how: "note", said: clip(cl, 140), tone: replyToneOf(cl, all, nos.get(t.id)) });
       })
     );
   });
@@ -27102,7 +27277,7 @@ function touchReplies(rec) {
 /* a reply spec: { channels, since, withinDays, from, to, min } — the same
    words as touched, about their replies; true is any reply, ever */
 const REPLY_LANE = (c) => (String(c).startsWith("linkedin") ? "linkedin" : c);
-function replySpecHits(rec, spec) {
+function replySpecHits(rec, spec, pool = null) {
   const s = spec && typeof spec === "object" ? spec : {};
   const chans = touchSpecChans(s).map(REPLY_LANE);
   const since = touchSince(rec, s.since);
@@ -27110,7 +27285,9 @@ function replySpecHits(rec, spec) {
   const w = num(s.withinDays);
   const from = [since, isIsoDay(s.from) ? s.from : "", w != null ? addDays(today(), -Math.max(0, Math.round(w))) : ""].filter(Boolean).sort().pop() || "";
   const to = isIsoDay(s.to) ? s.to : "";
-  return touchReplies(rec).filter((r) => (!from || r.date >= from) && (!to || r.date <= to) && (!chans.length || chans.includes(r.channel)));
+  /* how they answered: positive, neutral, notnow, no — "negative" is either no */
+  const { tones } = normTones(s.tone ?? s.tones ?? s.sentiment);
+  return (pool || touchReplies(rec)).filter((r) => (!from || r.date >= from) && (!to || r.date <= to) && (!chans.length || chans.includes(r.channel)) && (!tones.length || tones.includes(r.tone)));
 }
 const REPLY_WORDS = { linkedin: "on LinkedIn", email: "by email", call: "by phone", text: "by text", social: "on social", meeting: "in person", other: "" };
 function replySpecWords(spec, neg) {
@@ -27120,8 +27297,11 @@ function replySpecWords(spec, neg) {
   const when = touchWhenWords(s);
   const lo = num(s.min);
   const sp = (x) => (x ? ` ${x}` : "");
-  if (neg) return `no reply${sp(where)}${sp(when)}${when ? "" : " yet"}`;
-  return `${lo != null && lo > 1 ? `replied ${lo}+ times` : "replied"}${sp(where)}${sp(when)}`;
+  const { tones, bad } = normTones(s.tone ?? s.tones ?? s.sentiment);
+  const how = `${tones.length ? ` ${RESP_TONE_WORDS(tones)}` : ""}${bad ? ` (tone “${clip(String(s.tone ?? s.tones ?? s.sentiment), 20)}” not understood — left out)` : ""}`;
+  const verb = s.__responded ? "responded" : "replied";
+  if (neg) return `no ${s.__responded ? "response" : "reply"}${sp(where)}${how}${sp(when)}${when ? "" : " yet"}`;
+  return `${lo != null && lo > 1 ? `${verb} ${lo}+ times` : verb}${sp(where)}${how}${sp(when)}`;
 }
 /* ---- rejections, read from what was said ----
    A "no" lives in three places: the call outcome you picked ("Not
@@ -27431,6 +27611,116 @@ function rejSpecWords(spec, neg) {
   const lo = num(s.min);
   return `${lo != null && lo > 1 ? `said no ${lo}+ times` : "said no"}${sp(where)}${sp(when)}${reasons.length ? ` (${reasons.map((r) => REJ_REASON_LABEL[r].toLowerCase()).join(" or ")})` : ""}${st && st !== "?" ? ` — ${REJ_STATE_WORDS[st]}` : st === "?" ? ` — “${clip(s.state, 20)}” (not understood — left out)` : ""}`;
 }
+/* ---- how they answered: a tone on every reply, and on every call that
+   connected ----
+   positive — a yes, interest, asked for info / pricing / a call, booked
+   neutral — they answered, but no yes or no
+   notnow — "not right now", "all good for now", "call back next year"
+   no — a no ("No thanks", "we went with another agency", "remove me")
+   Read from the same notes, the reply's own line first: a no (the
+   rejection reader) wins, then a yes; then the rest of that touch point. On
+   a call, the stage you picked — Real interest, Meeting booked — is a yes. */
+const RESP_TONES = ["positive", "neutral", "notnow", "no"];
+const RESP_TONE_LABEL = { positive: "positive", neutral: "no yes or no", notnow: "not right now", no: "said no" };
+const RESP_POS_SRC = [
+  /* a yes */
+  String.raw`\b(?:said|says|replied|answered|responded|wrote(?:\s+back)?|texted(?:\s+back)?|messaged(?:\s+back)?)(?:\s+back)?(?:\s+with)?(?:\s+a)?\s*[:,—–-]?\s*["“'‘]?\s*(?:yes|yeah|yep|yup|sure|ok(?:ay)?|absolutely|definitely|of\s+course|sounds\s+good|let['’]?s\s+do\s+it|go\s+ahead)\b`,
+  String.raw`^\s*["“'‘]?(?:yes|yeah|yep|yup|absolutely|definitely)\b`,
+  /* interested */
+  String.raw`\b(?:is|are|was|were|he['’]?s|she['’]?s|they['’]?re|i['’]?m|we['’]?re|seems?|seemed|sounded|sounds)\s+(?:very\s+|really\s+|quite\s+|definitely\s+|super\s+|genuinely\s+|pretty\s+|actually\s+|also\s+)?(?:interested|keen|open\s+to|curious|excited)\b`,
+  String.raw`\b(?:showed|shows|has|had|got|expressed)\s+(?:a\s+)?(?:real\s+|genuine\s+|some\s+|strong\s+)?interest\b|\breal\s+interest\b`,
+  /* sounds good, let's talk */
+  String.raw`\b(?:sounds|looks)\s+(?:good|great|interesting|perfect|promising|amazing)\b`,
+  String.raw`\blet['’]?s\s+(?:talk|chat|meet|connect|do\s+it|set\s+(?:something|it|a\s+time)\s+up|set\s+up|book|schedule|catch\s+up|hop\s+on|jump\s+on)\b`,
+  String.raw`\b(?:would|['’]d)\s+(?:love|like|be\s+happy|be\s+keen|be\s+glad|be\s+open)\s+to\b`,
+  String.raw`\bhappy\s+to\s+(?:chat|talk|meet|connect|see|hear|review|look|take\s+a\s+look|jump|hop|learn|discuss)\b`,
+  String.raw`\bopen\s+to\s+(?:it|a\s+(?:call|chat|meeting)|chatting|talking|meeting|taking\s+a\s+look|look|learn|hear|see|discuss|explor)`,
+  /* wants more */
+  String.raw`\b(?:asked|asking|asks|wants?|wanted|requested|requesting|would\s+like)\s+(?:for\s+|to\s+(?:see|get|have|book|set\s+up|schedule|hear|know|learn)\s+(?:about\s+)?)?(?:a\s+|the\s+|your\s+|my\s+|our\s+|some\s+|more\s+)?(?:call|meeting|chat|demo|quote|proposal|pricing|prices|rates|deck|portfolio|examples?|samples?|info|information|details|case\s+stud(?:y|ies))\b`,
+  String.raw`\b(?:send|share|forward)\s+(?:me|us|over|it|them|through|across)\s+(?:some\s+|the\s+|your\s+|more\s+|a\s+)?(?:info|information|details|examples?|samples?|portfolio|deck|pricing|prices|rates|proposal|quote|case\s+stud(?:y|ies)|work)\b`,
+  String.raw`\b(?:what|how\s+much)\s+(?:are|is|do|does|would)\s+(?:your|the|you)\s+(?:rates?|pricing|prices|cost|fees?|charge)\b|\bhow\s+much\s+(?:do|would|does)\s+(?:you|it)\b`,
+  /* booked */
+  String.raw`\b(?:booked|scheduled|set\s+up|locked\s+in|confirmed|accepted)\s+(?:a\s+|the\s+|my\s+)?(?:call|meeting|chat|demo|discovery|invite|invitation)\b`,
+];
+const RESP_POS_RE = new RegExp(RESP_POS_SRC.join("|"), "i");
+const RESP_NOT_PRE = /\b(?:not|never|no\s+longer|hardly)\s+(?:\S+\s+){0,2}$|n['’]t\s+(?:\S+\s+){0,2}$/i;
+/* the words in a line that are them being positive — "" for none */
+function respPosHit(text) {
+  const s = String(text || "");
+  if (!s) return "";
+  const re = new RegExp(RESP_POS_RE.source, "gi");
+  for (const m of s.matchAll(re)) {
+    const pre = s.slice(Math.max(0, m.index - 60), m.index);
+    if (REJ_IFFY.test(pre) || RESP_NOT_PRE.test(pre.slice(-25)) || (REJ_SELF_PRE.test(pre.slice(-30)) && !REJ_QUOTED.test(pre))) continue;
+    return m[0];
+  }
+  return "";
+}
+/* a reply's tone: its own line, then the rest of that touch point */
+function replyToneOf(clause, others = [], rejEv = null) {
+  if (rejClauseHit(clause)) return rejReason(clause, others) === "timing" ? "notnow" : "no";
+  if (respPosHit(clause)) return "positive";
+  if (rejEv) return rejEv.soft ? "notnow" : "no";
+  if ((others || []).some((c) => c && c !== clause && !REJ_IFFY.test(c) && respPosHit(c))) return "positive";
+  return "neutral";
+}
+/* a call's: a no on it, then the stage you picked, then the notes */
+function callToneOf(t, rejEv, clauses = []) {
+  if (rejEv) return rejEv.soft ? "notnow" : "no";
+  const st = callInfo(t).stage;
+  if (st === "interest" || st === "booked") return "positive";
+  if (clauses.some((c) => c && !REJ_IFFY.test(c) && respPosHit(c))) return "positive";
+  return "neutral";
+}
+const RESP_CACHE = new WeakMap();
+/* every response on a record, oldest first: each reply (as touchReplies
+   reads them) and each call that connected — { date, at, touchId, channel,
+   how, said, tone } */
+function touchResponses(rec) {
+  if (!rec || typeof rec !== "object") return [];
+  const hit = RESP_CACHE.get(rec);
+  if (hit && hit.tps === rec.touchpoints) return hit.list;
+  const reps = touchReplies(rec);
+  const taken = new Set(reps.filter((r) => r.channel === "call").map((r) => r.touchId));
+  const rej = new Map(touchRejections(rec).map((e) => [e.touchId, e]));
+  const calls = [];
+  (rec.touchpoints || []).forEach((t) => {
+    if (!t || typeof t !== "object" || !isIsoDay(t.date) || !isCallTouch(t) || t.direction === "in" || taken.has(t.id)) return;
+    if (!callInfo(t).connected) return;
+    const note = String(t.note || "");
+    const own = note.split(" — ").slice(1).join(" — ");
+    const clauses = [tpMemo(t), own].filter(Boolean).flatMap(rejClauses);
+    calls.push({ date: t.date, at: t.at || "", touchId: t.id, channel: "call", how: "call", said: clip(own || tpMemo(t) || note, 140), tone: callToneOf(t, rej.get(t.id), clauses) });
+  });
+  const list = [...reps, ...calls].sort((a, b) => (a.at || a.date).localeCompare(b.at || b.date));
+  RESP_CACHE.set(rec, { tps: rec.touchpoints, list });
+  return list;
+}
+/* the spec's tone words → tones: "negative" is a no or a not-now, "open"
+   is anything but */
+function normTones(v) {
+  const out = new Set();
+  let bad = false;
+  arr(v).forEach((x) => {
+    const s = String(x || "").trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+    if (!s || s === "any" || s === "all") return;
+    if (/^(positive|positively|yes|said yes|interested|interest|real interest|warm|keen|good|great|hot|booked|wants more|asked for more|asked for info)$/.test(s)) out.add("positive");
+    else if (/^(neutral|neutrally|unclear|maybe|unsure|mixed|no yes or no|undecided)$/.test(s)) out.add("neutral");
+    else if (/^(notnow|not now|not right now|later|soft|soft no|timing|all good for now|for now|check back|follow up later)$/.test(s)) out.add("notnow");
+    else if (/^(hard no|hard|flat no|firm no)$/.test(s)) out.add("no");
+    else if (/^(negative|negatively|no|said no|rejected|rejection|declined|not interested|turned down|a no)$/.test(s)) ["no", "notnow"].forEach((t) => out.add(t));
+    else if (/^(open|still open|not negative|not a no|no no|didn't say no|didnt say no|not rejected)$/.test(s)) ["positive", "neutral"].forEach((t) => out.add(t));
+    else bad = true;
+  });
+  return { tones: [...out], bad };
+}
+const RESP_TONE_WORDS = (tones) => {
+  const t = [...tones].sort().join(",");
+  if (!t) return "";
+  if (t === "neutral,positive") return "without a no";
+  if (t === "no,notnow") return "with a no or a not-right-now";
+  return tones.map((x) => ({ positive: "positively", neutral: "without a yes or a no", notnow: "with a not-right-now", no: "with a no" })[x]).join(" or ");
+};
 /* ---- the tally: every no in a period — where and why — and where everyone
    who's said no stands now. The card, the CRM DATA line and a find all count
    with these, so they always agree. ---- */
@@ -27550,6 +27840,11 @@ function findPeople(st, crit = {}) {
       const hits = replySpecHits(p.rec, k.replied);
       if (!hits || hits.length < Math.max(1, num(k.replied.min) ?? 1)) return false;
     } else if (given(k.replied) && ((contact ? contactHadReply(p.rec) : hadReply(p.rec)) || touchReplies(p.rec).length > 0) !== yes(k.replied)) return false;
+    /* responded: a reply, or a call of yours they picked up — each with its tone */
+    if (k.responded && typeof k.responded === "object" && !Array.isArray(k.responded)) {
+      const hits = replySpecHits(p.rec, k.responded, touchResponses(p.rec));
+      if (!hits || hits.length < Math.max(1, num(k.responded.min) ?? 1)) return false;
+    } else if (given(k.responded) && touchResponses(p.rec).length > 0 !== yes(k.responded)) return false;
     if (k.notReplied && typeof k.notReplied === "object" && !Array.isArray(k.notReplied)) {
       const hits = replySpecHits(p.rec, k.notReplied);
       if (hits === null || hits.length) return false;
@@ -27750,6 +28045,8 @@ function findSummaryParts(crit = {}, st = { accountLists: [] }) {
   if (k.replied && typeof k.replied === "object" && !Array.isArray(k.replied)) parts.push(replySpecWords(k.replied, false));
   else if (flag(k.replied) !== null) parts.push(flag(k.replied) ? "replied (ever, any channel)" : "no reply yet");
   if (k.notReplied && typeof k.notReplied === "object" && !Array.isArray(k.notReplied)) parts.push(replySpecWords(k.notReplied, true));
+  if (k.responded && typeof k.responded === "object" && !Array.isArray(k.responded)) parts.push(replySpecWords({ ...k.responded, __responded: true }, false));
+  else if (flag(k.responded) !== null) parts.push(flag(k.responded) ? "responded (ever — a reply or a call that connected)" : "no response yet");
   if (k.rejected && typeof k.rejected === "object" && !Array.isArray(k.rejected)) parts.push(rejSpecWords(k.rejected, false));
   else if (flag(k.rejected) !== null) parts.push(flag(k.rejected) ? "said no (ever)" : "never said no");
   if (k.notRejected && typeof k.notRejected === "object" && !Array.isArray(k.notRejected)) parts.push(rejSpecWords(k.notRejected, true));
@@ -28278,7 +28575,7 @@ function prospectDetail(st, id, { touches = 12, notes = 500 } = {}) {
     );
   /* their replies, as the app reads them from those notes */
   const reps = touchReplies(x);
-  if (reps.length) lines.push(`replies (read from your notes): ${reps.slice(-4).map((rp) => `${rp.date} ${REPLY_WORDS[rp.channel] || rp.channel} “${clip(rp.said, 90)}”`).join(" · ")}`);
+  if (reps.length) lines.push(`replies (read from your notes — how they answered: positive / no yes or no / not right now / said no): ${reps.slice(-4).map((rp) => `${rp.date} ${REPLY_WORDS[rp.channel] || rp.channel} (${RESP_TONE_LABEL[rp.tone] || "?"}) “${clip(rp.said, 90)}”`).join(" · ")}`);
   else if (x.gotReply) lines.push('replies (read from your notes): none — the "They replied" flag is on from an earlier answer, not a dated reply');
   /* their nos, the same way, and where it stands now */
   const nos = touchRejections(x);
@@ -31562,7 +31859,7 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
               ? liDraftPrompt(st, job, batch, range)
               : `TODAY: ${today()}
 FROM: ${st.settings?.aiSenderName || "the user"} — ${st.settings?.aiPitch || "a designer offering design and creative services"}
-PURPOSE: ${job.purpose === "outreach" ? "first email" : job.purpose === "reconnect" ? "re-engage someone who went quiet" : job.purpose === "reply" ? "an answer to the reply they sent you — it's under replies, in their own words: respond to exactly that" : job.purpose === "other" ? "as the user describes" : "follow-up after a phone call"}${job.instructions ? `\nTHE USER SAID: "${job.instructions}"` : ""}
+PURPOSE: ${job.purpose === "outreach" ? "first email" : job.purpose === "reconnect" ? "re-engage someone who went quiet" : job.purpose === "reply" ? "an answer to the reply they sent you — it's under replies, in their own words, with how they answered: respond to exactly that (positive: the next step; not right now: thank them and say when you'll check back; said no: a short, gracious close — no pitch)" : job.purpose === "other" ? "as the user describes" : "follow-up after a phone call"}${job.instructions ? `\nTHE USER SAID: "${job.instructions}"` : ""}
 ${
   ref
     ? `REFERENCE EMAIL from their Copy library ("${ref.title || "untitled"}", ${copyPurposeLabel(ref.purpose)}). Model each draft on its structure, tone, length and ask — but write it for THIS person from their notes. Fill its placeholders ([Company], [First name], [Position], [Hook], [Me]) with their real details; drop any line that doesn't fit what was said on the call.
@@ -32363,7 +32660,7 @@ function liDraftPrompt(st, job, batch, range) {
     job.purpose === "outreach"
       ? "a first message to a new connection — most of them have just accepted a connection request"
       : job.purpose === "reply"
-      ? "an answer to the reply they sent you — it's under replies, in their own words: respond to exactly that (a yes gets a next step, a not-now gets a light, gracious close)"
+      ? "an answer to the reply they sent you — it's under replies, in their own words, with how they answered: respond to exactly that (positive: a next step; not right now: thank them and say when you'll check back; said no: a short, gracious close — no pitch)"
       : job.purpose === "reconnect"
       ? "re-engage someone who went quiet"
       : job.purpose === "other"
@@ -32726,8 +33023,8 @@ const pcLastTouch = (x) =>
     .sort((a, b) => (a.at || a.date || "").localeCompare(b.at || b.date || ""))
     .pop() || null;
 /* the kind of touch to call it: "LinkedIn message", "call", "post engagement" */
-const pcTouchNoun = (t) => {
-  const ks = touchKindsOf(t);
+const pcTouchNoun = (t, rec = null) => {
+  const ks = touchKindsOf(t, rec);
   return TOUCH_WORDS[ks[ks.length - 1]]?.[0] || "touch";
 };
 /* the facts the question was about, one short line each — at most four */
@@ -32753,14 +33050,14 @@ function pcFacts(r, crit = {}, move = "", due = null) {
     if (!hits.length) out.push({ key: `nt${i}`, icon: "✕", tone: "amber", text: `No ${noun} ${when || "yet"}` });
     else {
       const t = hits[hits.length - 1];
-      out.push({ key: `nt${i}`, icon: "✓", tone: "green", text: `${pcCap(pcTouchNoun(t))} ${pcDay(t.date)}` });
+      out.push({ key: `nt${i}`, icon: "✓", tone: "green", text: `${pcCap(pcTouchNoun(t, x))} ${pcDay(t.date)}` });
     }
   });
   touchSpecs(k.touched).forEach((s, i) => {
     const hits = touchSpecHits(x, s);
     if (!hits || !hits.length) return;
     const t = hits[hits.length - 1];
-    out.push({ key: `t${i}`, icon: LANE_ICON[laneOf(t.channel)] || "·", tone: "blue", text: `${pcCap(pcTouchNoun(t))} ${pcDay(t.date)}${hits.length > 1 ? ` · ${hits.length} in all` : ""}` });
+    out.push({ key: `t${i}`, icon: LANE_ICON[laneOf(t.channel)] || "·", tone: "blue", text: `${pcCap(pcTouchNoun(t, x))} ${pcDay(t.date)}${hits.length > 1 ? ` · ${hits.length} in all` : ""}` });
   });
   if (due) {
     const d = due.get(x.id);
@@ -32771,7 +33068,12 @@ function pcFacts(r, crit = {}, move = "", due = null) {
     if (w.tz) out.push({ key: "tz", icon: "🕐", tone: w.window === "business" ? "green" : w.window === "after" ? "amber" : "muted", text: `${String(w.local || "").replace(/^\w+ /, "")} in ${tzCity(w.tz)} · ${CALL_WINDOWS[w.window]?.label.toLowerCase() || w.window}` });
   }
   /* their reply, in your words — where it came, when, and what they said */
-  const replyFact = (rp, key) => ({ key, icon: "↩", tone: "green", text: `Replied ${REPLY_WORDS[rp.channel] || ""}${REPLY_WORDS[rp.channel] ? " " : ""}${pcDay(rp.date)}${rp.said ? ` — “${clip(rp.said, 70)}”` : ""}` });
+  const TONE_COL = { positive: "green", neutral: "ink", notnow: "amber", no: "red" };
+  const replyFact = (rp, key, verb = rp.how === "call" ? "Spoke" : "Replied") => ({ key, icon: rp.how === "call" ? "☎" : "↩", tone: TONE_COL[rp.tone] || "green", text: `${verb} ${REPLY_WORDS[rp.channel] || ""}${REPLY_WORDS[rp.channel] ? " " : ""}${pcDay(rp.date)}${rp.tone ? ` · ${RESP_TONE_LABEL[rp.tone]}` : ""}${rp.said ? ` — “${clip(rp.said, 70)}”` : ""}` });
+  if (k.responded && typeof k.responded === "object" && !Array.isArray(k.responded)) {
+    const hits = replySpecHits(x, k.responded, touchResponses(x)) || [];
+    if (hits.length) out.push(replyFact(hits[hits.length - 1], "resp"));
+  }
   if (k.replied && typeof k.replied === "object" && !Array.isArray(k.replied)) {
     const hits = replySpecHits(x, k.replied) || [];
     if (hits.length) out.push(replyFact(hits[hits.length - 1], "rep"));
@@ -32806,7 +33108,7 @@ function pcFacts(r, crit = {}, move = "", due = null) {
      and "never touched" only where nothing above says what's missing */
   if (!out.some((f) => f.key.startsWith("t") && f.key !== "tz")) {
     const last = pcLastTouch(x);
-    if (last) out.push({ key: "last", icon: LANE_ICON[laneOf(last.channel)] || "·", tone: "muted", text: `Last touch: ${pcTouchNoun(last)}, ${pcDay(last.date)}` });
+    if (last) out.push({ key: "last", icon: LANE_ICON[laneOf(last.channel)] || "·", tone: "muted", text: `Last touch: ${pcTouchNoun(last, x)}, ${pcDay(last.date)}` });
     else if (!out.some((f) => f.key.startsWith("nt"))) out.push({ key: "last", icon: "○", tone: "muted", text: "Never touched" });
   }
   return out.slice(0, 4);
@@ -32959,7 +33261,7 @@ function PeopleCard({ m, state, h, live: liveOn = true, canUndo = false }) {
       const rp = crit.replied && typeof crit.replied === "object" ? (replySpecHits(c, crit.replied) || []).slice(-1)[0] : null;
       const tps = c.touchpoints || [];
       const from = rp ? tps.findIndex((t) => t.id === rp.touchId) : -1;
-      const answered = rp ? tps.some((t, i) => i > from && touchKindsOf(t).includes(kind)) : false;
+      const answered = rp ? tps.some((t, i) => i > from && touchKindsOf(t, c).includes(kind)) : false;
       /* already messaged (or emailed) today — said, so it isn't logged twice */
       const today = !rp && touchSpecHits(c, { channels: [kind], withinDays: 0 })?.length;
       if (answered || today)
@@ -36137,7 +36439,11 @@ function ContactHistoryModal({ contact, company, onClose }) {
   const events = lane === "all" ? all : all.filter((e) => e.lane === lane);
   return (
     <div
-      onClick={onClose}
+      onClick={(e) => {
+        /* outside it closes it — not the account card it was opened over */
+        e.stopPropagation();
+        onClose();
+      }}
       onTouchStart={(e) => e.stopPropagation()}
       onTouchEnd={(e) => e.stopPropagation()}
       style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 60, padding: 16 }}
