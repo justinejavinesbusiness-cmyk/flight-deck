@@ -19642,6 +19642,16 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                       </div>
                     ) : null;
                   })()}
+                  {(() => {
+                    /* and their last no — fresh for 30 days, then it cools off */
+                    const now = rejectionNow(c);
+                    return now ? (
+                      <div data-contact-rejected={now.state} style={{ fontSize: 11, color: now.state === "back" ? C.green : now.state === "cooled" ? C.amber : C.red, lineHeight: 1.45, margin: "-2px 0 8px" }}>
+                        ✋ Said no {REJ_WHERE_WORDS[now.last.where] || ""} {pcDay(now.last.date)}
+                        {now.last.said ? ` — “${clip(now.last.said, 90)}”` : ""} · {rejStateWords(now)}
+                      </div>
+                    ) : null;
+                  })()}
 
                   {/* 📄 Proposal sent / 🏆 Won, as on the contact card — saved with the account */}
                   <DealMarks contact={c} onToggle={(tag) => setContact(toggleDealTag(c, tag))} style={{ marginBottom: 6 }} />
@@ -24544,6 +24554,7 @@ const FIND_DOC = `{"type":"find","title":"the question in a few words, in the us
     since: "connected" (on or after the day they became a LinkedIn connection — only people who are connected) | "requested" (since their pending request was sent) | "YYYY-MM-DD"
     withinDays: N (in the last N days, 0 = today) · from / to: "YYYY-MM-DD" · min / max: N (touched only — how many)
     e.g. connected in the last 30 days and not messaged since: {"liStatus":["connected"],"liStatusWithinDays":30,"notTouched":{"channels":["linkedin_message"],"since":"connected"}} · nothing at all since connecting: {"liStatus":["connected"],"notTouched":{"since":"connected"}} · emailed but never called: {"touched":{"channels":["email"]},"notTouched":{"channels":["call"]}} · messaged on LinkedIn 2+ times, no reply: {"touched":{"channels":["linkedin_message"],"min":2},"replied":false} · called this week: {"touched":{"channels":["call"],"withinDays":7}} · liked their posts but never messaged: {"touched":{"channels":["linkedin_engage"]},"notTouched":{"channels":["linkedin_message"]}}
+  REJECTIONS — rejected: { spec } (they said no — read from the call outcome and your notes: "not interested", "no thanks", "they already have someone in-house", "put me on the do-not-call list"; never the closed status, never someone who's left the company) · notRejected: { spec } (no such no). The spec: where — before anything was booked, the channel: call, linkedin, email, text, social, meeting; after that, the stage the deal had got to: discovery, talks, proposal · reasons: has (already have someone / in-house), elsewhere (went with someone else), budget, noneed (don't need it / all good), fit, timing (not right now), dnc (asked not to be contacted), hungup, none · withinDays, since, from, to, min — as touched · state, where they stand now: fresh (said no in the last 30 days), cooled (30+ days ago — could try again), back (interested again since), dnc (asked not to be contacted — never cools off), current (fresh or dnc). rejected brings in closed people too. e.g. who rejected me this week: {"rejected":{"withinDays":7}} · who said no on a cold call this month: {"rejected":{"where":["call"],"withinDays":30}} · who turned down a proposal: {"rejected":{"where":["proposal"]}} · who said no a while back I could try again: {"rejected":{"state":"cooled"}} · who said they already have someone: {"rejected":{"reasons":["has"]}}
   REPLIES — replied: { spec } (they wrote back on that channel, then — read from your touch notes: "he replied to my LinkedIn message…", "she got back to me", "called me back", and calls they made to you) · notReplied: { spec } (no such reply). The spec takes channels (linkedin, email, call, text, social), since, withinDays, from, to, min — as touched. e.g. who replied to my LinkedIn messages today: {"replied":{"channels":["linkedin"],"withinDays":0}} · replied by email this week: {"replied":{"channels":["email"],"withinDays":7}} · who called me back today: {"replied":{"channels":["call"],"withinDays":0}} · messaged on LinkedIn, no reply there yet: {"touched":{"channels":["linkedin_message"]},"notReplied":{"channels":["linkedin"]}}
   replied: true|false  (ever, any channel: the "They replied" flag — a call you spoke on sets it — a stage past replied, or a reply in your notes. Never for "who replied today / on LinkedIn" — use the spec)
   dueFollowUp: true  (has a follow-up due today or overdue — exactly the people in the app's DUE count)
@@ -24588,6 +24599,7 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"start_deal_check","ids":["<contact id>"],"stage":"discovery"|"talks"|"proposal"}   (COLD FEET — deals that got as far as a booked discovery call, talks or a proposal and haven't signed: "who got cold feet?", "which deals are still alive?", "should I keep chasing my proposals?", "is Acme still a go or should I nurture them?". The app checks each one on its own card: still a go, needs nurturing, or not pushing through — how sure, with the lines from their notes it rests on — and the plan, the message (a direct question when it isn't sure) and the CRM changes to approve. Leave "ids" out for every deal, or give the ids of the ones the user names; "stage" for one stage only. Use it rather than judging deals yourself.)
 - {"type":"start_objections","scope":{ optional — same as find, e.g. {"lists":["Tech List"]} },"label":"short heading"}   (OBJECTIONS — "what are my most common objections?", "what pushback do I get from the Tech List — and how do I get past it?", "why do people keep saying no?". The app reads the calls and notes of everyone in scope the user has actually spoken to (never-reached ones aren't read), counts the real objections by kind as it reads — a "call me back", a bad time or being caught in a meeting is a call-again, a bare "not interested" with no reason is a call to find out why, a hang-up is nothing — and then writes how to handle each kind, most common first, on its own card. Use it rather than search_notes or an answer from memory. Changes nothing; the card offers call-backs on the days they gave and the call run.)
 - {"type":"start_next_steps","run":"<run id from PAST CALL RUNS>"|"latest"}   (NEXT STEPS AFTER A CALL RUN — "what should I do with everyone from today's run?", "next steps for my last run": plans each person on that run one by one, on its own card — where they stand, the next step and the ones after it with dates and channels, what to say, the objections, the email if one is due, and the CRM changes to approve. Use it rather than planning a run's people yourself.)
+- {"type":"rejection_report","period":{"withinDays":7} | {"from":"YYYY-MM-DD","to":"YYYY-MM-DD"} | "all","scope":{ optional — same as find },"label":"short heading"}   (shows the rejection tally under your reply — every no in the period: where it happened (a cold call, LinkedIn, email… before anything was booked; the discovery call, talks or the proposal after), why, and where everyone who's said no stands now: fresh, cooled off (could try again), interested again, do not contact — each with a button that lists the people. The app counts. Leave "period" out for the last 30 days. Changes nothing.)
 - {"type":"nurture_report","scope":{ optional — same as find },"label":"short heading"}   (shows the nurture & cadence card under your reply — plans by type, who's going quiet or gone cold, plans finished with no reply, cadences that ran out, touches due — each group with a button that lists its people. Changes nothing.)
 ${READ_TOOL_DOC}
 CALL RUN (positions as numbered on the Calls page, listed under CALL RUN in the data):
@@ -24723,6 +24735,21 @@ function crmDigest(st) {
       within(0).forEach((r) => !todays.some((x) => x.p.id === r.p.id && x.channel === r.channel) && todays.push(r));
       lines.push(
         `\nREPLIES (read from your touch notes — "he replied to my LinkedIn message…", "got back to me", "called me back" — and calls back; NOT the "They replied" flag, which a call you spoke on sets): today ${people(todays)}${todays.length ? ` — ${todays.slice(0, 12).map((r) => `${r.p.name || "?"} (${r.p.company || "?"}) ${REPLY_WORDS[r.channel] || ""}: “${clip(r.said, 80)}”`).join("; ")}` : ""} · last 7 days ${people(within(7))}${within(7).length ? ` (${by(within(7))})` : ""} · last 30 days ${people(within(30))}. Who replied where and when: find {"replied":{"channels":["linkedin"],"withinDays":0}}.`
+      );
+    }
+  }
+
+  /* rejections, read from call outcomes and your notes — counted the way
+     the rejection card counts them, so the line and the card agree */
+  {
+    const R = rejectionTally(st, {});
+    if (R.ever) {
+      const week = rejectionTally(st, { period: { withinDays: 7 } });
+      const recent = week.rows.slice(0, 8).map((r) => `${r.name || "?"} (${r.company || "?"}) ${pcDay(r.date)} ${REJ_WHERE_LABEL[r.where] || r.where}: “${clip(r.said, 60)}”`);
+      /* asked not to be called, and the DNC tag that keeps them off call runs isn't on yet */
+      const untagged = findPeople(st, { rejected: { reasons: ["dnc"] }, dnc: false, who: "contacts" });
+      lines.push(
+        `\nREJECTIONS (read from call outcomes and your touch notes — "not interested", "no thanks", "they already have someone in-house", "put me on the do-not-call list"; NOT the closed status, nor a lead's "rejected" status — those are mostly dead numbers): last 7 days ${week.n}${recent.length ? ` — ${recent.join("; ")}` : ""} · last 30 days ${R.n} from ${R.people} ${R.people === 1 ? "person" : "people"}${R.n ? ` (where: ${rejCounts(R.where, REJ_WHERE_LABEL)}; why: ${rejCounts(R.reasons, REJ_REASON_LABEL)})` : ""} · all time ${R.ever}. Where they stand now — a no is fresh for ${REJ_FRESH_DAYS} days, then it cools off and they may be open again; interest since (a reply that isn't a no, a booked call) ends it: fresh ${R.states.fresh.n} · cooled off, could try again ${R.states.cooled.n} · interested again since ${R.states.back.n} · asked not to be contacted ${R.states.dnc.n} (never cools off).${untagged.length ? ` Asked not to be contacted but not tagged DNC yet — so a call run can still pick them up: ${untagged.length} — ${untagged.slice(0, 8).map((p) => `${p.name || "?"} (${p.company || "?"}, id ${p.id})`).join("; ")}.` : ""} The tally: {"type":"rejection_report"}; who: find {"rejected":{…}}.`
       );
     }
   }
@@ -26767,6 +26794,8 @@ function parseAgentReply(raw) {
         /* the pipeline numbers as a card — shown, not a change to approve */
         const report = all.find((x) => x?.type === "pipeline_report") || null;
         const nurtureReport = all.find((x) => x?.type === "nurture_report") || null;
+        /* the rejection tally, likewise — counted by the app */
+        const rejReport = all.find((x) => x?.type === "rejection_report") || null;
         const projReport = all.find((x) => x?.type === "projection_report") || null;
         /* a what-if with numbers in it, worked out by the app on its own card */
         const whatIf = all.find((x) => x?.type === "what_if") || null;
@@ -26784,11 +26813,11 @@ function parseAgentReply(raw) {
         const gamePlan = all.find((x) => x?.type === "start_game_plan" && (arr(x.ids).length || String(x.id || "").trim())) || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "projection_report", "what_if", "start_next_steps", "search_notes", "start_deal_check", "start_game_plan", "start_objections", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "rejection_report", "projection_report", "what_if", "start_next_steps", "search_notes", "start_deal_check", "start_game_plan", "start_objections", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : objections ? "Reading your calls for the objections:" : whatIf ? "Here's how that works out:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}), ...(objections ? { objections } : {}), ...(whatIf ? { whatIf, whatIfs } : {}) };
+        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : rejReport ? "Here's the tally:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : objections ? "Reading your calls for the objections:" : whatIf ? "Here's how that works out:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(rejReport ? { rejReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}), ...(objections ? { objections } : {}), ...(whatIf ? { whatIf, whatIfs } : {}) };
       }
     } catch (e) {
       /* fall through to plain text */
@@ -26844,6 +26873,7 @@ Rules:
 - GAME PLANS — how to approach, follow up with, call, or get a meeting with a specific person (or whoever they pointed to) is a game plan: use start_game_plan with their id, rather than writing the plan in the reply. If their id isn't in CRM DATA, look them up with the query tool first.
 - COLD FEET — someone who booked a discovery call or got a proposal and then stalled, hesitated or went quiet: whether it's still a go, needs nurturing or isn't pushing through is a judgement from their notes and history, so use start_deal_check (with the ids of the ones they name) rather than answering from the CRM DATA.
 - LINKEDIN CONNECTIONS — "who did I connect with on LinkedIn (recently, this week, in the last 30 days)", "who accepted my request" is about when their LinkedIn status became connected: use find with {"liStatus":["connected"],"liStatusWithinDays":N} (0 = today). Not touchedWithinDays — that's touches you logged, and most people who accept never get one. "…that I haven't messaged (yet / since)" adds "notTouched":{"channels":["linkedin_message"],"since":"connected"}; "…that I haven't followed up with at all" adds "notTouched":{"since":"connected"}. The LINKEDIN line in the CRM DATA has the counts.
+- REJECTIONS — "how many rejections / no's did I get (this week / this month)", "tally my rejections", "where do I get rejected most", "why are people saying no" → {"type":"rejection_report"} with the period they asked about ({"withinDays":7}, {"from":…,"to":…}, "all"; leave it out for the last 30 days): the app counts them on a card — never count them yourself. "Who rejected me…", "who said no on LinkedIn / at the proposal / because they have someone in-house" → find with rejected and a spec. A rejection is what THEY said: the call outcome "Not interested" (or "Not interested — but qualified", a not-now) or your notes — "not interested", "no thanks", "they already have someone in-house", "put me on the do-not-call list". Never the closed status, nor a lead's "rejected" status — those are mostly wrong or dead numbers — and never someone who's left the company. It's about recency: a no is fresh for 30 days, then it cools off and they may be open again — "who can I try again" is {"rejected":{"state":"cooled"}}, and say when a fresh no cools off; anyone interested since (a reply that isn't a no, a call with real interest or a booking) isn't a rejection any more. Asked not to be contacted never cools off: never put them on a call run or suggest contacting them that way — and when the REJECTIONS line lists some not tagged DNC yet, offer to tag them so call runs leave them out: {"type":"tag_where","criteria":{"rejected":{"reasons":["dnc"]},"dnc":false},"add":["do-not-call"]} (a change to approve).
 - REPLIES — "who replied (to my LinkedIn messages / emails / calls) today / this week", "who got back to me", "who called me back" is find's replied with a spec: {"replied":{"channels":["linkedin"],"withinDays":0}}. The app reads your touch notes for them writing back ("He replied to my LinkedIn message — he said Yes") and counts calls they made to you; the REPLIES line in the CRM DATA has today's. Never answer it with "replied":true — that's anyone who has ever answered on any channel (a call you spoke on sets it), which is how a reply-to-LinkedIn question came back with people who had only been messaged. Don't add touched for the message you sent: the reply is the question. "No reply on LinkedIn yet" is notReplied with the same spec.
 - TOUCH HISTORY — who did or didn't get a call, an email, a LinkedIn message or any touch (ever, since connecting, in the last N days, how many times), emailed but never called, messaged with no reply: that's find's touched / notTouched / replied. Never work it out by reading people's touch points with query or get, and never answer it as a list in your reply — the find card is the answer. To write to them, draft_emails ("channel":"linkedin" for LinkedIn messages) with the same criteria.
 - CALLS TODAY — how many dials or calls they made today (or on a day), how many they reached: answer from CALLS TODAY in the CRM DATA — never count them yourself from the contacts. Calls made while no call run was going (they forgot to press play, or kept calling after they stopped) aren't in their past call runs: say how many there are and propose add_calls_to_run for that day, which puts them in. When all of them are already in a run, say so and propose nothing.
@@ -27093,6 +27123,377 @@ function replySpecWords(spec, neg) {
   if (neg) return `no reply${sp(where)}${sp(when)}${when ? "" : " yet"}`;
   return `${lo != null && lo > 1 ? `replied ${lo}+ times` : "replied"}${sp(where)}${sp(when)}`;
 }
+/* ---- rejections, read from what was said ----
+   A "no" lives in three places: the call outcome you picked ("Not
+   interested", or "Not interested — but qualified" for a not-now), the note
+   on a call that connected ("he said he's not interested", "they already
+   have a marketing person", "put him on the DO NOT CALL LIST"), and the note
+   you add to a message ("He replied and said 'No thanks'"). Each touch point
+   is read clause by clause for THEM turning you down — not you ("I'm not
+   interested in…"), not a maybe ("to see if they're still not interested"),
+   not a no from before ("said no last time"), not someone who's left the
+   company, and never a call that didn't connect (a wrong number's "delete my
+   number" is no answer to you). The closed status isn't a no: most closes
+   are dead numbers — and a lead's "rejected" status is that close, mirrored.
+   Where: the stage the deal had got to that day — before anything was
+   booked it's the channel (a cold call, LinkedIn, email…), after that the
+   discovery call, talks or the proposal. Why: read from the same note.
+   It's about recency: a no is fresh for 30 days, then it cools off — they
+   may be open again. Interest since (a reply that isn't a no, a call that
+   got real interest or a booking, a meeting, the deal moving on) means it's
+   over. Asked not to be contacted never cools off. */
+const REJ_FRESH_DAYS = 30;
+const REJ_SRC = [
+  /* not interested */
+  String.raw`(?:\bnot|n['’]t|\b(?:isnt|wasnt|arent|werent|dont|doesnt|didnt|aint)|\bno\s+longer|\bnever)\s+(?:really\s+|that\s+|too\s+|very\s+|at\s+all\s+)?(?:interested|keen)\b`,
+  /* no thanks, said no */
+  String.raw`\bno,?\s*(?:thanks|thank\s*you|ty)\b`,
+  String.raw`\b(?:said|says|say|answered|replied|told\s+(?:me|us)|responded|came\s+back\s+with|gave\s+(?:me|us))\s+(?:a\s+|with\s+)?(?:hard\s+|firm\s+|flat\s+|polite\s+|clear\s+)?["“'‘]?\s*no\b(?!['’]|\s+(?:one|idea|problem|worries|issue|longer|doubt|more|matter|reply|response|answer|need|budget|thanks|thank)\b)`,
+  String.raw`\b(?:a|an)\s+(?:hard|firm|flat|polite|clear)\s+no\b`,
+  /* declined, turned down, passed */
+  String.raw`\b(?:declined|rejected|turned\s+(?:me|us|it|that|this|the\s+\w+|my\s+\w+|our\s+\w+)\s+down|turned\s+down|passed\s+on|pass(?:ed)?\s+for\s+now|not\s+(?:moving|going)\s+(?:ahead|forward)|won['’]?t\s+be\s+(?:moving|going)\s+(?:ahead|forward)|decided\s+(?:not\s+to|against)|not\s+(?:going|gonna)\s+(?:to\s+)?(?:proceed|go\s+ahead)|not\s+proceed(?:ing)?)\b`,
+  /* not for us, not a fit */
+  String.raw`\bnot\s+(?:for\s+(?:us|them|him|her|me)|(?:a|the)\s+(?:good\s+|right\s+|great\s+)?fit|what\s+(?:we|they)(?:['’]re|\s+are)\s+looking\s+for|relevant\s+(?:to|for)\s+(?:us|them|their))\b`,
+  /* not looking, not hiring */
+  String.raw`\bnot\s+(?:currently\s+|really\s+)?(?:looking\s+(?:for|to)|hiring|in\s+the\s+market|taking\s+on|open\s+to|accepting)\b`,
+  /* don't need it */
+  String.raw`\b(?:don['’]?t|do\s+not|doesn['’]?t|does\s+not|didn['’]?t|did\s+not)\s+(?:really\s+)?(?:need|require)\b`,
+  String.raw`\b(?:don['’]?t|do\s+not|doesn['’]?t|does\s+not)\s+want\s+(?:it|us|me|that|this|any|marketing|anything|to\s+(?:proceed|go\s+ahead|move\s+forward|continue|work\s+with|hear|be\s+contacted|talk))\b`,
+  String.raw`\b(?:no\s+need|not\s+needed|not\s+a\s+priority|no\s+use\s+for)\b`,
+  /* all good, covered */
+  String.raw`\b(?:they|we|he|she|i|his|hes)(?:['’]re|['’]s|\s+are|\s+is|\s+am|['’]m)?\s+(?:all|totally|fully|pretty)\s+(?:good|set|covered|sorted)\b`,
+  String.raw`\ball\s+(?:good|set|sorted)\s+for\s+(?:now|the\s+moment)\b`,
+  String.raw`\b(?:got|have|has|had)\s+(?:it|everything|that|this|marketing|it\s+all)\s+(?:all\s+)?(?:covered|sorted|handled|taken\s+care\s+of)\b`,
+  String.raw`\b(?:it['’]?s|it\s+is|everything['’]?s|everything\s+is)\s+(?:all\s+)?(?:covered|sorted|taken\s+care\s+of)\b`,
+  /* already have someone, in-house */
+  String.raw`\balready\s+(?:have|has|got|use|uses|using|work(?:s|ing)?\s+with|engaged|hired|signed\s+with|outsourc\w*)\s+(?:a\s+|an\s+|their\s+|our\s+|his\s+|her\s+)?(?:own\s+)?(?:someone|somebody|something|one\b|solution|system|process|setup|people|person|guy|girl|team|staff|in[- ]house|internal|agency|agencies|provider|partner|vendor|contractor|freelancer|designer|marketer|marketing|web|digital|creative|design|content|social|seo|copywriter|consultant|company|firm|resource|help)`,
+  String.raw`\b(?:already\s+)?(?:do|does|did|doing|done|handle[sd]?|handling|manage[sd]?|managing|cover(?:s|ed)?)\s+(?:it|things?|that|everything|this|something|all\s+of\s+it|it\s+all|marketing|design|(?:their|our|the)\s+\w+)\s+(?:internally|in[- ]house)\b`,
+  String.raw`\b(?:do|does|did|handle|handles|manage|manages|keep|keeps|run|runs|doing|done)\s+(?:it|everything|that|this|all\s+of\s+it|it\s+all|(?:their|our|the)\s+\w+|marketing|design)\s+in[- ]house\b`,
+  /* went with someone else */
+  String.raw`\b(?:went|go|going|gone|decided\s+to\s+go|chose\s+to\s+go|stay(?:ing|ed)?|stick(?:ing)?|stuck)\s+with\s+(?:another|a\s+different|someone\s+else|somebody\s+else|a\s+competitor|their\s+(?:current|existing|own|usual|old)|the\s+other|an\s+agency|another\s+agency|a\s+cheaper|a\s+local|other)\b`,
+  String.raw`\b(?:chose|picked|selected|hired|signed\s+with|found|engaged|went\s+for)\s+(?:another|a\s+different|someone\s+else|somebody\s+else|a\s+competitor|an\s+agency|another\s+agency|a\s+cheaper|a\s+local|a\s+freelancer)\b`,
+  /* budget */
+  String.raw`\b(?:no|not\s+enough|zero|out\s+of|tight|limited|no\s+more)\s+budget\b(?!\s+(?:issues?|problems?|concerns?|worries|constraints?))|\bbudget\s+(?:is\s+|was\s+|['’]s\s+)?(?:tight|limited|frozen|cut|gone|spent|allocated|used\s+up)\b|\b(?:no|not\s+(?:enough|a\s+bit\s+of|any|much))\s+(?:resources|money|funds|funding)\b|\b(?:can['’]?t|cannot|could\s+not|couldn['’]?t)\s+afford\b|\btoo\s+(?:expensive|pricey|costly|dear)\b|\bout\s+of\s+(?:our|their|his|her|the)\s+(?:price\s+range|budget)\b`,
+  /* not right now */
+  String.raw`\bnot\s+(?:right\s+)?now\b|\bnot\s+at\s+(?:the|this)\s+(?:moment|time|stage|point)\b|\bnot\s+this\s+(?:year|quarter|month|time|round)\b|\bmaybe\s+(?:later|next\s+(?:year|quarter|month)|in\s+the\s+new\s+year)\b`,
+  /* asked not to be contacted */
+  String.raw`\b(?:do\s+not|don['’]?t|dont|never|stop|quit)\s+(?:call|calling|ring|ringing|phone|phoning|contact|contacting|email|emailing|e-mail|message|messaging|text|texting|dm|reach(?:ing)?\s+out)\b`,
+  String.raw`\b(?:dnc|d\.n\.c\.?)(?=\W|$)`,
+  String.raw`\b(?:remove|removed|take|took|taken|delete|deleted)\s+(?:me\s+|him\s+|her\s+|them\s+|us\s+|(?:my|his|her|their|our)\s+(?:number|details|email|name|contact)\s+)?(?:from|off)\s+(?:the\s+|your\s+|my\s+|our\s+|this\s+|his\s+|her\s+|their\s+|all\s+)?(?:list|lists|database|system|records|calls|emails|mailing\s+list|call\s+list)\b`,
+  String.raw`\bunsubscrib\w*|\bopt(?:ed)?[- ]out\b|\bleave\s+(?:me|us|them|him|her)\s+alone\b|\b(?:asked|told)\s+(?:me|us)\s+not\s+to\s+(?:call|contact|email|message|reach\s+out)\b`,
+  /* hung up */
+  String.raw`\b(?:hung|hanged|hunged|hangs|hang)\s+up\b|\bhang-?up\b|\bcut\s+(?:me|the\s+call)\s+(?:off|short)\b`,
+];
+const REJ_RE = new RegExp(REJ_SRC.join("|"), "i");
+/* put off — "call them back next year they said", "happy to get back to me
+   in the new year" — a not-now only when it's theirs: the clause says they
+   said it ("call back in 14 days" alone is your own plan) */
+const REJ_DEFER = /\b(?:next\s+year|(?:in|after)\s+the\s+new\s+years?|after\s+the\s+(?:holidays|new\s+year|break)|(?:in|after)\s+(?:\d+|a\s+few|a\s+couple\s+of|two|three|six)\s+months)\b/i;
+const REJ_THEIRS = /\b(?:said|says|asked|told|happy\s+to|wants?\s+(?:me|us)\s+to)\b/i;
+/* a maybe, a what-if or a question about it — not a no */
+const REJ_IFFY = /\b(?:if|whether|unless|in case|incase|even if|what if|see if|check if|wonder(?:ing)? if|might|may|probably|possibly|assume|assuming|guess|expect|expecting|worried|afraid|hope|hoping|hopefully)\b/i;
+/* a no from before, brought up now */
+const REJ_BEFORE = /\b(?:last time|previously|originally|at first|initially|used to|in the past)\b/i;
+/* you, not them: "I'm not interested in…", "we passed on…" */
+const REJ_SELF_PRE = /\b(?:i|we)(?:['’](?:m|re|ve|d|ll))?\b(?:\s+\S+){0,2}\s*$/i;
+/* …unless it's them, quoted: "he replied: we went with another agency" */
+const REJ_QUOTED = /\b(?:said|says|say|replied|responded|wrote|answered|told\s+(?:me|us)|texted|messaged|emailed|mentioned|explained)(?:\s+back)?\s*[:,—–-]?\s*["“'‘]?\s*(?:that\s+)?(?:i|we)(?:['’](?:m|re|ve|d|ll))?\b(?:\s+\S+){0,2}\s*$/i;
+const REJ_NOT_A_NO = /\b(?:not|never|wasn['’]?t|isn['’]?t)\s+(?:a\s+)?$/i;
+/* the DNC registry, a time not to ring — not them asking you to stop */
+const REJ_DNC_ASIDE = /\b(?:not\s+on|checked|check(?:ing)?)\s+(?:the\s+)?(?:dnc|do\s+not\s+call)\b|\b(?:dnc|do\s+not\s+call)\s+(?:registry|register|check(?:ed)?|status|lookup)\b/i;
+const REJ_DNC_WHEN = /^\W{0,3}(?:\w+\s+){0,2}(?:before|after|until|till|between|during|directly|through|via|on\s+(?:weekends?|mon|tue|wed|thu|fri|sat|sun)|in\s+the\s+(?:morning|afternoon|evening)|at\s+(?:night|lunch|work)|too\s+(?:early|late)|(?:the\s+)?(?:main\s+line|office|landline|reception|switchboard))/i;
+/* gone from the company, or the wrong person — not a no to you */
+const REJ_LEFT = /\b(?:no\s+longer\s+(?:works?|working|with|at|there|employed|in\s+(?:the|that)\s+role)|(?:has\s+|had\s+)?left\s+(?:the\s+)?(?:company|business|firm|role|organi[sz]ation|job)|not\s+with\s+(?:the\s+)?(?:company|business|them)\s+any\s*more|moved\s+on\s+from|(?:has\s+)?retired|passed\s+away|wrong\s+(?:person|contact|number)|not\s+the\s+right\s+(?:person|contact))\b/i;
+const rejClauses = (text) =>
+  String(text || "")
+    .split(/(?<=[.!?])\s+|\n+|;|\s+but\s+|\s+however\s+/i)
+    .map((x) => x.trim())
+    .filter(Boolean);
+/* the words in a clause that are them saying no — "" for none */
+function rejClauseHit(cl) {
+  const s = String(cl || "");
+  if (!s || /\?\s*["”']?\s*$/.test(s)) return "";
+  const re = new RegExp(REJ_RE.source, "gi");
+  for (const m of s.matchAll(re)) {
+    const pre = s.slice(Math.max(0, m.index - 60), m.index);
+    const post = s.slice(m.index + m[0].length, m.index + m[0].length + 40);
+    if (REJ_IFFY.test(pre) || (REJ_SELF_PRE.test(pre.slice(-30)) && !REJ_QUOTED.test(pre)) || REJ_NOT_A_NO.test(pre)) continue;
+    if (REJ_BEFORE.test(pre) || REJ_BEFORE.test(post)) continue;
+    if (/^(?:do\s+not|don['’]?t|dont|never|stop|quit|dnc|d\.n\.c)/i.test(m[0]) && (REJ_DNC_WHEN.test(post) || REJ_DNC_ASIDE.test(s))) continue;
+    return m[0];
+  }
+  const d = s.match(REJ_DEFER);
+  if (d && REJ_THEIRS.test(s)) {
+    const pre = s.slice(Math.max(0, d.index - 60), d.index);
+    if (!REJ_IFFY.test(pre) && !(REJ_SELF_PRE.test(pre.slice(-30)) && !REJ_QUOTED.test(pre)) && !/\b(?:i|we)(?:['’](?:ll|d))?\s+(?:will\s+|might\s+|can\s+|could\s+|should\s+)?(?:call|try|reach|follow|check|email|message)\b/i.test(pre)) return d[0];
+  }
+  return "";
+}
+/* why, in the order a reason wins: asked not to be contacted, then went
+   elsewhere, then has someone … — "none" when the note doesn't say */
+const REJ_REASONS = [
+  ["dnc", /\b(?:do\s+not|don['’]?t|dont|never|stop|quit)\s+(?:call|calling|ring|phone|contact|contacting|email|emailing|message|messaging|text|dm|reach(?:ing)?\s+out)\b|\bdnc\b|\b(?:remove|removed|take|took|delete|deleted)\b[^.]{0,30}\b(?:from|off)\b[^.]{0,20}\b(?:list|lists|database|system|records)\b|\bunsubscrib|\bopt(?:ed)?[- ]out\b|\bleave\s+(?:me|us|them|him|her)\s+alone\b|\bnot\s+to\s+(?:call|contact|email|message)\b/i],
+  ["elsewhere", /\b(?:went|go|going|gone|stay(?:ing|ed)?|stick(?:ing)?|stuck)\s+with\s+(?:another|a\s+different|someone\s+else|somebody\s+else|a\s+competitor|their\s+(?:current|existing|own|usual|old)|the\s+other|an\s+agency|another\s+agency|a\s+cheaper|a\s+local|other)\b|\b(?:chose|picked|selected|hired|signed\s+with|found|engaged|went\s+for)\s+(?:another|a\s+different|someone\s+else|somebody\s+else|a\s+competitor|an\s+agency|another\s+agency|a\s+cheaper|a\s+local|a\s+freelancer)\b|\bcompetitor\b/i],
+  ["timing", /\b(?:good|set|sorted|covered|interested|thanks)\s+(?:for\s+now|for\s+the\s+moment|right\s+now|at\s+the\s+moment)\b|\bnext\s+year\b|\bnew\s+years?\b|\b(?:in|after)\s+(?:\d+|a\s+few|a\s+couple\s+of|two|three|six)\s+months\b/i],
+  ["has", /\balready\s+(?:have|has|got|use|uses|using|work(?:s|ing)?\s+with|engaged|hired|outsourc|handle)|\bin[- ]house\b|\binternally\b|\bsomething\s+in\s+place\b|\b(?:have|has|got)\s+(?:an?\s+|their\s+own\s+|our\s+own\s+)?(?:agency|marketing\s+(?:person|team|guy|manager|department|agency)|designer|team\s+for\s+(?:that|it))\b|\b(?:got|have|has)\s+(?:it|everything|that)\s+(?:all\s+)?covered\b|\ball\s+covered\b|\btaken\s+care\s+of\b/i],
+  ["budget", /\bbudget|\bafford|\bresources\b|\btoo\s+(?:expensive|pricey|costly)|\bpric(?:e|es|ing|ey)\b|\bcost(?:s|ly)?\b|\bcheaper\b|\bmoney\b|\bfunds?\b/i],
+  ["noneed", /\b(?:all|totally|fully|pretty)\s+(?:good|set|sorted)\b|\b(?:don['’]?t|do\s+not|doesn['’]?t|does\s+not|didn['’]?t|did\s+not)\s+(?:really\s+)?(?:need|require)\b|\bno\s+need\b|\bnot\s+needed\b|\bnot\s+a\s+priority\b|\bhappy\s+with\s+(?:what|their|our|the|how)\b|\bno\s+use\s+for\b|\bnot\s+(?:currently\s+)?(?:looking\s+(?:for|to)|hiring|in\s+the\s+market|taking\s+on)\b/i],
+  ["fit", /\bnot\s+(?:a|the)\s+(?:good\s+|right\s+|great\s+)?fit\b|\bnot\s+for\s+(?:us|them)\b|\bnot\s+what\s+(?:we|they)|\bnot\s+relevant\b|\btoo\s+(?:small|big|large)\b|\bwrong\s+fit\b/i],
+  ["timing", /\bnot\s+(?:right\s+)?now\b|\bnot\s+at\s+(?:the|this)\s+(?:moment|time|stage|point)\b|\bnot\s+this\s+(?:year|quarter|month|time)\b|\bmaybe\s+later\b|\bnext\s+(?:year|quarter)\b|\b(?:too|very|really|so)\s+busy\b|\bbad\s+time\b|\bnew\s+year\b/i],
+  ["hungup", /\b(?:hung|hanged|hunged|hangs|hang)\s+up\b|\bhang-?up\b|\bcut\s+(?:me|the\s+call)\s+(?:off|short)\b/i],
+];
+const REJ_REASON_LABEL = { has: "Already have someone", elsewhere: "Went with someone else", budget: "Budget / price", noneed: "Don't need it", fit: "Not a fit", timing: "Not right now", dnc: "Do not contact", hungup: "Hung up", none: "No reason given" };
+/* one no's reason, as said: "Do not call" for a do-not-call */
+const rejReasonLabel = (e) => (e?.reason === "dnc" ? { call: "Do not call", email: "Do not email", linkedin: "Do not message", text: "Do not text" }[e.dncOn] || "Do not contact" : REJ_REASON_LABEL[e?.reason] || "");
+function rejReason(primary, others = []) {
+  const plain = (others || []).filter((c) => c && !REJ_IFFY.test(c) && !/\?/.test(c));
+  for (const txt of [primary, ...plain].filter(Boolean)) {
+    const hit = REJ_REASONS.find(([, re]) => re.test(txt));
+    if (hit) return hit[0];
+  }
+  return "none";
+}
+/* which channel asking-not-to-be-contacted was about */
+const rejDncOn = (txt, lane = "") =>
+  /\b(?:call|calling|ring|phone|dnc|d\.n\.c)\b/i.test(txt) ? "call" : /\b(?:email|emailing|e-mail|mailing|unsubscrib)/i.test(txt) ? "email" : /\b(?:linkedin|inmail|dm)\b/i.test(txt) ? "linkedin" : /\b(?:message|messaging|text|texting|sms)\b/i.test(txt) && ["linkedin", "text", "social"].includes(lane) ? lane : "all";
+/* where in the pipeline: the channel while it was outreach, else the stage */
+const REJ_WHERES = ["call", "linkedin", "email", "text", "social", "meeting", "other", "discovery", "talks", "proposal"];
+const REJ_WHERE_LABEL = { call: "Cold call", linkedin: "LinkedIn", email: "Email", text: "Text", social: "Social", meeting: "In person", other: "Other", discovery: "Discovery call", talks: "In talks", proposal: "Proposal" };
+const REJ_WHERE_WORDS = { call: "on a cold call", linkedin: "on LinkedIn", email: "by email", text: "by text", social: "on social", meeting: "in person", other: "", discovery: "at the discovery call", talks: "in talks", proposal: "at the proposal" };
+/* how far the deal had got on a day: proposal, talks, discovery — or outreach */
+function rejStageAt(rec, day) {
+  const c = rec && typeof rec === "object" ? rec : {};
+  const hist = (Array.isArray(c.history) ? c.history : []).filter((e) => e && typeof e === "object");
+  const at = (e) => stampDay(e.at) || "";
+  const by = (d) => d && d <= day;
+  const tags = tagsOf(c).map(normTag);
+  const marks = hist.filter((e) => /Proposal sent/.test(String(e.text || "")) && !/undone/.test(String(e.text || "")));
+  if (marks.some((e) => by(at(e))) || (tags.includes(PROPOSAL_TAG) && !marks.length)) return "proposal";
+  const moved = (re) => hist.some((e) => e.kind === "status" && re.test(String(e.text || "")) && by(at(e)));
+  const said = (re) => hist.some((e) => e.kind === "status" && re.test(String(e.text || "")));
+  if (moved(/→\s*(?:ongoing|interview|final round|offer)/i) || (/^(?:ongoing|interview|final round|offer)$/.test(c.status || "") && !said(/→\s*(?:ongoing|interview|final round|offer)/i))) return "talks";
+  const tps = (Array.isArray(c.touchpoints) ? c.touchpoints : []).filter((t) => t && isIsoDay(t.date));
+  if (moved(/→\s*(?:discovery call|screening)/i) || tps.some((t) => by(t.date) && ((isCallTouch(t) && callConnected(t) && callInfo(t).stage === "booked") || isMeetingTouch(t)))) return "discovery";
+  if (/^(?:discovery call|screening)$/.test(c.status || "") && !said(/→\s*(?:discovery call|screening)/i)) return "discovery";
+  return "outreach";
+}
+const REJ_CACHE = new WeakMap();
+/* every no on a record, oldest first: { date, at, touchId, channel, where,
+   stage, reason, soft, dnc, dncOn, said, from: "outcome" | "note",
+   callStage } — one per touch point */
+function touchRejections(rec) {
+  if (!rec || typeof rec !== "object") return [];
+  const hit = REJ_CACHE.get(rec);
+  if (hit && hit.tps === rec.touchpoints && hit.hist === rec.history && hit.tags === rec.tags && hit.status === rec.status) return hit.list;
+  const out = [];
+  (rec.touchpoints || []).forEach((t) => {
+    if (!t || typeof t !== "object" || !isIsoDay(t.date)) return;
+    const call = isCallTouch(t);
+    const info = call ? callInfo(t) : null;
+    /* a call that didn't connect heard nothing from them */
+    if (call && !info.connected) return;
+    const lane = /email/i.test(t.channel || "") ? "email" : laneOf(t.channel);
+    const note = String(t.note || "");
+    const own = call ? note.split(" — ").slice(1).join(" — ") : /^(follow-up #\d+|🔁|engaged with a post|linkedin — messaged|sent a linkedin message|emailed)/i.test(note) ? "" : note;
+    const clauses = [tpMemo(t), own].filter(Boolean).flatMap(rejClauses);
+    if (clauses.some((cl) => REJ_LEFT.test(cl))) return;
+    const said0 = call && ["notinterested", "qualified"].includes(info.outcome) ? "outcome" : "";
+    let said = "";
+    let channel = lane;
+    if (said0) said = clauses.filter((cl) => !REJ_IFFY.test(cl)).join(" ") || callOutcome(info.outcome)?.label || "Not interested";
+    else {
+      const cl = clauses.find((x) => rejClauseHit(x));
+      if (!cl) return;
+      said = cl;
+      channel = replyChannel(cl, lane);
+    }
+    const reason0 = rejReason(said0 ? "" : said, clauses);
+    const reason = reason0 === "none" && info?.outcome === "qualified" ? "timing" : reason0;
+    const stage = rejStageAt(rec, t.date);
+    out.push({
+      date: t.date,
+      at: t.at || "",
+      touchId: t.id,
+      channel,
+      stage,
+      where: stage === "outreach" ? (REJ_WHERES.includes(channel) ? channel : "other") : stage,
+      reason,
+      soft: reason === "timing" || info?.outcome === "qualified",
+      dnc: reason === "dnc",
+      dncOn: reason === "dnc" ? rejDncOn(clauses.join(" "), lane) : "",
+      said: clip(said, 140),
+      from: said0 || "note",
+      callStage: call ? info.stage || "" : "",
+    });
+  });
+  out.sort((a, b) => a.date.localeCompare(b.date) || (a.at || "").localeCompare(b.at || ""));
+  REJ_CACHE.set(rec, { tps: rec.touchpoints, hist: rec.history, tags: rec.tags, status: rec.status, list: out });
+  return out;
+}
+/* Where a no stands now. back: interested again since · dnc: asked not to
+   be contacted (never cools off) · fresh: said no in the last 30 days ·
+   cooled: 30+ days ago — they may be open again. */
+function rejectionNow(rec, acc = null) {
+  const ev = touchRejections(rec);
+  if (!ev.length) return null;
+  const last = ev[ev.length - 1];
+  const after = (d, at) => !!d && (d > last.date || (d === last.date && !!at && !!last.at && at > last.at));
+  const rejIds = new Set(ev.map((e) => e.touchId));
+  let back = "";
+  const mark = (d) => {
+    if (d > back) back = d;
+  };
+  touchReplies(rec).forEach((r) => {
+    if (!rejIds.has(r.touchId) && !rejClauseHit(r.said || "") && after(r.date, r.at)) mark(r.date);
+  });
+  (rec.touchpoints || []).forEach((t) => {
+    if (!t || !isIsoDay(t.date) || rejIds.has(t.id)) return;
+    if (((isCallTouch(t) && callConnected(t) && ["interest", "booked"].includes(callInfo(t).stage)) || isMeetingTouch(t)) && after(t.date, t.at)) mark(t.date);
+  });
+  (Array.isArray(rec.history) ? rec.history : []).forEach((e) => {
+    if (!e || typeof e !== "object") return;
+    const moved = e.kind === "status" && /→\s*(?:replied|discovery call|screening|ongoing|interview|final round|offer)/i.test(String(e.text || ""));
+    const proposal = /Proposal sent/.test(String(e.text || "")) && !/undone/.test(String(e.text || ""));
+    if ((moved || proposal) && after(stampDay(e.at), e.at)) mark(stampDay(e.at));
+  });
+  const dncEv = [...ev].reverse().find((e) => e.dnc) || null;
+  const dnc = !!dncEv || (acc !== undefined && isDnc(rec, acc || {}));
+  const days = Math.max(0, daysSince(last.date));
+  const state = back ? "back" : dnc ? "dnc" : days <= REJ_FRESH_DAYS ? "fresh" : "cooled";
+  return { state, last, days, count: ev.length, back, dnc, dncOn: dncEv?.dncOn || (dnc ? "call" : ""), coolsOn: state === "fresh" ? addDays(last.date, REJ_FRESH_DAYS + 1) : "" };
+}
+/* "said no 3d ago — fresh until Jan 2", "said no 45 days ago — could try again" */
+function rejStateWords(now) {
+  if (!now) return "";
+  const ago = now.days === 0 ? "today" : now.days === 1 ? "yesterday" : `${now.days} days ago`;
+  if (now.state === "back") return `interested again since ${pcDay(now.back)}`;
+  if (now.state === "dnc") return now.dncOn === "call" ? "asked not to be called — never cools off" : now.dncOn === "email" ? "asked not to be emailed — never cools off" : now.dncOn === "linkedin" ? "asked not to be messaged on LinkedIn — never cools off" : now.dncOn === "text" ? "asked not to be texted — never cools off" : "asked not to be contacted — never cools off";
+  if (now.state === "fresh") return `said no ${ago} — fresh until ${pcDay(now.coolsOn)}`;
+  return `said no ${ago} — cooled off, could try again`;
+}
+const REJ_STATE_LABEL = { fresh: "Fresh", cooled: "Cooled off", back: "Interested again", dnc: "Do not contact" };
+/* the spec's words → keys */
+const REJ_WHERE_ALIASES = { "cold call": "call", "cold calls": "call", phone: "call", calls: "call", "phone call": "call", li: "linkedin", "linked in": "linkedin", emails: "email", "e mail": "email", "cold email": "email", sms: "text", texts: "text", "in person": "meeting", meetings: "meeting", "discovery call": "discovery", "discovery calls": "discovery", screening: "discovery", booked: "discovery", meeting_booked: "discovery", ongoing: "talks", "in talks": "talks", negotiation: "talks", negotiating: "talks", interview: "talks", proposals: "proposal", "proposal stage": "proposal", "proposal sent": "proposal", quote: "proposal", quotes: "proposal" };
+const normRejWhere = (v) => {
+  const s = String(v || "").trim().toLowerCase().replace(/_/g, " ");
+  const k = REJ_WHERE_ALIASES[s] || s;
+  if (REJ_WHERES.includes(k)) return k;
+  const tk = normTouchKind(s);
+  return tk ? (tk.startsWith("linkedin") ? "linkedin" : tk) : "";
+};
+const REJ_REASON_ALIASES = { "in house": "has", inhouse: "has", "in-house": "has", "has someone": "has", "have someone": "has", "already have": "has", "already have someone": "has", agency: "has", covered: "has", competitor: "elsewhere", "someone else": "elsewhere", "went elsewhere": "elsewhere", "went with someone else": "elsewhere", other: "elsewhere", price: "budget", money: "budget", cost: "budget", expensive: "budget", "too expensive": "budget", "no need": "noneed", "all good": "noneed", "dont need": "noneed", "don't need": "noneed", "not needed": "noneed", need: "noneed", "not a fit": "fit", "bad fit": "fit", "wrong fit": "fit", "not right now": "timing", "not now": "timing", later: "timing", busy: "timing", "do not call": "dnc", "do not contact": "dnc", "don't call": "dnc", remove: "dnc", unsubscribe: "dnc", "hung up": "hungup", "hang up": "hungup", hangup: "hungup", "no reason": "none", unknown: "none" };
+const normRejReason = (v) => {
+  const s = String(v || "").trim().toLowerCase().replace(/_/g, " ");
+  const k = REJ_REASON_ALIASES[s] || s;
+  return REJ_REASON_LABEL[k] ? k : "";
+};
+const normRejState = (v) => {
+  const s = String(v || "").trim().toLowerCase().replace(/_/g, " ");
+  if (!s || ["any", "all", "ever"].includes(s)) return "";
+  if (["fresh", "recent", "new", "recently"].includes(s)) return "fresh";
+  if (["cooled", "cooled off", "cool", "cold", "old", "stale", "expired", "retry", "try again", "could try again", "open again", "reapproach", "re-approach"].includes(s)) return "cooled";
+  if (["back", "interested again", "came back", "revived", "superseded", "warmed up"].includes(s)) return "back";
+  if (["dnc", "do not call", "do not contact", "dont contact", "never"].includes(s)) return "dnc";
+  if (["current", "active", "still", "standing", "still no", "live"].includes(s)) return "current";
+  return "?";
+};
+/* the nos that fit a spec (where, reasons, when — as touched — and where
+   they stand now), oldest first — null when it can't apply */
+function rejSpecHits(rec, spec, acc = null) {
+  const s = spec && typeof spec === "object" ? spec : {};
+  const wheres = [...arr(s.where), ...arr(s.stages), ...arr(s.stage), ...arr(s.channels), ...arr(s.channel)].map(normRejWhere).filter(Boolean);
+  const reasons = [...arr(s.reasons), ...arr(s.reason)].map(normRejReason).filter(Boolean);
+  const since = touchSince(rec, s.since);
+  if (since === null) return null;
+  const w = num(s.withinDays);
+  const from = [since, isIsoDay(s.from) ? s.from : "", w != null ? addDays(today(), -Math.max(0, Math.round(w))) : ""].filter(Boolean).sort().pop() || "";
+  const to = isIsoDay(s.to) ? s.to : "";
+  const soft = s.soft === true || s.soft === "true" ? true : s.soft === false || s.soft === "false" ? false : null;
+  const hits = touchRejections(rec).filter((e) => (!from || e.date >= from) && (!to || e.date <= to) && (!wheres.length || wheres.includes(e.where)) && (!reasons.length || reasons.includes(e.reason)) && (soft === null || e.soft === soft));
+  const want = normRejState(s.state);
+  if (want && want !== "?" && hits.length) {
+    const now = rejectionNow(rec, acc);
+    const ok = now && (want === "current" ? now.state === "fresh" || now.state === "dnc" : now.state === want);
+    if (!ok) return [];
+  }
+  return hits;
+}
+const REJ_STATE_WORDS = { fresh: "still fresh (in the last 30 days)", cooled: "cooled off (30+ days ago), could try again", back: "interested again since", dnc: "asked not to be contacted", current: "still a no (fresh, or asked not to be contacted)" };
+function rejSpecWords(spec, neg) {
+  const s = spec && typeof spec === "object" ? spec : {};
+  const wheres = [...new Set([...arr(s.where), ...arr(s.stages), ...arr(s.stage), ...arr(s.channels), ...arr(s.channel)].map(normRejWhere).filter(Boolean))];
+  const reasons = [...new Set([...arr(s.reasons), ...arr(s.reason)].map(normRejReason).filter(Boolean))];
+  const where = wheres.map((x) => REJ_WHERE_WORDS[x]).filter(Boolean).join(" or ");
+  const when = touchWhenWords(s);
+  const st = normRejState(s.state);
+  const sp = (x) => (x ? ` ${x}` : "");
+  if (neg) return `didn't say no${sp(where)}${sp(when)}`;
+  const lo = num(s.min);
+  return `${lo != null && lo > 1 ? `said no ${lo}+ times` : "said no"}${sp(where)}${sp(when)}${reasons.length ? ` (${reasons.map((r) => REJ_REASON_LABEL[r].toLowerCase()).join(" or ")})` : ""}${st && st !== "?" ? ` — ${REJ_STATE_WORDS[st]}` : st === "?" ? ` — “${clip(s.state, 20)}” (not understood — left out)` : ""}`;
+}
+/* ---- the tally: every no in a period — where and why — and where everyone
+   who's said no stands now. The card, the CRM DATA line and a find all count
+   with these, so they always agree. ---- */
+function rejPeriod(o = {}) {
+  const raw = o && typeof o === "object" ? o.period : undefined;
+  if (raw === "all" || o?.all === true || raw?.all === true) return { from: "", to: "", all: true, withinDays: null, label: "all time" };
+  const p = raw && typeof raw === "object" ? raw : o || {};
+  if (isIsoDay(p.from) || isIsoDay(p.to)) {
+    const from = isIsoDay(p.from) ? p.from : "";
+    const to = isIsoDay(p.to) ? p.to : "";
+    return { from, to, all: false, withinDays: null, label: from && to ? `${pcDay(from)} – ${pcDay(to)}` : from ? `since ${pcDay(from)}` : `up to ${pcDay(to)}` };
+  }
+  const w = num(p.withinDays);
+  const d = w != null ? Math.max(0, Math.round(w)) : REJ_FRESH_DAYS;
+  return { from: addDays(today(), -d), to: "", all: false, withinDays: d, label: d === 0 ? "today" : `last ${d} day${d === 1 ? "" : "s"}` };
+}
+function rejectionTally(st, opt = {}) {
+  const o = opt && typeof opt === "object" ? opt : {};
+  const P = rejPeriod(o);
+  const scope = o.scope && typeof o.scope === "object" && !Array.isArray(o.scope) && Object.keys(o.scope).length ? o.scope : null;
+  const people = findPeople(st, { includeClosed: true, rejected: true, ...(scope || {}), limit: undefined });
+  const inP = (d) => (!P.from || d >= P.from) && (!P.to || d <= P.to);
+  const rows = [];
+  const states = { fresh: [], cooled: [], back: [], dnc: [] };
+  let ever = 0;
+  people.forEach((p) => {
+    const ev = touchRejections(p.rec);
+    ever += ev.length;
+    const now = rejectionNow(p.rec, p.acc);
+    if (now) states[now.state].push(p.id);
+    ev.filter((e) => inP(e.date)).forEach((e) => rows.push({ id: p.id, name: p.name || "", company: p.company || "", date: e.date, at: e.at, where: e.where, reason: e.reason, dncOn: e.dncOn, soft: e.soft, said: e.said, state: now?.state || "", cools: now?.coolsOn || "" }));
+  });
+  rows.sort((a, b) => b.date.localeCompare(a.date) || (b.at || "").localeCompare(a.at || ""));
+  const tally = (key) => rows.reduce((m, r) => ((m[r[key]] = (m[r[key]] || 0) + 1), m), {});
+  return {
+    v: 1,
+    at: Date.now(),
+    period: P,
+    scope: scope ? findSummary(scope, st) : "",
+    criteria: scope,
+    label: clip(String(o.label || "").trim(), 60),
+    n: rows.length,
+    people: new Set(rows.map((r) => r.id)).size,
+    ever,
+    everPeople: people.length,
+    where: tally("where"),
+    reasons: tally("reason"),
+    soft: rows.filter((r) => r.soft).length,
+    states: Object.fromEntries(Object.entries(states).map(([k, ids]) => [k, { n: ids.length, ids }])),
+    rows: rows.slice(0, 80),
+  };
+}
+const rejCounts = (m, labels) =>
+  Object.entries(m || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, n]) => `${(labels[k] || k).toLowerCase()} ${n}`)
+    .join(", ");
+const rejLine = (R) =>
+  `${R.n} no${R.n === 1 ? "" : "s"} from ${R.people} ${R.people === 1 ? "person" : "people"} (${R.period.label}${R.scope ? `, ${R.scope}` : ""})${R.n ? ` — where: ${rejCounts(R.where, REJ_WHERE_LABEL)}; why: ${rejCounts(R.reasons, REJ_REASON_LABEL)}` : ""} · where they stand now: fresh ${R.states.fresh.n}, cooled off (could try again) ${R.states.cooled.n}, interested again ${R.states.back.n}, asked not to be contacted ${R.states.dnc.n} · all time ${R.ever}`;
+function rejectionMessage(st, spec = {}) {
+  const rej = rejectionTally(st, spec);
+  return { role: "assistant", kind: "rejections", rej, at: Date.now(), text: `🚫 Rejection tally shown: ${rejLine(rej)}` };
+}
 function findPeople(st, crit = {}) {
   const k = crit || {};
   const who = k.who || "all";
@@ -27101,15 +27502,18 @@ function findPeople(st, crit = {}) {
   const yes = (v) => v === true || v === "true";
   const no = (v) => v === false || v === "false";
   const people = [];
+  /* a no usually closes them — a search for nos takes in closed people */
+  const wantsRej = k.rejected !== undefined && k.rejected !== null && k.rejected !== "" && !no(k.rejected);
+  const inclClosed = yes(k.includeClosed) || wantsRej;
   if (who !== "leads")
     (st.accounts || []).forEach((acc) =>
       (acc.contacts || [])
-        .filter((c) => !c.archivedAt && !c.tombstoned && (yes(k.includeClosed) || c.status !== "closed"))
+        .filter((c) => !c.archivedAt && !c.tombstoned && (inclClosed || c.status !== "closed"))
         .forEach((c) => people.push({ kind: "contact", id: c.id, rec: c, acc, name: c.name, company: acc.company, phone: c.phone, email: c.email, linkedin: c.linkedin, industry: acc.industry, extra: `${acc.notes || ""} ${acc.website || ""}` }))
     );
   if (who !== "contacts")
     (st.applications || [])
-      .filter((a) => !a.fromAccountContact && !a.archivedAt && (yes(k.includeClosed) || isOpenApp(a)))
+      .filter((a) => !a.fromAccountContact && !a.archivedAt && (inclClosed || isOpenApp(a)))
       .forEach((a) => people.push({ kind: "lead", id: a.id, rec: a, acc: null, name: a.contact || "", company: a.company, phone: a.contactPhone, email: a.email, linkedin: a.contactLinkedin, industry: a.industry, extra: `${a.role || ""} ${a.website || ""}` }));
   /* the call-run criteria apply to people too, minus its callable-only rule */
   const callKeys = ["temperature", "attemptsMin", "attemptsMax", "connected", "lastOutcome", "lastStage", "callDue", "notCalledForDays", "touchesMin", "touchesMax", "writtenTouchesMin", "writtenTouchesMax", "sent", "wantsEmail", "qualified", "status", "tags", "lists", "industry"];
@@ -27148,6 +27552,18 @@ function findPeople(st, crit = {}) {
     } else if (given(k.replied) && ((contact ? contactHadReply(p.rec) : hadReply(p.rec)) || touchReplies(p.rec).length > 0) !== yes(k.replied)) return false;
     if (k.notReplied && typeof k.notReplied === "object" && !Array.isArray(k.notReplied)) {
       const hits = replySpecHits(p.rec, k.notReplied);
+      if (hits === null || hits.length) return false;
+    }
+    /* rejected: they said no — read from the call outcome and your notes;
+       a spec is where, why, when and where they stand now; true is any no */
+    if (wantsRej) {
+      if (k.rejected && typeof k.rejected === "object" && !Array.isArray(k.rejected)) {
+        const hits = rejSpecHits(p.rec, k.rejected, p.acc);
+        if (!hits || hits.length < Math.max(1, num(k.rejected.min) ?? 1)) return false;
+      } else if (!touchRejections(p.rec).length) return false;
+    } else if (no(k.rejected) && touchRejections(p.rec).length) return false;
+    if (k.notRejected && typeof k.notRejected === "object" && !Array.isArray(k.notRejected)) {
+      const hits = rejSpecHits(p.rec, k.notRejected, p.acc);
       if (hits === null || hits.length) return false;
     }
     if (yes(k.liRetryReady) && (!contact || !(liRetryDays(p.rec) > 0))) return false;
@@ -27334,6 +27750,9 @@ function findSummaryParts(crit = {}, st = { accountLists: [] }) {
   if (k.replied && typeof k.replied === "object" && !Array.isArray(k.replied)) parts.push(replySpecWords(k.replied, false));
   else if (flag(k.replied) !== null) parts.push(flag(k.replied) ? "replied (ever, any channel)" : "no reply yet");
   if (k.notReplied && typeof k.notReplied === "object" && !Array.isArray(k.notReplied)) parts.push(replySpecWords(k.notReplied, true));
+  if (k.rejected && typeof k.rejected === "object" && !Array.isArray(k.rejected)) parts.push(rejSpecWords(k.rejected, false));
+  else if (flag(k.rejected) !== null) parts.push(flag(k.rejected) ? "said no (ever)" : "never said no");
+  if (k.notRejected && typeof k.notRejected === "object" && !Array.isArray(k.notRejected)) parts.push(rejSpecWords(k.notRejected, true));
   if (flag(k.onCadence) !== null) parts.push(flag(k.onCadence) ? "on a cadence" : "not on a cadence");
   if (flag(k.dnc) !== null) parts.push(flag(k.dnc) ? "tagged DNC" : "not DNC");
   return [...parts, ...criteriaParts(st, { ...k, text: undefined, search: undefined })];
@@ -27861,6 +28280,12 @@ function prospectDetail(st, id, { touches = 12, notes = 500 } = {}) {
   const reps = touchReplies(x);
   if (reps.length) lines.push(`replies (read from your notes): ${reps.slice(-4).map((rp) => `${rp.date} ${REPLY_WORDS[rp.channel] || rp.channel} “${clip(rp.said, 90)}”`).join(" · ")}`);
   else if (x.gotReply) lines.push('replies (read from your notes): none — the "They replied" flag is on from an earlier answer, not a dated reply');
+  /* their nos, the same way, and where it stands now */
+  const nos = touchRejections(x);
+  if (nos.length) {
+    const now = rejectionNow(x, r.kind === "contact" ? r.acc : null);
+    lines.push(`rejections (read from call outcomes and your notes): ${nos.slice(-3).map((e) => `${e.date} ${REJ_WHERE_LABEL[e.where] || e.where} — ${rejReasonLabel(e).toLowerCase()}${e.said ? ` “${clip(e.said, 90)}”` : ""}`).join(" · ")} — now: ${rejStateWords(now)}`);
+  }
   if (x.emailRequested) lines.push(`email request: asked ${x.emailRequested} — ${emailRequestOpen(x) ? "NOT sent yet" : "emailed since"}`);
   return lines.join("\n");
 }
@@ -30003,7 +30428,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
         <div key={i} style={{ display: "flex", justifyContent: mine ? "flex-end" : "flex-start", marginBottom: 10 }}>
           <div
             style={{
-              maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "projection" || m.kind === "whatif" || m.kind === "nextsteps" || m.kind === "notesearch" || m.kind === "objections" || m.kind === "found" ? "100%" : "88%",
+              maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "rejections" || m.kind === "projection" || m.kind === "whatif" || m.kind === "nextsteps" || m.kind === "notesearch" || m.kind === "objections" || m.kind === "found" ? "100%" : "88%",
               ...(m.kind === "nextsteps" || m.kind === "notesearch" || m.kind === "whatif" || m.kind === "objections" || m.kind === "found" ? { width: "100%", boxSizing: "border-box" } : {}),
               background: mine ? "rgba(125,176,247,0.12)" : C.panel,
               border: `1px solid ${mine ? C.blue : m.error ? C.red : C.panelEdge}`,
@@ -30021,7 +30446,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 REVIEWED {rv.offset + 1}–{rv.offset + (rv.size || 0)} OF {rv.poolIds.length}
               </div>
             )}
-            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "whatif" && m.wi ? <WhatIfCard m={m} h={h} busy={busy} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : m.ns?.mode === "plan" ? lastGpIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "objections" && m.ob ? <ObjectionsCard m={m} state={state} busy={busy} h={h} latest={i === lastObIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "found" ? <PeopleCard m={m} state={state} h={h} live={liveFinds.has(i)} canUndo={canUndo && i === msgs.length - 1} /> : !mine && !m.kind && !m.error && msgs[i + 1]?.kind === "found" ? <LongReply text={m.text} /> : m.text}
+            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "rejections" && m.rej ? <RejectionCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "whatif" && m.wi ? <WhatIfCard m={m} h={h} busy={busy} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : m.ns?.mode === "plan" ? lastGpIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "objections" && m.ob ? <ObjectionsCard m={m} state={state} busy={busy} h={h} latest={i === lastObIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "found" ? <PeopleCard m={m} state={state} h={h} live={liveFinds.has(i)} canUndo={canUndo && i === msgs.length - 1} /> : !mine && !m.kind && !m.error && msgs[i + 1]?.kind === "found" ? <LongReply text={m.text} /> : m.text}
             {(m.error || m.stopped) && m.retry && i === msgs.length - 1 && (
               <div style={{ marginTop: 6 }}>
                 <button onClick={() => retry(i)} disabled={!!busy} style={{ ...smallBtn, color: C.amber, borderColor: C.amber }}>
@@ -31441,7 +31866,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
-          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan && !parsed.objections && !parsed.whatIf) throw new Error("Empty reply.");
+          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.rejReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan && !parsed.objections && !parsed.whatIf) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
@@ -31508,6 +31933,11 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         const ppl = scope ? findPeople(st, { includeClosed: true, ...scope, limit: undefined }) : null;
         if (!scope) push(null, nurtureMessage(crmAnalytics(st)));
         else if (ppl.length) push(null, nurtureMessage(crmAnalytics(st, { ids: ppl.map((p) => p.id), label: String(out.nurtureReport.label || "").trim() || findSummary(scope, st), criteria: scope })));
+      }
+      /* the rejection tally, counted here against the live CRM */
+      if (out.rejReport) {
+        const rr = out.rejReport;
+        push(null, rejectionMessage(stateRef.current, { period: rr.period, scope: rr.scope, label: rr.label }));
       }
       if (lastFresh.length && !out.finds.length) {
         interimLists++;
@@ -32354,6 +32784,19 @@ function pcFacts(r, crit = {}, move = "", due = null) {
     const hits = replySpecHits(x, k.notReplied) || [];
     out.push(hits.length ? replyFact(hits[hits.length - 1], "norep") : { key: "norep", icon: "○", tone: "muted", text: pcCap(replySpecWords(k.notReplied, true)) });
   }
+  /* their no, in your words — where, why, when, and where it stands now */
+  if (k.rejected !== undefined && k.rejected !== null && k.rejected !== "" && k.rejected !== false && k.rejected !== "false") {
+    const hits = k.rejected && typeof k.rejected === "object" && !Array.isArray(k.rejected) ? rejSpecHits(x, k.rejected, r.kind === "contact" ? r.acc : null) || [] : touchRejections(x);
+    const e = hits[hits.length - 1];
+    const now = rejectionNow(x, r.kind === "contact" ? r.acc : null);
+    if (e && now)
+      out.push({
+        key: "rej",
+        icon: "✋",
+        tone: now.state === "back" ? "green" : now.state === "cooled" ? "amber" : "red",
+        text: `${REJ_WHERE_LABEL[e.where] || "No"} ${pcDay(e.date)}${e.reason !== "none" ? ` · ${rejReasonLabel(e).toLowerCase()}` : ""}${e.said ? ` — “${clip(e.said, 60)}”` : ""} · ${now.state === "fresh" ? `fresh until ${pcDay(now.coolsOn)}` : now.state === "cooled" ? "cooled off — could try again" : now.state === "back" ? `interested again ${pcDay(now.back)}` : "do not contact"}`,
+      });
+  }
   if (r.kind === "contact" && (arr(k.quietState).length || num(k.quietMinDays) != null || num(k.quietMaxDays) != null)) {
     const d = quietDaysOf(x);
     if (d != null) out.push({ key: "quiet", icon: "◷", tone: d >= 90 ? "red" : d >= 60 ? "amber" : "muted", text: `No outreach for ${d}d` });
@@ -33142,6 +33585,134 @@ function NurtureCard({ m, state, h }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+/* ---- the rejection tally, as a card ----
+   Every no in the period — where it happened and why — and where everyone
+   who's said no stands now: fresh (the last 30 days), cooled off (could try
+   again), interested again, do not contact. Counted by the app when it was
+   shown; each Show lists who's in it now. */
+function RejectionCard({ m, state, h }) {
+  const [more, setMore] = useState(false);
+  const R = m.rej;
+  if (!R?.states) return null;
+  const P = R.period || {};
+  const when = (() => {
+    try {
+      return new Date(R.at).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
+    } catch (e) {
+      return "";
+    }
+  })();
+  /* the period, as a find spec */
+  const span = P.all ? {} : P.withinDays != null ? { withinDays: P.withinDays } : { ...(P.from ? { from: P.from } : {}), ...(P.to ? { to: P.to } : {}) };
+  const show = (spec, label) => h.showFind({ ...(R.criteria || {}), rejected: spec }, label);
+  const tiles = [
+    ["fresh", "Still fresh", "said no in the last 30 days", C.red],
+    ["cooled", "Cooled off", "30+ days ago — could try again", C.amber],
+    ["back", "Interested again", "a reply or a booking since", C.green],
+    ["dnc", "Do not contact", "asked — never cools off", C.muted],
+  ];
+  const bars = (map, labels, key, words) => {
+    const list = Object.entries(map || {}).sort((a, b) => b[1] - a[1]);
+    const max = Math.max(1, ...list.map(([, n]) => n));
+    return list.map(([k, n]) => (
+      <div key={k} data-rej-bar={`${key}:${k}`} title={`${labels[k] || k}: ${n} of ${R.n} (${pctOf(n, R.n)})`} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, margin: "4px 0", minWidth: 0 }}>
+        <span style={{ width: 140, flexShrink: 0, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{labels[k] || k}</span>
+        <span style={{ flex: 1, minWidth: 24, height: 8 }}>
+          <span style={{ display: "block", height: 8, width: `${Math.max(4, (n / max) * 100)}%`, background: C.blue, borderRadius: 4 }} />
+        </span>
+        <span style={{ fontFamily: mono, fontWeight: 800, color: C.ink, minWidth: 20, textAlign: "right", flexShrink: 0 }}>{n}</span>
+        <button type="button" onClick={() => show({ ...span, [key]: [k] }, `Said no ${words(k)} (${P.label})`)} style={{ ...AGENT_SMALL_BTN, padding: "2px 8px", fontSize: 10.5, flexShrink: 0 }}>
+          Show
+        </button>
+      </div>
+    ));
+  };
+  const rows = more ? R.rows : R.rows.slice(0, 6);
+  return (
+    <div data-rejection-card style={{ whiteSpace: "normal" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        <span>
+          🚫 REJECTIONS · {String(P.label || "").toUpperCase()}
+          {R.scope ? ` · ${String(R.scope).toUpperCase()}` : ""}
+        </span>
+        <span style={{ flexShrink: 0 }}>{when}</span>
+      </div>
+      <div data-rej-total style={{ display: "flex", alignItems: "baseline", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+        <span style={{ fontFamily: mono, fontSize: 24, fontWeight: 800, color: C.ink }}>{R.n}</span>
+        <span style={{ fontSize: 12.5, color: C.ink, fontWeight: 700 }}>{R.n === 1 ? "no" : "no's"}</span>
+        <span style={{ fontSize: 11.5, color: C.muted }}>
+          from {R.people} {R.people === 1 ? "person" : "people"}
+          {R.soft ? ` · ${R.soft} of them a not-right-now` : ""} · {R.ever} all time
+        </span>
+      </div>
+
+      <div style={PIPELINE_HEAD}>WHERE THEY STAND NOW · EVERYONE WHO'S SAID NO</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6 }}>
+        {tiles.map(([k, label, sub, col]) => (
+          <button
+            key={k}
+            type="button"
+            data-rej-state={k}
+            disabled={!R.states[k]?.n}
+            onClick={() => show({ state: k }, label === "Still fresh" ? "Said no in the last 30 days" : label === "Cooled off" ? "Said no 30+ days ago — could try again" : label === "Interested again" ? "Said no, interested again since" : "Asked not to be contacted")}
+            style={{ textAlign: "left", background: "transparent", border: `1px solid ${C.panelEdge}`, borderRadius: 9, padding: "7px 9px", minWidth: 0, cursor: R.states[k]?.n ? "pointer" : "default", color: C.ink, font: "inherit" }}
+          >
+            <span style={{ display: "flex", alignItems: "baseline", gap: 6 }}>
+              <span style={{ fontFamily: mono, fontSize: 17, fontWeight: 800, color: R.states[k]?.n ? col : C.muted }}>{R.states[k]?.n || 0}</span>
+              <span style={{ fontSize: 11.5, fontWeight: 700 }}>{label}</span>
+            </span>
+            <span style={{ display: "block", fontSize: 10.5, color: C.muted, lineHeight: 1.35 }}>{sub}</span>
+          </button>
+        ))}
+      </div>
+
+      {R.n > 0 && (
+        <>
+          <div style={PIPELINE_HEAD}>WHERE IT HAPPENED</div>
+          {bars(R.where, REJ_WHERE_LABEL, "where", (k) => REJ_WHERE_WORDS[k] || REJ_WHERE_LABEL[k].toLowerCase())}
+          <div style={PIPELINE_HEAD}>WHY</div>
+          {bars(R.reasons, REJ_REASON_LABEL, "reasons", (k) => `— ${REJ_REASON_LABEL[k].toLowerCase()}`)}
+          <div style={PIPELINE_HEAD}>WHO, NEWEST FIRST</div>
+          {rows.map((r, i) => {
+            const there = locateRecord(state, r.id);
+            return (
+              <div key={`${r.id}-${r.date}-${i}`} data-rej-row={r.id} style={{ fontSize: 11.5, lineHeight: 1.45, padding: "5px 0", borderTop: i ? `1px solid ${C.panelEdge}` : "none", minWidth: 0 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "baseline", minWidth: 0 }}>
+                  <span style={{ fontFamily: mono, fontSize: 10.5, color: C.muted, flexShrink: 0 }}>{pcDay(r.date)}</span>
+                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
+                    {there ? (
+                      <RecordLink id={r.id} onOpen={h.onOpenRecord}>
+                        {r.name || "Unnamed"}
+                      </RecordLink>
+                    ) : (
+                      r.name || "Unnamed"
+                    )}
+                    <span style={{ color: C.muted }}> · {r.company || "?"}</span>
+                  </span>
+                  <span data-rej-row-state={r.state} style={{ fontSize: 10, fontWeight: 700, flexShrink: 0, color: r.state === "back" ? C.green : r.state === "cooled" ? C.amber : r.state === "dnc" ? C.muted : C.red }}>
+                    {REJ_STATE_LABEL[r.state] || ""}
+                  </span>
+                </div>
+                <div style={{ color: C.muted, overflowWrap: "anywhere" }}>
+                  {REJ_WHERE_LABEL[r.where] || r.where} · {rejReasonLabel(r) || r.reason}
+                  {r.said ? ` — “${clip(r.said, 110)}”` : ""}
+                </div>
+              </div>
+            );
+          })}
+          {R.rows.length > rows.length && (
+            <button type="button" data-rej-more onClick={() => setMore(true)} style={{ background: "none", border: "none", color: C.blue, fontSize: 11, cursor: "pointer", padding: 0, marginTop: 2 }}>
+              +{R.rows.length - rows.length} more
+            </button>
+          )}
+          {R.n > R.rows.length && <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>+{R.n - R.rows.length} older — Show above lists them all</div>}
+        </>
+      )}
+      {R.n === 0 && <div style={{ fontSize: 12, color: C.muted, marginTop: 10 }}>Nobody said no {P.all ? "yet" : `in the ${P.label}`}.</div>}
     </div>
   );
 }
@@ -35388,6 +35959,17 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
           {(() => {
             const rp = touchReplies(c).slice(-1)[0];
             return rp ? <div data-contact-reply>{line("REPLIED", `${REPLY_WORDS[rp.channel] ? `${REPLY_WORDS[rp.channel]} · ` : ""}${pcDay(rp.date)}`, null, { tone: C.green })}</div> : null;
+          })()}
+          {/* their last no, and where it stands now */}
+          {(() => {
+            const now = rejectionNow(c);
+            if (!now) return null;
+            const e = now.last;
+            return (
+              <div data-contact-rejected={now.state}>
+                {line("SAID NO", `${REJ_WHERE_LABEL[e.where] || ""} · ${pcDay(e.date)}${e.reason !== "none" ? ` · ${rejReasonLabel(e).toLowerCase()}` : ""} — ${now.state === "fresh" ? `fresh until ${pcDay(now.coolsOn)}` : now.state === "cooled" ? "cooled off, could try again" : now.state === "back" ? `interested again ${pcDay(now.back)}` : "do not contact"}`, null, { tone: now.state === "back" ? C.green : now.state === "cooled" ? C.amber : C.red })}
+              </div>
+            );
           })()}
           {/* separate from CONTACTED on purpose — first touch vs last restart */}
           {c.nurturedAt ? line("RESTARTED", `${c.nurturedAt}${nurtureCycle(c) > 1 ? ` · cycle ${nurtureCycle(c)}` : ""}`, null, { tone: C.muted }) : null}
