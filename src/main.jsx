@@ -4370,7 +4370,8 @@ function migrate(saved) {
     const { applications, ...rest } = w;
     return rest;
   });
-  return rollContentScheduleLog(checkFocusOutcomes(applyTombstones(s)));
+  /* runs an hour apart joined, empty ones dropped — see joinCloseRuns */
+  return joinCloseRuns(rollContentScheduleLog(checkFocusOutcomes(applyTombstones(s))));
 }
 
 /* ---------- merge (two-way sync without data loss) ---------- */
@@ -4614,6 +4615,8 @@ function mergeStates(localS, remoteS, base = null) {
        the phone isn't revived by the laptop */
     callRunSession: (() => {
       const ended = new Set([...(localS.callRuns || []), ...(remoteS.callRuns || [])].map((r) => r && r.id));
+      /* one stopped with no calls isn't saved — its tombstone says it's over */
+      gone.forEach((id) => ended.add(id));
       const cand = m.callRunSession && !ended.has(m.callRunSession.id) ? m.callRunSession : null;
       return cand || [remoteS.callRunSession, localS.callRunSession].find((x) => x && !ended.has(x.id)) || null;
     })(),
@@ -14980,9 +14983,20 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     const endedAt = new Date().toISOString();
     const closed = { ...sess, endedAt, ...(sess.status === "paused" && sess.pausedAt ? { pausedMs: (sess.pausedMs || 0) + (Date.now() - new Date(sess.pausedAt).getTime()), pausedAt: null } : {}), status: "ended" };
     const run = { ...closed, summary: summarizeCallRun(state, closed, endedAt) };
-    mutate((st) => ({ ...st, callRunSession: null, callRuns: [run, ...(st.callRuns || [])].slice(0, 30) }), "■ Run ended");
     setConfirmStopRun(false);
-    setRunSummary(run);
+    /* nothing logged: not a run worth keeping. It ends without being saved —
+       and since a run is known to have ended by being saved, its id is
+       tombstoned instead, so a device that still has it going doesn't bring
+       it back on the next sync */
+    if (!runHasCalls(run)) {
+      mutate((st) => ({ ...st, callRunSession: null, deletedIds: tombstoneIds(st, [sess.id]) }), "■ Run ended — no calls logged, so it isn't saved");
+      return;
+    }
+    /* an hour or less after the last one ended: one sitting, one run */
+    const covers = (r) => r && (r.id === run.id || (r.startedAt <= run.startedAt && r.endedAt >= run.endedAt));
+    const shown = joinCloseRuns({ ...state, callRuns: [run, ...(state.callRuns || [])] }).callRuns.find(covers) || run;
+    mutate((st) => joinCloseRuns({ ...st, callRunSession: null, callRuns: [run, ...(st.callRuns || [])].slice(0, 30) }), shown.id === run.id ? "■ Run ended" : "■ Run ended — joined to the one before it, less than an hour apart");
+    setRunSummary(shown);
   };
   /* Appends contacts to the run in the order given, skipping anyone already
      in it and anyone with no number you could dial. */
@@ -15575,23 +15589,6 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       }
       mutate((st) => withCallRun(st, [...(st.callSession || []), ...ids.filter((id) => !(st.callSession || []).includes(id))]), `${ids.length} added to this run`);
     };
-    /* Export works on what's on screen: the run plus whatever the search
-       leaves. Only rows with a usable number can go in — a CSV of people to
-       call with "0" in the number column is a broken import. */
-    const exportable = [...run, ...rest].filter((r) => r.dialable);
-    const chosen = callQueue.filter((r) => r.dialable && csvPick.has(r.contact.id));
-    const allShownChosen = exportable.length > 0 && exportable.every((r) => csvPick.has(r.contact.id));
-    const setShown = (on) =>
-      setCsvPick((prev) => {
-        const next = new Set(prev);
-        exportable.forEach((r) => (on ? next.add(r.contact.id) : next.delete(r.contact.id)));
-        return next;
-      });
-    const downloadCallCsv = () => {
-      if (!chosen.length) return;
-      triggerCsvDownload(chosen.map((r) => callCsvRow(r.contact, r.company)), `call-list-${today()}.csv`, CALL_CSV_COLUMNS);
-      flash(`⬇ ${chosen.length} ${chosen.length === 1 ? "contact" : "contacts"} exported`);
-    };
 
     /* 🎯 while the run's going — playing or paused — the next five, and
        nothing else, until it's stopped */
@@ -15614,6 +15611,26 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     const glowIds = focusing ? new Set(five.map((r) => r.contact.id)) : null;
     const fxOf = (r) => (glowIds?.has(r.contact.id) ? "glow" : "");
 
+    /* Export works on what's on screen: the run plus whatever the search
+       leaves — and during a run, the run itself (ticking for a CSV shows the
+       whole of it; Done goes back to the five). Only rows with a usable
+       number can go in — a CSV of people to call with "0" in the number
+       column is a broken import. */
+    const exportable = (focusing ? run : [...run, ...rest]).filter((r) => r.dialable);
+    const chosen = callQueue.filter((r) => r.dialable && csvPick.has(r.contact.id));
+    const allShownChosen = exportable.length > 0 && exportable.every((r) => csvPick.has(r.contact.id));
+    const setShown = (on) =>
+      setCsvPick((prev) => {
+        const next = new Set(prev);
+        exportable.forEach((r) => (on ? next.add(r.contact.id) : next.delete(r.contact.id)));
+        return next;
+      });
+    const downloadCallCsv = () => {
+      if (!chosen.length) return;
+      triggerCsvDownload(chosen.map((r) => callCsvRow(r.contact, r.company)), `call-list-${today()}.csv`, CALL_CSV_COLUMNS);
+      flash(`⬇ ${chosen.length} ${chosen.length === 1 ? "contact" : "contacts"} exported`);
+    };
+
     /* ↕ by hand — not while the run is playing (pause it, and it's there:
        the whole run to arrange, and Done goes back to the five), nor while
        the CSV ticks or a held set are being picked */
@@ -15633,6 +15650,58 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       >
         ↕ Reorder run
       </button>
+    );
+    /* ⬇ a CSV of who to call — the queue's, or during a run, the run's */
+    const csvSwitch = (
+      <Btn
+        ghost
+        onClick={() => {
+          setCsvMode(true);
+          setRunReorder(false);
+        }}
+        style={{ padding: "7px 12px", fontSize: 12 }}
+      >
+        ⬇ Export CSV
+      </Btn>
+    );
+    const csvPanel = (
+      <div data-csv-panel style={{ background: "rgba(96,165,250,0.07)", border: `1px solid ${C.blue}`, borderRadius: 12, padding: "10px 13px", marginBottom: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ fontSize: 13, fontWeight: 700, color: C.blue }}>
+            {chosen.length} selected for CSV
+            <span style={{ fontWeight: 400, color: C.muted, fontSize: 11 }}> · first name, last name, number, organization</span>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <Btn ghost onClick={() => setShown(!allShownChosen)} style={{ padding: "6px 11px", fontSize: 11 }}>
+              {allShownChosen ? "Deselect all" : `Select all${narrowed && !focusing ? " matches" : ""} (${exportable.length})`}
+            </Btn>
+            {picked > 0 && !focusing && (
+              <Btn
+                ghost
+                onClick={() => setCsvPick(new Set(run.filter((r) => r.dialable).map((r) => r.contact.id)))}
+                style={{ padding: "6px 11px", fontSize: 11 }}
+              >
+                This run only
+              </Btn>
+            )}
+            <Btn disabled={!chosen.length} onClick={downloadCallCsv} style={{ padding: "6px 12px", fontSize: 11 }}>
+              ⬇ Download CSV{chosen.length ? ` (${chosen.length})` : ""}
+            </Btn>
+            <Btn
+              ghost
+              onClick={() => {
+                setCsvMode(false);
+                setCsvPick(new Set());
+              }}
+              style={{ padding: "6px 11px", fontSize: 11 }}
+            >
+              Done
+            </Btn>
+          </div>
+        </div>
+        {focusing && <div data-csv-run-note style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>The whole run, to tick — Done goes back to the next five.</div>}
+        {unreachable > 0 && <div style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>Contacts without a usable number can&apos;t be ticked.</div>}
+      </div>
     );
     const reorderPanel = (
       <div data-run-reorder-panel style={{ background: "rgba(245,185,66,0.07)", border: `1px solid ${C.amber}`, borderRadius: 12, padding: "9px 12px", marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
@@ -15838,7 +15907,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       >
         {fx === "glow" && <FocusGlow />}
         {reordering && r.pick !== -1 && runHandle(r, i)}
-        {csvMode && !focusing && (
+        {csvMode && (
           <button
             onClick={() => r.dialable && toggleCsvPick(r.contact.id)}
             disabled={!r.dialable}
@@ -16212,7 +16281,12 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             {confirmStopRun && runSession && (
               <div style={{ background: "rgba(248,113,113,0.08)", border: `1px solid ${C.red}`, borderRadius: 12, padding: "10px 13px", marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                 <div style={{ fontSize: 12, color: C.ink }}>
-                  End this run? {summarizeCallRun(state, runSession).counts.calls} calls logged in {fmtDuration(sessionActiveMs(runSession, clockNow.getTime()))}. You&apos;ll get the summary next.
+                  {(() => {
+                    const n = summarizeCallRun(state, runSession).counts.calls;
+                    return n
+                      ? `End this run? ${n} ${n === 1 ? "call" : "calls"} logged in ${fmtDuration(sessionActiveMs(runSession, clockNow.getTime()))}. You'll get the summary next.`
+                      : "End this run? No calls logged yet, so it won't be saved.";
+                  })()}
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
                   <Btn ghost onClick={() => setConfirmStopRun(false)} style={{ padding: "6px 11px", fontSize: 11 }}>
@@ -16272,54 +16346,10 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             ) : !csvMode ? (
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginBottom: 10 }}>
                 {reorderSwitch}
-                <Btn
-                  ghost
-                  onClick={() => {
-                    setCsvMode(true);
-                    setRunReorder(false);
-                  }}
-                  style={{ padding: "7px 12px", fontSize: 12 }}
-                >
-                  ⬇ Export CSV
-                </Btn>
+                {csvSwitch}
               </div>
             ) : (
-              <div style={{ background: "rgba(96,165,250,0.07)", border: `1px solid ${C.blue}`, borderRadius: 12, padding: "10px 13px", marginBottom: 10 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: C.blue }}>
-                    {chosen.length} selected for CSV
-                    <span style={{ fontWeight: 400, color: C.muted, fontSize: 11 }}> · first name, last name, number, organization</span>
-                  </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <Btn ghost onClick={() => setShown(!allShownChosen)} style={{ padding: "6px 11px", fontSize: 11 }}>
-                      {allShownChosen ? "Deselect all" : `Select all${narrowed ? " matches" : ""} (${exportable.length})`}
-                    </Btn>
-                    {picked > 0 && (
-                      <Btn
-                        ghost
-                        onClick={() => setCsvPick(new Set(run.filter((r) => r.dialable).map((r) => r.contact.id)))}
-                        style={{ padding: "6px 11px", fontSize: 11 }}
-                      >
-                        This run only
-                      </Btn>
-                    )}
-                    <Btn disabled={!chosen.length} onClick={downloadCallCsv} style={{ padding: "6px 12px", fontSize: 11 }}>
-                      ⬇ Download CSV{chosen.length ? ` (${chosen.length})` : ""}
-                    </Btn>
-                    <Btn
-                      ghost
-                      onClick={() => {
-                        setCsvMode(false);
-                        setCsvPick(new Set());
-                      }}
-                      style={{ padding: "6px 11px", fontSize: 11 }}
-                    >
-                      Done
-                    </Btn>
-                  </div>
-                </div>
-                {unreachable > 0 && <div style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>Contacts without a usable number can&apos;t be ticked.</div>}
-              </div>
+              csvPanel
             )}
             </>
             )}
@@ -16331,12 +16361,22 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 rendered nothing so the box vanished, and every keystroke
                 changed the key of the element holding it, so React remounted
                 the input and focus was lost after each character. */}
-            {/* during a run: the switch above the five, or — re-ordering — the
-                whole run to arrange, until Done brings the five back */}
-            {focusing && (reordering ? reorderPanel : reorderSwitch ? <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>{reorderSwitch}</div> : null)}
+            {/* during a run: ⬇ Export CSV above the five (and ↕ when paused) —
+                either one shows the whole run, until Done brings the five back */}
+            {focusing &&
+              (reordering ? (
+                reorderPanel
+              ) : csvMode ? (
+                csvPanel
+              ) : (
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginBottom: 8 }}>
+                  {reorderSwitch}
+                  {csvSwitch}
+                </div>
+              ))}
             {/* its own layer, so the five's glow sits behind every card */}
             <div data-run-list style={{ isolation: "isolate" }}>
-              {run.map((r, i) => (!focusing || reordering || glowIds.has(r.contact.id) ? callRow(r, i, reordering ? "" : fxOf(r)) : null))}
+              {run.map((r, i) => (!focusing || reordering || csvMode || glowIds.has(r.contact.id) ? callRow(r, i, reordering || csvMode ? "" : fxOf(r)) : null))}
             </div>
 
             <div>
@@ -23010,10 +23050,82 @@ function liveRun(st, run) {
   return !saved || (live.counts.calls >= (saved.counts?.calls || 0) && live.calls.length >= (saved.calls || []).length) ? { ...run, summary: { ...live, activeMs: saved?.activeMs ?? live.activeMs } } : run;
 }
 /* the runs by the day they started on (the app's own day), latest first */
+/* A run you stopped without logging a single call isn't kept — it isn't a
+   run you made. New ones aren't saved at all; any saved before this are
+   left out wherever past runs are read. (A run saved with no summary, from
+   long ago, is kept.) */
+const runHasCalls = (r) => !!r && (r.summary?.counts?.calls ?? 1) > 0;
+/* Runs an hour or less apart are one run: you called, stopped, and called
+   again — one sitting, not two. They're kept as the first one's id, from its
+   start to the last one's end, with the time between counted as a pause, so
+   the calling time is still just the calling time — and the calls made in
+   between are in it. The ones folded in are tombstoned, so no device brings
+   them back, and so are runs with no calls at all. Done when a run is
+   stopped, when stray calls are put into runs, and on load — so runs saved
+   before this are joined up too. */
+const RUN_JOIN_MS = 60 * 60000;
+function joinCloseRuns(st) {
+  const runs = st?.callRuns || [];
+  if (!runs.length) return st;
+  const ms = (iso) => new Date(iso).getTime();
+  const done = (r) => r && r.startedAt && r.endedAt;
+  const empty = runs.filter((r) => done(r) && !runHasCalls(r));
+  const ok = runs.filter((r) => done(r) && runHasCalls(r)).sort((a, b) => String(a.startedAt).localeCompare(String(b.startedAt)));
+  const groups = [];
+  ok.forEach((r) => {
+    const g = groups[groups.length - 1];
+    if (g && ms(r.startedAt) - ms(g.end) <= RUN_JOIN_MS) {
+      g.runs.push(r);
+      if (r.endedAt > g.end) g.end = r.endedAt;
+    } else groups.push({ runs: [r], end: r.endedAt });
+  });
+  if (!empty.length && groups.every((g) => g.runs.length === 1)) return st;
+  const gone = empty.map((r) => r.id);
+  const joined = groups.map((g) => {
+    if (g.runs.length === 1) return g.runs[0];
+    let pausedMs = 0;
+    let pausedCount = 0;
+    let addedCalls = 0;
+    let end = null;
+    g.runs.forEach((r) => {
+      pausedMs += r.pausedMs || 0;
+      pausedCount += r.pausedCount || 0;
+      addedCalls += r.addedCalls || 0;
+      /* the stretch between two runs is a pause */
+      if (end && ms(r.startedAt) > ms(end)) {
+        pausedMs += ms(r.startedAt) - ms(end);
+        pausedCount += 1;
+      }
+      if (!end || r.endedAt > end) end = r.endedAt;
+    });
+    const [first, ...rest] = g.runs;
+    rest.forEach((r) => gone.push(r.id));
+    const { fromLog, addedCalls: a0, ...keep } = first;
+    const run = {
+      ...keep,
+      startedAt: first.startedAt,
+      endedAt: g.end,
+      status: "ended",
+      pausedAt: null,
+      pausedMs,
+      pausedCount,
+      plannedCount: Math.max(...g.runs.map((r) => r.plannedCount || 0)),
+      ...(addedCalls ? { addedCalls } : {}),
+      ...(g.runs.every((r) => r.fromLog) ? { fromLog: true } : {}),
+    };
+    return { ...run, summary: summarizeCallRun(st, run, run.endedAt) };
+  });
+  const others = runs.filter((r) => r && !done(r));
+  return {
+    ...st,
+    callRuns: [...joined, ...others].sort((a, b) => String(b.endedAt || "").localeCompare(String(a.endedAt || ""))).slice(0, 30),
+    deletedIds: tombstoneIds(st, gone),
+  };
+}
 function runsByDay(runs) {
   const by = new Map();
   (runs || [])
-    .filter((r) => r && r.startedAt)
+    .filter((r) => r && r.startedAt && runHasCalls(r))
     .forEach((r) => {
       const d = localDayOf(r.startedAt);
       if (!d) return;
@@ -23078,7 +23190,7 @@ function callsInRuns(st, now = new Date().toISOString()) {
   const keys = new Set();
   const add = (calls) => (calls || []).forEach((c) => c?.id && c.at && keys.add(callAtKey(c.id, c.at)));
   (st.callRuns || []).forEach((r) => {
-    if (!r?.startedAt || !r.endedAt) return;
+    if (!r?.startedAt || !r.endedAt || !runHasCalls(r)) return;
     add(summarizeCallRun(st, r, r.endedAt).calls);
     add(r.summary?.calls);
   });
@@ -23135,7 +23247,7 @@ function strayCallPlan(st, day = today(), now = new Date().toISOString()) {
   /* the day's runs as windows — the one going now runs to now */
   const s = st.callRunSession;
   const wins = [
-    ...(st.callRuns || []).filter((r) => r?.startedAt && r.endedAt && localDayOf(r.startedAt) === day).map((r) => ({ id: r.id, live: false, from: r.startedAt, to: r.endedAt })),
+    ...(st.callRuns || []).filter((r) => r?.startedAt && r.endedAt && runHasCalls(r) && localDayOf(r.startedAt) === day).map((r) => ({ id: r.id, live: false, from: r.startedAt, to: r.endedAt })),
     ...(s?.startedAt && localDayOf(s.startedAt) === day ? [{ id: s.id, live: true, from: s.startedAt, to: now }] : []),
   ].sort((a, b) => a.from.localeCompare(b.from));
   /* stretches: calls close together with no run between them */
@@ -25356,7 +25468,7 @@ function crmDigest(st) {
   if (!run.length) lines.push("(empty)");
   run.forEach((r) => lines.push(`${r.pos} | ${r.id} | ${r.c.name || "?"} | ${r.acc.company || "?"}${r.c.temperature ? ` | ${r.c.temperature}` : ""}`));
   /* the runs start_next_steps can plan */
-  const pastRuns = (st.callRuns || []).filter((r) => r?.startedAt).slice(0, 5);
+  const pastRuns = (st.callRuns || []).filter((r) => r?.startedAt && runHasCalls(r)).slice(0, 5);
   if (pastRuns.length) {
     lines.push(`\nPAST CALL RUNS (latest first — run id | started | dials | people | connected | booked):`);
     pastRuns.forEach((r) => {
@@ -25808,7 +25920,7 @@ function runAgentActions(st0, reviewed) {
         st = withCallRun(st, []);
         break;
       case "add_calls_to_run":
-        st = addStrayCalls(st, isIsoDay(a.day) ? a.day : today()).st;
+        st = joinCloseRuns(addStrayCalls(st, isIsoDay(a.day) ? a.day : today()).st);
         break;
       case "hold_run": {
         const ids = (a.contactIds || []).filter((id) => {
@@ -32701,7 +32813,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       if (out.drafts) await setupDrafts(out.drafts);
       /* next steps for a run: the one named, or the latest */
       if (out.nextSteps) {
-        const runs = stateRef.current.callRuns || [];
+        const runs = (stateRef.current.callRuns || []).filter(runHasCalls);
         const want = String(out.nextSteps.run || "").trim();
         const run = runs.find((r) => r.id === want) || runs[0];
         if (!run) push(null, { role: "assistant", text: "There's no finished call run yet — end a run on the Calls page, then ask again." });
