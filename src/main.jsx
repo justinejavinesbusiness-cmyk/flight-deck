@@ -25267,6 +25267,7 @@ const FIND_DOC = `{"type":"find","title":"the question in a few words, in the us
   limit: N`;
 const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"tag","id":"<contact or lead id>","add":["tag"],"remove":["tag"]}
+- {"type":"file_leadocean"}   (files everyone added from LeadOcean before the app did it on adding — the CRM's own industry label, its tags, the place tag, the company's time zone; only what's still as LeadOcean left it. Offer it when LEADOCEAN, NOT YET FILED is in the data and the user asks about those people, their industries, tags or time zones, or to tidy them up.)
 - {"type":"temperature","id":"<contact or lead id>","value":"cold"|"warm"|"hot"|""}
 - {"type":"tag_where","criteria":{ same as find },"add":["tag"],"remove":["tag"]}   (tags everyone a find would return — use this instead of listing many ids)
 - ${FIND_DOC}
@@ -25480,6 +25481,10 @@ function crmDigest(st) {
   callDayLines(st).forEach((l) => lines.push(l));
   /* what's on hold for later */
   holdLines(st).forEach((l) => lines.push(l));
+  {
+    const unfiled = loRefilePlan(st).people.length;
+    if (unfiled) lines.push(`\nLEADOCEAN, NOT YET FILED: ${unfiled} ${unfiled === 1 ? "person" : "people"} added from LeadOcean before the app filed them like the rest (the CRM's industry label, its tags, the company's time zone) — {"type":"file_leadocean"} files them, for approval.`);
+  }
   lines.push(`\nACCOUNTS (id | company | industry | lists | status) with their contacts indented (id | name | position | status | contacted | temp | tags | phone | email | calls(connected) last-outcome last-stage | touches | sent | wants-email | last touch | fu | linkedin | nurture/cadence | tz, their local time now, window):`);
   lines.push(`  nurture/cadence reads: "plan 60 c2 1/3 next 2027-01-29 email" = on the 60-day plan, cycle 2, 1 of 3 touches sent, next one then · "no plan" = in nurture with none · "quiet 74d" / "cold 120d" = going quiet / gone cold, days since you last reached out · "cad standard 3/8 call 2026-12-01 pm" = cadence step 3 of 8 next, a call due then in their afternoon · "cad quick finished" = ran the whole cadence, never reached. The nurture tool has the full detail.`);
   (st.accounts || []).forEach((acc) => {
@@ -25793,6 +25798,11 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       if (!changes.length) return bad(`${acc.company}: nothing to change`);
       return { ok: true, text: `${acc.company}: ${changes.join(", ")}` };
     }
+    case "file_leadocean": {
+      const plan = loRefilePlan(st);
+      if (!plan.people.length) return bad("Everyone added from LeadOcean is already filed");
+      return { ok: true, text: loRefileWords(plan) };
+    }
     case "import_leads": {
       const leads = loImportable(a.leads);
       if (!leads.length) return bad("Add from LeadOcean: no people to add");
@@ -25808,7 +25818,7 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       const names = fresh.map((l) => `${l.name} (${l.company})`);
       return {
         ok: true,
-        text: `Add ${fresh.length} ${fresh.length === 1 ? "person" : "people"} from LeadOcean${ref ? ` to ${l0 ? listName(l0) : `a new list “${ref}”`}` : ""}: ${names.slice(0, 6).join(", ")}${names.length > 6 ? ` +${names.length - 6} more` : ""}${atKnown ? ` — ${atKnown} at ${atKnown === 1 ? "a company" : "companies"} already in Flight Deck` : ""}${leads.length > fresh.length ? ` · ${leads.length - fresh.length} already in Flight Deck, skipped` : ""}`,
+        text: `Add ${fresh.length} ${fresh.length === 1 ? "person" : "people"} from LeadOcean${ref ? ` to ${l0 ? listName(l0) : `a new list “${ref}”`}` : ""}: ${names.slice(0, 6).join(", ")}${names.length > 6 ? ` +${names.length - 6} more` : ""}${atKnown ? ` — ${atKnown} at ${atKnown === 1 ? "a company" : "companies"} already in Flight Deck` : ""}${leads.length > fresh.length ? ` · ${leads.length - fresh.length} already in Flight Deck, skipped` : ""} — ${loFilingWords(fresh.map((l) => loFiling(st, l, a, crmMatch(idx, l).company)))}`,
       };
     }
     case "note": {
@@ -26082,6 +26092,14 @@ function runAgentActions(st0, reviewed) {
         const out = addFollowUpOn(r.kind === "contact" ? r.c : r.app, resolveFuDate(a), a.channel);
         if (out.error) return;
         patchRecord(r, () => out.rec);
+        break;
+      }
+      case "file_leadocean": {
+        const n = loRefilePlan(st).people.length;
+        if (!n) return;
+        st = loRefile(st);
+        /* one action, counted as the people it filed */
+        applied += n - 1;
         break;
       }
       case "import_leads": {
@@ -27106,6 +27124,14 @@ async function loRunLookup(job, { call, signal, tell }) {
   tell();
   return job;
 }
+/* what the user asked them to be filed as ("tag them texas-msp", "file them
+   under Cybersecurity") — kept with the search, used by every way of adding */
+function loFileSpec(x) {
+  const industry = String(x?.industry || "").trim().slice(0, 80);
+  const raw = Array.isArray(x?.tags) ? x.tags : typeof x?.tags === "string" ? x.tags.split(",") : [];
+  const tags = raw.map((t) => String(t || "").trim().slice(0, 40)).filter(Boolean).slice(0, 6);
+  return industry || tags.length ? { ...(industry ? { industry } : {}), ...(tags.length ? { tags } : {}) } : null;
+}
 function loNewJob(spec) {
   const s = spec && typeof spec === "object" ? spec : {};
   const people = loPeopleSpec(s.people);
@@ -27122,6 +27148,7 @@ function loNewJob(spec) {
     label: clip(String(s.label || "").trim(), 80) || (lookup ? (people.length === 1 ? people[0].label : `${people.length} people`) : ""),
     count,
     list: String(s.list || s.lookalike?.list || "").trim().slice(0, 80),
+    file: loFileSpec(s),
     spec: { filters: s.filters || {}, require: s.require || null, lookalike: s.lookalike || null, maxPerCompany: s.maxPerCompany ?? null, asked: s.asked?.headcount ? { headcount: s.asked.headcount } : null },
     require: loRequire(s.require),
     maxPerCompany: mpc >= 1 && mpc <= 10 ? mpc : 0,
@@ -27365,10 +27392,253 @@ function loJobText(job) {
   }
 }
 /* "add them" from the chat: the people from the latest results, as one change to approve */
-const loAddFromJob = (job, list) => ({ type: "import_leads", leads: (job.leads || []).map((l) => ({ ...l, contactId: uid(), accountId: uid() })), list: String(list || job.list || "").trim(), source: job.label || "" });
-function loAddAction(msgs, list) {
+const loAddFromJob = (job, list, over = null) => ({ type: "import_leads", leads: (job.leads || []).map((l) => ({ ...l, contactId: uid(), accountId: uid() })), list: String(list || job.list || "").trim(), source: job.label || "", ...(job.file || {}), ...(loFileSpec(over) || {}) });
+function loAddAction(msgs, list, over = null) {
   const m = [...(msgs || [])].reverse().find((x) => x.kind === "leadocean" && x.lo?.leads?.length);
-  return m ? loAddFromJob(m.lo, list) : null;
+  return m ? loAddFromJob(m.lo, list, over) : null;
+}
+
+/* ---- filing them the way the rest of the CRM is filed ----
+   LeadOcean names industries its own way ("IT Services and IT Consulting");
+   the CRM has its own labels ("Managed IT services", "eCommerce"), the tags
+   that go with each ("msp", "managed-it"), and tags for where people are
+   ("australia", "nyc-nj"). A lead added from LeadOcean is filed like the
+   CRM's own records, learned from them:
+   - industry: what the user asked for; else the label most of the list's
+     own accounts carry (adding to US Tech List → "Managed IT services"),
+     when the company is that kind or just "IT"; else the CRM's label for
+     what the search was for, or for the company's own industry when that's
+     more specific (a security firm → "Cybersecurity"); else LeadOcean's.
+   - tags: "leadocean", anything the user asked for, the tags most of the
+     CRM's people under that label carry, and the place tag the CRM already
+     uses for where they are.
+   - time zone: on the company too, not just the person — the Calls page and
+     the zone lookups go by the company's. */
+const LO_FAMILIES = [
+  ["cyber", /\bmssps?\b|cyber|security/i],
+  ["msp", /\bmsps?\b|managed[- ](?:it|services?)\b|\bit[- ]support\b|help ?desk/i],
+  ["itcons", /\bit[- ]consult/i],
+  ["it", /\bit\b|information technology|\btech\b|technology/i],
+  ["ecom", /e-?commerce|online (?:store|shop|retail)|shopify|\bretail|mail order|apparel|fashion|consumer goods/i],
+  ["agency", /agenc|marketing|advertis/i],
+  ["saas", /\bsaas\b|software/i],
+  ["recruit", /recruit|staffing/i],
+  ["consult", /consult/i],
+  ["energy", /energy|solar|renewable/i],
+];
+/* LeadOcean's own industry names, read as the kind of company they are */
+const LO_INDUSTRY_FAMILY = { "it services and it consulting": "it", "information technology and services": "it", "computer and network security": "cyber", "software development": "saas", "computer software": "saas", retail: "ecom", "online and mail order retail": "ecom", "retail apparel and fashion": "ecom", "marketing services": "agency", "advertising services": "agency", "staffing and recruiting": "recruit", "business consulting and services": "consult" };
+const loFamOf = (text) => (LO_FAMILIES.find(([, re]) => re.test(String(text || ""))) || [""])[0];
+const loIndustryFam = (ind) => LO_INDUSTRY_FAMILY[String(ind || "").trim().toLowerCase()] || loFamOf(ind);
+/* place tags, best first — used only when the CRM already has the tag */
+const LO_PLACE_TAGS = { AU: ["australia", "au"], NZ: ["new-zealand", "nz"], GB: ["uk", "united-kingdom"], IE: ["ireland"], CA: ["canada"], US: ["usa", "us"], PH: ["philippines"], SG: ["singapore"] };
+const loPlaceTags = (l) => {
+  const cc = String(l?.country || "").toUpperCase();
+  const st = loFold(l?.state).replace(/\./g, "").trim();
+  return [...(cc === "US" && /^(ny|new york|nj|new jersey)$/.test(st) ? ["nyc-nj"] : []), ...(LO_PLACE_TAGS[cc] || [])];
+};
+const LO_PLACE_KEYS = new Set(["nyc-nj", ...Object.values(LO_PLACE_TAGS).flat()]);
+/* tags about the person or the moment, not the kind of company */
+const LO_PERSON_TAG_RE = /^(leadocean|fresh-new-lead|follow-up|warm-intro|decision-maker|hiring|founder|hot|warm|cold|vip|priority)$/;
+/* what the CRM's own records say, learned once per version of the accounts */
+const loVocabCache = new WeakMap();
+const loIsLeadOceanPerson = (c) => !!c?.leadOcean || tagsOf(c).some((t) => tagKey(t) === "leadocean");
+function loVocab(st) {
+  const accs = st.accounts || [];
+  const hit = loVocabCache.get(accs);
+  if (hit) return hit;
+  const byLabel = new Map(); /* label → { accounts, people, tags: key → count } */
+  const spell = new Map(); /* tag key → spelling → count */
+  const famCount = new Map(); /* family → label → accounts */
+  const listCount = new Map(); /* list id → label → accounts, and how many accounts */
+  for (const a of accs) {
+    const people = liveContacts(a);
+    if (people.some(loIsLeadOceanPerson)) continue; /* learn from the user's own filing */
+    for (const c of people)
+      for (const t of tagsOf(c)) {
+        const k = tagKey(t);
+        const m = spell.get(k) || new Map();
+        m.set(t, (m.get(t) || 0) + 1);
+        spell.set(k, m);
+      }
+    const label = String(a.industry || "").trim();
+    for (const id of a.listIds || []) {
+      const e = listCount.get(id) || { n: 0, labels: new Map() };
+      e.n += 1;
+      if (label) e.labels.set(label, (e.labels.get(label) || 0) + 1);
+      listCount.set(id, e);
+    }
+    if (!label) continue;
+    const fam = loFamOf(label);
+    if (fam) {
+      const m = famCount.get(fam) || new Map();
+      m.set(label, (m.get(label) || 0) + 1);
+      famCount.set(fam, m);
+    }
+    const e = byLabel.get(label) || { accounts: 0, people: 0, tags: new Map() };
+    e.accounts += 1;
+    for (const c of people) {
+      e.people += 1;
+      new Set(tagsOf(c).map(tagKey)).forEach((k) => e.tags.set(k, (e.tags.get(k) || 0) + 1));
+    }
+    byLabel.set(label, e);
+  }
+  const ranked = (m) => [...m.entries()].sort((x, y) => y[1] - x[1]);
+  const top = (m) => ranked(m)[0] || null;
+  /* a label counts as the CRM's once it's on five companies */
+  const famLabel = {};
+  famCount.forEach((m, fam) => {
+    const t = top(m);
+    if (t && t[1] >= 5) famLabel[fam] = t[0];
+  });
+  /* plain "IT" takes the CRM's most-used IT label of any kind — for this CRM,
+     where IT companies are mostly MSPs, "Managed IT services" */
+  const itAll = new Map();
+  ["msp", "it", "itcons"].forEach((fam) => (famCount.get(fam) || new Map()).forEach((n, lab) => itAll.set(lab, (itAll.get(lab) || 0) + n)));
+  const itTop = top(itAll);
+  if (itTop && itTop[1] >= 5) famLabel.it = itTop[0];
+  const v = {
+    famLabel,
+    /* the label a list's own companies carry: on three or more, and on half
+       of them or three times as many as the next (Tech List: "Managed IT
+       services" on 316, the next on 52) */
+    listLabel: (id) => {
+      const e = listCount.get(id);
+      const [t, next] = e ? ranked(e.labels) : [];
+      return t && t[1] >= 3 && (t[1] * 2 >= e.n || t[1] >= 3 * (next ? next[1] : 0)) ? t[0] : "";
+    },
+    has: (t) => spell.has(tagKey(t)),
+    spelt: (t) => (spell.has(tagKey(t)) ? top(spell.get(tagKey(t)))[0] : t),
+    /* the tags half or more of the people under a label carry, up to three */
+    labelTags: (label) => {
+      const e = byLabel.get(String(label || "").trim());
+      if (!e || !e.people) return [];
+      return [...e.tags.entries()]
+        .filter(([k, n]) => n * 2 >= e.people && !LO_PLACE_KEYS.has(k) && !LO_PERSON_TAG_RE.test(k) && !isDncTag(k))
+        .sort((x, y) => y[1] - x[1])
+        .slice(0, 3)
+        .map(([k]) => v.spelt(k));
+    },
+  };
+  loVocabCache.set(accs, v);
+  return v;
+}
+/* how one lead is filed: industry, tags — and the zone, for the company too */
+function loFiling(st, l, a = {}, acc = null) {
+  const v = loVocab(st);
+  const leadFam = loIndustryFam(l.industry);
+  const generic = !leadFam || leadFam === "it";
+  const lists = [...(acc?.listIds || []), a.list ? findList(st, a.list)?.id : null].filter(Boolean);
+  const fromList = lists.map((id) => v.listLabel(id)).find((lab) => lab && (generic || loFamOf(lab) === leadFam)) || "";
+  const searchFam = loFamOf(`${a.source || ""} ${a.list || ""}`);
+  const asked = String(a.industry || "").trim();
+  const industry = asked || fromList || (generic ? v.famLabel[searchFam] || v.famLabel[leadFam] : v.famLabel[leadFam]) || l.industry || "";
+  const place = loPlaceTags(l).find((t) => v.has(t));
+  const seen = new Set();
+  const tags = ["leadocean", ...(Array.isArray(a.tags) ? a.tags : []), ...v.labelTags(industry), ...(place ? [v.spelt(place)] : [])]
+    .map((t) => String(t || "").trim())
+    .filter((t) => t && !seen.has(tagKey(t)) && seen.add(tagKey(t)));
+  return { industry, tags, timezone: loTzFor(l) };
+}
+
+/* ---- people added from LeadOcean before they were filed ----
+   They came in with LeadOcean's industry name, only the "leadocean" tag, and
+   the zone on the person but not the company. Filing them now is a change
+   to approve (file_leadocean), and it only touches what's still as LeadOcean
+   left it: a company LeadOcean made whose industry is still LeadOcean's, tags
+   that are still just "leadocean", a company zone that's missing. */
+/* where they are, from the note the import wrote ("… · Reston, VA, US") */
+function loPlaceFromNotes(notes) {
+  const line = String(notes || "").split("\n").find((x) => /From LeadOcean/.test(x)) || "";
+  const last = line.split(" · ").pop() || "";
+  const m = last.match(/^(?:(.*), )?([^,]+), ([A-Z]{2})$/);
+  return m ? { city: (m[1] || "").trim(), state: m[2].trim(), country: m[3] } : {};
+}
+function loRefilePlan(st) {
+  const ownLabels = new Set((st.accounts || []).filter((a) => !liveContacts(a).some(loIsLeadOceanPerson)).map((a) => String(a.industry || "").trim()).filter(Boolean));
+  const people = [];
+  const companies = new Map(); /* account id → { acc, industry?, timezone? } */
+  for (const acc of st.accounts || []) {
+    const live = liveContacts(acc);
+    const made = live.length > 0 && live.every(loIsLeadOceanPerson);
+    for (const c of live) {
+      if (!c.leadOcean || c.leadOcean.filed) continue;
+      const lead = { industry: String(acc.industry || "").trim(), ...loPlaceFromNotes(c.notes) };
+      const f = loFiling(st, lead, {}, acc);
+      const tags = tagsOf(c).every((t) => tagKey(t) === "leadocean") ? f.tags : null;
+      people.push({ acc, c, tags: tags && tags.join() !== tagsOf(c).join() ? tags : null });
+      const co = companies.get(acc.id) || { acc };
+      if (made && lead.industry && !ownLabels.has(lead.industry) && f.industry && f.industry !== lead.industry) co.industry = f.industry;
+      const tz = validTz(c.timezone) ? c.timezone : f.timezone;
+      if (!validTz(acc.timezone) && tz && !co.timezone) co.timezone = tz;
+      companies.set(acc.id, co);
+    }
+  }
+  return { people, companies: [...companies.values()] };
+}
+function loRefileWords(plan) {
+  const relabel = plan.companies.filter((x) => x.industry);
+  const byLabel = new Map();
+  relabel.forEach((x) => byLabel.set(x.industry, (byLabel.get(x.industry) || 0) + 1));
+  const tagged = plan.people.filter((p) => p.tags);
+  const tagSets = new Map();
+  tagged.forEach((p) => {
+    const k = p.tags.filter((t) => tagKey(t) !== "leadocean").join(", ") || "—";
+    tagSets.set(k, (tagSets.get(k) || 0) + 1);
+  });
+  const zones = plan.companies.filter((x) => x.timezone).length;
+  const n = plan.people.length;
+  return [
+    `File ${n} ${n === 1 ? "person" : "people"} added from LeadOcean before this, like the rest of the CRM`,
+    relabel.length ? `industry on ${relabel.length} ${relabel.length === 1 ? "company" : "companies"}: ${[...byLabel].sort((x, y) => y[1] - x[1]).map(([t, k]) => `${k} → ${t}`).join(", ")}` : "",
+    tagged.length ? `tags on ${tagged.length}: ${[...tagSets].sort((x, y) => y[1] - x[1]).slice(0, 4).map(([t, k]) => `${t} (${k})`).join(", ")}` : "",
+    zones ? `time zone on ${zones} ${zones === 1 ? "company" : "companies"}` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+function loRefile(st) {
+  const plan = loRefilePlan(st);
+  if (!plan.people.length) return st;
+  const co = new Map(plan.companies.map((x) => [x.acc.id, x]));
+  const ppl = new Map(plan.people.map((p) => [p.c.id, p]));
+  return {
+    ...st,
+    accounts: (st.accounts || []).map((a) => {
+      const x = co.get(a.id);
+      if (!x) return a;
+      return {
+        ...a,
+        ...(x.industry ? { industry: x.industry } : {}),
+        ...(x.timezone ? { timezone: x.timezone } : {}),
+        contacts: (a.contacts || []).map((c) => {
+          const p = ppl.get(c.id);
+          return p ? { ...c, ...(p.tags ? { tags: p.tags } : {}), leadOcean: { ...c.leadOcean, filed: true } } : c;
+        }),
+      };
+    }),
+  };
+}
+
+/* how a batch will be filed, in words: "filed as Managed IT services ·
+   tagged leadocean, msp, managed-it (nyc-nj on 3) · time zones for all 12" */
+function loFilingWords(files) {
+  if (!files.length) return "";
+  const count = (xs) => {
+    const m = new Map();
+    xs.forEach((x) => m.set(x, (m.get(x) || 0) + 1));
+    return [...m.entries()].sort((x, y) => y[1] - x[1]);
+  };
+  const inds = count(files.map((f) => f.industry || "no industry"));
+  const tags = count(files.flatMap((f) => f.tags));
+  const all = tags.filter(([, n]) => n === files.length).map(([t]) => t);
+  const some = tags.filter(([, n]) => n < files.length).map(([t, n]) => `${t} on ${n}`);
+  const tz = files.filter((f) => f.timezone).length;
+  return [
+    `filed as ${inds.map(([t, n]) => (inds.length > 1 ? `${t} (${n})` : t)).join(", ")}`,
+    `tagged ${all.join(", ") || "—"}${some.length ? ` (${some.slice(0, 4).join(", ")})` : ""}`,
+    tz === files.length ? `time zone${files.length === 1 ? "" : "s"} from where they are` : tz ? `time zones for ${tz} of ${files.length} — the rest by their number` : "time zone by their number",
+  ].join(" · ");
 }
 
 /* ---- adding them to the CRM ----
@@ -27376,12 +27646,13 @@ function loAddAction(msgs, list) {
    domain or name), or a new account; the list is created if it's missing.
    Ids can come with the action, so the count pass and the real pass make
    the same records — and the results card can link to them. */
-function loAccountFrom(l, id) {
-  const bits = [l.employees ? `${l.employees.toLocaleString()} staff` : "", l.companyLinkedin || ""].filter(Boolean);
+function loAccountFrom(l, id, f = null) {
+  const bits = [l.employees ? `${l.employees.toLocaleString()} staff` : "", l.companyLinkedin || "", f?.industry && l.industry && f.industry !== l.industry ? `LeadOcean calls it ${l.industry}` : ""].filter(Boolean);
+  const tz = f ? f.timezone : loTzFor(l);
   /* the headcount shows in the account's own Headcount field too */
-  return { id, company: l.company, website: l.domain || "", industry: l.industry || "", headcount: l.employees ? String(l.employees) : "", status: "", notes: bits.length ? `${today()}: From LeadOcean — ${bits.join(" · ")}` : "", contacts: [], listIds: [], ...(l.employees ? { employees: l.employees } : {}) };
+  return { id, company: l.company, website: l.domain || "", industry: f?.industry || l.industry || "", headcount: l.employees ? String(l.employees) : "", status: "", notes: bits.length ? `${today()}: From LeadOcean — ${bits.join(" · ")}` : "", contacts: [], listIds: [], ...(tz ? { timezone: tz } : {}), ...(l.employees ? { employees: l.employees } : {}) };
 }
-function loContactFrom(l, id) {
+function loContactFrom(l, id, f = null) {
   const tz = loTzFor(l);
   const bits = [
     l.email ? `email ${l.emailStatus === "verified" ? `verified${l.emailVerifiedAt ? ` by LeadOcean ${l.emailVerifiedAt}` : ""}` : l.emailStatus || "not verified"}` : "",
@@ -27402,9 +27673,9 @@ function loContactFrom(l, id) {
     followUps: [],
     touchpoints: [],
     linkedApplicationId: null,
-    tags: ["leadocean"],
+    tags: f?.tags?.length ? f.tags : ["leadocean"],
     ...(tz ? { timezone: tz } : {}),
-    leadOcean: { personId: l.personId || "", emailStatus: l.emailStatus || "", emailVerifiedAt: l.emailVerifiedAt || "", phoneType: l.mobile ? "mobile" : l.phoneType || "", addedAt: today() },
+    leadOcean: { personId: l.personId || "", emailStatus: l.emailStatus || "", emailVerifiedAt: l.emailVerifiedAt || "", phoneType: l.mobile ? "mobile" : l.phoneType || "", addedAt: today(), ...(f ? { filed: true } : {}) },
   };
 }
 const loImportable = (leads) => (Array.isArray(leads) ? leads : []).filter((l) => l && String(l.name || "").trim() && String(l.company || "").trim());
@@ -27423,11 +27694,13 @@ function importLeads(st0, a) {
     if (m.person) continue;
     let acc = m.company ? byId.get(m.company.id) || m.company : null;
     if (acc && loBlocked(acc)) continue;
+    /* filed against the CRM as it was — what's being added doesn't teach itself */
+    const f = loFiling(st0, l, a, acc);
     if (!acc) {
-      acc = loAccountFrom(l, l.accountId || uid());
+      acc = loAccountFrom(l, l.accountId || uid(), f);
       created.push(acc.id);
-    }
-    acc = { ...acc, contacts: [...(acc.contacts || []), loContactFrom(l, l.contactId || uid())] };
+    } else acc = { ...acc, ...(!validTz(acc.timezone) && f.timezone ? { timezone: f.timezone } : {}), ...(!String(acc.industry || "").trim() && f.industry ? { industry: f.industry } : {}) };
+    acc = { ...acc, contacts: [...(acc.contacts || []), loContactFrom(l, l.contactId || uid(), f)] };
     byId.set(acc.id, acc);
     loIndexAccount(idx, acc);
     touched.add(acc.id);
@@ -27452,7 +27725,7 @@ const LO_CSV_COLUMNS = ["Name", "Title", "Company", "Website", "Email", "Email s
 const loCsvRow = (l) => ({ Name: l.name, Title: l.title, Company: l.company, Website: l.domain, Email: l.email, "Email status": l.emailStatus, "Email verified": l.emailVerifiedAt, Mobile: l.mobile, "Other phone": l.phone, LinkedIn: l.linkedin, City: l.city, State: l.state, Country: l.country, Industry: l.industry, Employees: l.employees || "" });
 /* what the assistant is told — the full how-to only while LeadOcean is on */
 const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CRM yet:
-{"type":"leadocean_search","count":30,"label":"short heading, e.g. eCommerce founders in Melbourne","filters":{…},"require":{"verifiedEmail":true,"mobile":true},"lookalike":{"list":"<list name>"},"list":"<list to add them to>","maxPerCompany":1}
+{"type":"leadocean_search","count":30,"label":"short heading, e.g. eCommerce founders in Melbourne","filters":{…},"require":{"verifiedEmail":true,"mobile":true},"lookalike":{"list":"<list name>"},"list":"<list to add them to>","maxPerCompany":1,"tags":["<only tags the user asked for>"],"industry":"<only if the user named one>"}
 - Use it for "find/get me N <type> leads", "new leads", "more leads like my <list / company / tag>", "search LeadOcean" — while LeadOcean is on, these mean NEW people, not segment_search. For people already in the CRM ("my …", "in my CRM", "who do I have…") use find / segment_search as usual. If you can't tell which the user means, ask one short question and propose nothing.
 - count: EXACTLY the number of people the user asked for (default 25, at most ${LO_MAX}). "N companies with M decision makers each" → count N×M and maxPerCompany M ("1 company with 1 decision maker" → count 1, maxPerCompany 1). The app keeps going until exactly that many pass every check, or tells the user how many it found and offers to load more. Don't promise numbers — say you're searching.
 - require — what every lead must have, from the user's words: verifiedEmail (an email LeadOcean marks verified), mobile (a number LeadOcean labels mobile), email (any email), phone (any number). If the user doesn't say, {"verifiedEmail":true}.
@@ -27473,7 +27746,7 @@ const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CR
 - maxPerCompany: 1 when the user wants one person per company.
 - The app leaves out anyone already in Flight Deck (same LinkedIn, email, mobile, or name at the same company) and companies marked bad fit, closed or DNC, and checks each person's headcount, industry, email verification and phone type in LeadOcean before counting them. The results show as a list with an Add button — nothing is added until the user presses it.
 - Each search shows [LeadOcean filters used: …] in the conversation. For a follow-up ("same but in Texas", "5 more", "bigger companies"), start from those filters and change only what the user changed.
-- {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.`;
+- {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". The app files each one like the CRM's own records — the industry label the list's (or the CRM's) companies of that kind carry, the tags its people under that label carry, the place tag for where they are, and the time zone on the company — so don't spell those out. Add "tags":[…] or "industry":"…" (on leadocean_add or leadocean_search) only when the user says how to tag or file them ("tag them texas-msp"). When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.`;
 const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. If the user asks for NEW leads from outside the CRM (LeadOcean), or to look someone up there (a LinkedIn link, an email, a name), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
 
 /* Pulls the JSON object out of a reply. Models wrap it in prose or fences
@@ -32762,7 +33035,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
          people that search finds — offered once it has run. */
       const findAndAdd = !!(out.loAdd && out.leadocean);
       if (out.loAdd && !findAndAdd) {
-        const add = loAddAction(msgsRef.current, out.loAdd.list);
+        const add = loAddAction(msgsRef.current, out.loAdd.list, out.loAdd);
         out = add ? { ...out, actions: [...out.actions, add] } : { ...out, reply: `${out.reply ? `${out.reply}\n\n` : ""}There are no LeadOcean results in this chat to add yet.` };
       }
       /* a word search for being away or busy is read by meaning instead —
@@ -32849,6 +33122,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         }
         const addTo = findAndAdd ? String(out.loAdd.list || "").trim() : "";
         if (addTo && !String(spec.list || "").trim()) spec.list = addTo;
+        if (findAndAdd && !loFileSpec(spec) && loFileSpec(out.loAdd)) Object.assign(spec, loFileSpec(out.loAdd));
         const job = loNewJob(spec);
         if (findAndAdd) job.offerAdd = true;
         await runLeadOcean(job);
@@ -36299,7 +36573,7 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
   const add = () => {
     if (!picked.length) return;
     const to = list.trim();
-    const n = h.onApply([{ type: "import_leads", leads: picked.map((r) => ({ ...r.l, contactId: uid(), accountId: uid() })), list: to, source: job.label || "" }]);
+    const n = h.onApply([{ type: "import_leads", leads: picked.map((r) => ({ ...r.l, contactId: uid(), accountId: uid() })), list: to, source: job.label || "", ...(job.file || {}) }]);
     setDone(n ? `✓ Added ${n} ${n === 1 ? "person" : "people"}${to ? ` to ${to}` : ""}` : "Nothing new to add — they're already in Flight Deck");
   };
   const shown = all ? rows : rows.slice(0, 25);
@@ -36428,6 +36702,15 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
         )}
         {done && <span style={{ fontSize: 11, color: C.green, fontWeight: 700 }}>{done}</span>}
       </div>
+      {/* how they'll be filed, before you add them */}
+      {picked.length > 0 && !running && !done && (
+        <div data-lo-filing style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginTop: 6 }}>
+          {(() => {
+            const w = loFilingWords(picked.map((r) => loFiling(state, r.l, { list, source: job.label || "", ...(job.file || {}) }, r.hit.company)));
+            return w.charAt(0).toUpperCase() + w.slice(1);
+          })()}
+        </div>
+      )}
     </div>
   );
 }
