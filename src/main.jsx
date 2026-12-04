@@ -6543,19 +6543,28 @@ const skelToday = () => (
     <SkelTiles n={4} />
   </div>
 );
-const skelFolds = () => (
-  <div data-skel-part="folds" aria-hidden="true">
-    {[0, 1, 2, 3].map((i) => (
-      <div key={i} style={{ ...skelPanel(), display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", marginBottom: 14 }}>
-        <Skel w={20} h={20} r={6} />
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <Skel w={`${[42, 50, 46, 54][i]}%`} h={11} />
-          <Skel w={`${[64, 72, 58, 68][i]}%`} h={9} style={{ marginTop: 7 }} />
-        </div>
+const skelFolds = (wide = false) => {
+  const bar = (i) => (
+    <div key={i} style={{ ...skelPanel(), display: "flex", alignItems: "center", gap: 10, padding: "13px 16px", marginBottom: 14 }}>
+      <Skel w={20} h={20} r={6} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <Skel w={`${[42, 50, 46, 54][i]}%`} h={11} />
+        <Skel w={`${[64, 72, 58, 68][i]}%`} h={9} style={{ marginTop: 7 }} />
       </div>
-    ))}
-  </div>
-);
+    </div>
+  );
+  /* on a desktop the four sit in two columns — so does their skeleton */
+  return wide ? (
+    <div data-skel-part="folds" aria-hidden="true" style={{ display: "flex", gap: 14, alignItems: "flex-start" }}>
+      <div style={{ flex: "1 1 0", minWidth: 0 }}>{[0, 2].map(bar)}</div>
+      <div style={{ flex: "1 1 0", minWidth: 0 }}>{[1, 3].map(bar)}</div>
+    </div>
+  ) : (
+    <div data-skel-part="folds" aria-hidden="true">
+      {[0, 1, 2, 3].map(bar)}
+    </div>
+  );
+};
 /* the order the Dashboard fills in after a launch: your CRM work (Up next
    with the call run, the follow-ups) first, then today's goal, then
    Activity, then the numbers folded away below */
@@ -6756,7 +6765,7 @@ function SkelDashboard({ isDesktop }) {
         </div>
       </div>
       <SkelCard part="todo" h={130} lines={3} />
-      {skelFolds()}
+      {skelFolds(isDesktop)}
     </div>
   );
 }
@@ -7286,7 +7295,9 @@ function Donut({ data, centerLabel, size = 140 }) {
   let offset = 0;
   const big = size >= 200;
   return (
-    <div style={{ display: "flex", gap: big ? 28 : 16, alignItems: "center", flexWrap: "wrap" }}>
+    /* the big one's legend sits beside the chart when there's room for its
+       labels, and drops under it — the chart centred — when there isn't */
+    <div style={{ display: "flex", gap: big ? 28 : 16, alignItems: "center", flexWrap: "wrap", justifyContent: big ? "center" : undefined }}>
       <svg width={size} height={size} viewBox="0 0 140 140" style={{ flexShrink: 0 }}>
         <circle cx="70" cy="70" r={R} fill="none" stroke={C.bg} strokeWidth={SW} />
         {total > 0 &&
@@ -7317,7 +7328,7 @@ function Donut({ data, centerLabel, size = 140 }) {
           {centerLabel}
         </text>
       </svg>
-      <div style={{ display: "flex", flexDirection: "column", gap: big ? 7 : 4, minWidth: 0, flex: 1 }}>
+      <div data-donut-legend style={{ display: "flex", flexDirection: "column", gap: big ? 7 : 4, minWidth: 0, flex: big ? "1 1 270px" : 1 }}>
         {total === 0 && <div style={{ fontSize: 12, color: C.muted }}>No applications yet — the donut fills as the pipeline grows.</div>}
         {data
           .filter((d) => d.value > 0)
@@ -7326,7 +7337,7 @@ function Donut({ data, centerLabel, size = 140 }) {
             return (
               <div key={d.label} style={{ display: "flex", alignItems: "center", gap: big ? 11 : 8, fontSize: big ? 14 : 12 }}>
                 <span style={{ width: big ? 12 : 10, height: big ? 12 : 10, borderRadius: 6, background: d.color || donutColor(i), flexShrink: 0 }} />
-                <span style={{ color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.label}</span>
+                <span data-donut-label style={{ color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.label}</span>
                 {/* a bar makes the proportions readable across rows — at this
                     size the numbers alone waste the space they're given */}
                 {big && (
@@ -7471,6 +7482,20 @@ export default function FlightDeck() {
     const t = setInterval(() => setClockNow(new Date()), 60000);
     return () => clearInterval(t);
   }, []);
+  /* ↕ putting the run in the order you want by hand: ⤒ ↑ ↓ on each row, or
+     drag a row by its ⠿. Local to this device, like the CSV ticks. */
+  const [runReorder, setRunReorder] = useState(false);
+  const [runDrag, setRunDrag] = useState(null); /* { id } while a row is dragged — the rest lives in runDragRef */
+  const runDragRef = useRef(null);
+  const [runMoved, setRunMoved] = useState(null); /* { id, n } — the row just moved, lit for a moment */
+  useEffect(() => () => cancelAnimationFrame(runDragRef.current?.raf || 0), []);
+  /* an emptied run, or pressing play, ends re-ordering — so it isn't back on
+     by itself when you add someone later, or pause */
+  const runEmpty = !(state.callSession || []).length;
+  const runPlaying = state.callRunSession?.status === "running";
+  useEffect(() => {
+    if (runEmpty || runPlaying) setRunReorder(false);
+  }, [runEmpty, runPlaying]);
   /* choosing who goes in a CSV — local to this device, it's a one-off action */
   const [csvMode, setCsvMode] = useState(false);
   const [csvPick, setCsvPick] = useState(() => new Set());
@@ -7487,17 +7512,11 @@ export default function FlightDeck() {
   /* the sales-process editor, opened from the Dashboard's client projection */
   const [processEditor, setProcessEditor] = useState(false);
   const [callQueueContact, setCallQueueContact] = useState(null); /* { contact, accountId, company } */
-  /* 🎯 a redraw when the run's focus ends, and again when the fade is done;
-     and, per run, whether the whole run was called inside the ten minutes and
-     who glows through the fade */
+  /* 🎯 per run: whether its five were ever shown, and whether you then called
+     everyone in it — the focus steps aside until you ask for it back (the
+     tick redraws when you do) */
   const [, setFocusTick] = useState(0);
-  const focusMem = useRef({ seen: null, done: null, ease: null });
-  useEffect(() => {
-    const ms = focusNextMs(state.callRunSession);
-    if (ms == null) return undefined;
-    const t = setTimeout(() => setFocusTick((x) => x + 1), ms + 60);
-    return () => clearTimeout(t);
-  });
+  const focusMem = useRef({ seen: null, done: null });
   const [standaloneHistory, setStandaloneHistory] = useState(null); /* opened outside the account modal */
 
   /* ---- keep the pipeline in step ----
@@ -10844,7 +10863,6 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       else if (r?.kind === "lead") setModal({ kind: "application", entry: r.app });
     };
     const perMonth = (P) => `${fmtNeed(P.finalPerMonth)} ${finalNoun(P.final)}${fmtNeed(P.finalPerMonth) === "1" ? "" : "s"} a month at ${fmtNeed(P.pace)} a week`;
-    const two = isDesktop ? { display: "flex", gap: 18, alignItems: "flex-start" } : undefined;
     /* Today first — the goal, what you've done, what's next — then the lists
        to work through, then the numbers, folded away until you want them. */
     return (
@@ -11206,12 +11224,11 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
 
       {/* ---- the numbers, folded away ---- */}
       {!liteDash && (
-      <DashPart at={DASH_AT.folds} name="The numbers" resetKey={state} skel={skelFolds()} render={() => {
+      <DashPart at={DASH_AT.folds} name="The numbers" resetKey={state} skel={skelFolds(isDesktop)} render={() => {
         const P = projNumbers(state);
         const S = P?.sales;
         const J = P?.jobs;
-        return (
-      <>
+        const callsCard = (
       <DashSection
         id="calls"
         icon="☎"
@@ -11220,12 +11237,12 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
         onToggle={() => toggleDash("calls")}
         summary={`${callStats.total ? `${callStats.recent} calls in 30 days · ${callStats.connectRate == null ? "—" : `${callStats.connectRate}%`} reached · ${callStats.booked} booked` : "No calls logged yet"}${outreachStats.leads ? ` · ${outreachStats.avgFollowUps.toFixed(1)} follow-ups per lead` : ""}`}
       >
-        <div style={two}>
+        <div>
               {/* ---- call metrics ----
                   Only shown once you've actually made calls — an empty card teaching
                   you about connect rates before you've dialled anyone is clutter. */}
               {callStats.total > 0 && (
-                <div data-dash-calls style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
+                <div data-dash-calls style={{ minWidth: 0, marginBottom: 14 }}>
                   <Label>☎ Calls</Label>
                   <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
                     <div style={{ flex: "1 1 104px" }}>
@@ -11290,7 +11307,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
               {/* hidden when every lead opted out — a 0.0 average across an empty
                   denominator reads as failure rather than "nothing to measure" */}
               {outreachStats.leads > 0 && (
-                <div data-dash-outreach style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
+                <div data-dash-outreach style={{ minWidth: 0, marginBottom: 14 }}>
                   <Label>Outreach discipline</Label>
                   <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
                     <div style={{ flex: "1 1 118px" }}>
@@ -11348,20 +11365,26 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
         </div>
         {!callStats.total && !outreachStats.leads && <div style={{ fontSize: 12, color: C.muted }}>Nothing to measure yet — log a call or a follow-up and the numbers start here.</div>}
       </DashSection>
+        );
+        const salesCard = (
       <DashSection id="sales" icon="📈" title="Client projection — outreach" open={!!dashOpen.sales} onToggle={() => toggleDash("sales")} summary={S ? `${fmtNeed(S.overall)} ${S.rows[0].name.toLowerCase()} per ${finalNoun(S.final)} · ${perMonth(S)}` : ""}>
         <div data-dash-proj="sales">
           <ProjectionCard st={state} kind="sales" isDesktop={isDesktop} onSave={saveProjection} onEditProcess={() => setProcessEditor(true)} />
         </div>
       </DashSection>
+        );
+        const jobsCard = (
       <DashSection id="jobs" icon="📈" title="Job application projection" open={!!dashOpen.jobs} onToggle={() => toggleDash("jobs")} summary={J ? `${fmtNeed(J.overall)} ${J.rows[0].name.toLowerCase()} per ${finalNoun(J.final)} · ${perMonth(J)}` : ""}>
         <div data-dash-proj="jobs">
           <ProjectionCard st={state} kind="jobs" isDesktop={isDesktop} onSave={saveProjection} />
         </div>
       </DashSection>
+        );
+        const pipeCard = (
       <DashSection id="pipeline" icon="📊" title="Pipeline analytics & funnel" open={!!dashOpen.pipeline} onToggle={() => toggleDash("pipeline")} summary={`${apps.filter(isOpenApp).length} active · ${totals.offers} ${totals.offers === 1 ? "offer" : "offers"} · ${apps.length} in the pipeline`}>
-        <div style={two}>
+        <div>
               {/* donut analytics — by status, by source, or warm/cold outreach */}
-              <div data-dash-donut style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
+              <div data-dash-donut style={{ minWidth: 0, marginBottom: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
                   <Label>Pipeline analytics</Label>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -11430,14 +11453,38 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
               </div>
 
               {/* funnel tracker — fully derived from the pipeline, lives on the Dashboard now */}
-              <div data-dash-funnel style={{ flex: "1 1 0", minWidth: 0, marginBottom: 14 }}>
+              <div data-dash-funnel style={{ minWidth: 0, marginBottom: 14 }}>
                 <Label>Funnel (auto from Pipeline)</Label>
                 <div style={{ marginTop: 8 }}>{renderFunnelSection()}</div>
               </div>
 
         </div>
       </DashSection>
-      </>
+        );
+        /* on a desktop, side by side in two columns — Calls & outreach and
+           the client projection on top, job applications and the pipeline
+           under them. Each column stacks its own cards, so opening one only
+           pushes down its own column. */
+        if (!isDesktop)
+          return (
+            <>
+              {callsCard}
+              {salesCard}
+              {jobsCard}
+              {pipeCard}
+            </>
+          );
+        return (
+          <div data-dash-numbers style={{ display: "flex", gap: 14, alignItems: "flex-start" }}>
+            <div data-dash-col="left" style={{ flex: "1 1 0", minWidth: 0 }}>
+              {callsCard}
+              {jobsCard}
+            </div>
+            <div data-dash-col="right" style={{ flex: "1 1 0", minWidth: 0 }}>
+              {salesCard}
+              {pipeCard}
+            </div>
+          </div>
         );
       }} />
       )}
@@ -15546,34 +15593,229 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       flash(`⬇ ${chosen.length} ${chosen.length === 1 ? "contact" : "contacts"} exported`);
     };
 
-    /* 🎯 the first ten minutes: the next five, and nothing else */
+    /* 🎯 while the run's going — playing or paused — the next five, and
+       nothing else, until it's stopped */
     const mem = focusMem.current;
-    let focus = runSession && mem.done === runSession.id ? { phase: "off" } : runFocus(runSession);
-    const five = focus.phase === "focus" ? focusFive(run, runSession) : [];
-    /* called everyone in the run inside the ten minutes (Log takes each one
-       out of it): the focus is over — adding more shouldn't bring it back and
-       hide the queue you're adding from */
-    if (focus.phase === "focus") {
-      if (five.length) mem.seen = runSession.id;
-      else if (mem.seen === runSession.id) {
-        mem.done = runSession.id;
-        focus = { phase: "off" };
-      }
+    const runLive = runFocus(runSession).phase === "focus";
+    const next5 = runLive ? focusFive(run, runSession) : [];
+    /* called everyone in the run (Log takes each one out of it): the focus
+       steps aside so you can add more from the queue. Adding them doesn't
+       bring it back and hide the queue you're adding from — "🎯 Focus on the
+       next five" in the run bar does. */
+    let focusing = false;
+    if (runLive && mem.done !== runSession.id) {
+      if (next5.length) {
+        mem.seen = runSession.id;
+        focusing = true;
+      } else if (mem.seen === runSession.id) mem.done = runSession.id;
     }
-    const focusing = focus.phase === "focus" && five.length > 0;
-    const easing = focus.phase === "easing";
-    /* who glows through the fade is fixed as it starts — calling one of them
-       mid-fade shouldn't make their card jump */
-    if (easing) {
-      if (mem.ease?.run !== runSession.id) mem.ease = { run: runSession.id, ids: new Set(focusFive(run, runSession).map((r) => r.contact.id)) };
-    } else mem.ease = null;
-    const glowIds = focusing ? new Set(five.map((r) => r.contact.id)) : easing ? mem.ease.ids : null;
-    const fxOf = (r) => (!glowIds ? "" : glowIds.has(r.contact.id) ? "glow" : "fade");
+    const five = focusing ? next5 : [];
+    const refocus = runLive && !focusing && mem.done === runSession.id && next5.length > 0;
+    const glowIds = focusing ? new Set(five.map((r) => r.contact.id)) : null;
+    const fxOf = (r) => (glowIds?.has(r.contact.id) ? "glow" : "");
+
+    /* ↕ by hand — not while the run is playing (pause it, and it's there:
+       the whole run to arrange, and Done goes back to the five), nor while
+       the CSV ticks or a held set are being picked */
+    const playing = runSession?.status === "running";
+    const reordering = runReorder && picked > 0 && !csvMode && !holdDraft && !playing;
+    const reorderSwitch = picked > 0 && !holdDraft && !playing && (
+      <button
+        type="button"
+        data-run-reorder="off"
+        aria-pressed="false"
+        onClick={() => {
+          setRunReorder(true);
+          setCsvMode(false);
+        }}
+        title="Put the run in the order you want — drag a row, or ⤒ ↑ ↓"
+        style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", padding: "7px 12px", borderRadius: 10, border: `1px solid ${C.panelEdge}`, background: "transparent", color: C.muted, cursor: "pointer", whiteSpace: "nowrap" }}
+      >
+        ↕ Reorder run
+      </button>
+    );
+    const reorderPanel = (
+      <div data-run-reorder-panel style={{ background: "rgba(245,185,66,0.07)", border: `1px solid ${C.amber}`, borderRadius: 12, padding: "9px 12px", marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, color: C.amber }}>↕ Reorder the run</div>
+          <div data-run-reorder-hint style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginTop: 1 }}>
+            {runLive && focusing
+              ? isDesktop
+                ? "The whole run, to arrange — drag a row by its ⠿, or use ⤒ ↑ ↓. Done goes back to the next five."
+                : "Drag ⠿, or tap ⤒ ↑ ↓ · Done goes back to the next five"
+              : isDesktop
+              ? "Drag a row by its ⠿, or use ⤒ ↑ ↓. In the queue below, ⤒ adds someone at the top."
+              : "Drag ⠿, or tap ⤒ ↑ ↓ · ⤒ in the queue adds at the top"}
+          </div>
+        </div>
+        <button
+          type="button"
+          data-run-reorder="on"
+          aria-pressed="true"
+          onClick={() => setRunReorder(false)}
+          style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, letterSpacing: "0.06em", padding: "7px 12px", borderRadius: 10, border: "none", background: C.amber, color: "#141a12", cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }}
+        >
+          ✓ Done
+        </button>
+      </div>
+    );
+    const moveRunTo = (id, index, name) => {
+      mutate((st) => runMoveTo(st, id, index), `↕ ${name} → #${index + 1}`);
+      setRunMoved((m) => ({ id, n: (m?.n || 0) + 1 }));
+    };
+    /* dragging a row by its ⠿: the row follows the finger or mouse, the rows
+       it passes slide out of the way, and letting go puts it there. The rows
+       are moved on the page directly while the finger moves — redrawing the
+       whole app on every move stutters on a phone — and the run itself
+       changes once, on letting go. */
+    const dragAt = (clientY) => {
+      const d = runDragRef.current;
+      if (!d) return;
+      d.clientY = clientY;
+      const dy = clientY + window.scrollY - d.startY;
+      const me = d.rects[d.from];
+      const mid = me.top + me.h / 2 + dy;
+      let over = 0;
+      d.rects.forEach((x, k) => {
+        if (k !== d.from && x.top + x.h / 2 < mid) over++;
+      });
+      d.over = over;
+      const shift = me.h + d.gap;
+      d.cards.forEach((el, k) => {
+        if (!el) return;
+        const sh = k === d.from ? dy : d.from < over && k > d.from && k <= over ? -shift : over < d.from && k >= over && k < d.from ? shift : 0;
+        el.style.transform = sh ? `translateY(${sh}px)` : "";
+      });
+    };
+    const startDrag = (e, r, i) => {
+      if (!reordering || (e.pointerType === "mouse" && e.button !== 0)) return;
+      e.preventDefault();
+      const list = e.currentTarget.closest("[data-run-list]");
+      const rows = list ? [...list.children].filter((el) => el.hasAttribute("data-call-row")) : [];
+      const rects = rows.map((el) => {
+        const b = el.getBoundingClientRect();
+        return { top: b.top + window.scrollY, h: b.height };
+      });
+      if (rects.length < 2 || !rects[i]) return;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        /* a pointer the browser won't hand over — the move still works */
+      }
+      const gap = Math.max(0, rects[1].top - rects[0].top - rects[0].h);
+      const cards = rows.map((el) => el.querySelector("[data-run-card]"));
+      const me = cards[i];
+      runDragRef.current = { id: r.contact.id, name: r.contact.name || "Unnamed", from: i, over: i, startY: e.clientY + window.scrollY, clientY: e.clientY, rects, gap, cards, pos0: me?.style.position || "", raf: 0 };
+      cards.forEach((el, k) => {
+        if (!el) return;
+        if (k === i) Object.assign(el.style, { position: "relative", zIndex: "3", boxShadow: "0 10px 26px rgba(0,0,0,0.5)" });
+        else el.style.transition = "transform 0.16s ease";
+      });
+      setRunDrag({ id: r.contact.id });
+      /* held near the top or bottom of the screen, the page scrolls — so a
+         row can travel the whole run */
+      const tick = () => {
+        const d = runDragRef.current;
+        if (!d) return;
+        const edge = Math.min(80, window.innerHeight / 6);
+        const v = d.clientY < edge ? -Math.ceil((edge - d.clientY) / 5) : d.clientY > window.innerHeight - edge ? Math.ceil((d.clientY - (window.innerHeight - edge)) / 5) : 0;
+        if (v) {
+          window.scrollBy(0, v);
+          dragAt(d.clientY);
+        }
+        d.raf = requestAnimationFrame(tick);
+      };
+      runDragRef.current.raf = requestAnimationFrame(tick);
+    };
+    const endDrag = (commit) => {
+      const d = runDragRef.current;
+      if (!d) return;
+      cancelAnimationFrame(d.raf);
+      runDragRef.current = null;
+      /* back to where the page puts them — the new order is drawn in the
+         same frame, so nothing jumps */
+      d.cards.forEach((el, k) => el && Object.assign(el.style, { transform: "", transition: "", zIndex: "", boxShadow: "", ...(k === d.from ? { position: d.pos0 } : null) }));
+      setRunDrag(null);
+      if (commit && d.over !== d.from) moveRunTo(d.id, d.over, d.name);
+    };
+    /* the row you just moved glows once, so you can see where it went */
+    const rowLit = (r) => (runMoved && runMoved.id === r.contact.id ? { animation: `fdRunMoved${runMoved.n % 2 ? "A" : "B"} 1.4s ease-out` } : null);
+    const moveBtn = (label, title, onClick, disabled, attrs) => (
+      <button
+        type="button"
+        {...attrs}
+        disabled={disabled}
+        aria-label={title}
+        title={title}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!disabled) onClick();
+        }}
+        style={{ width: 32, height: 34, padding: 0, flexShrink: 0, background: "transparent", border: `1px solid ${disabled ? C.panelEdge : C.amber}`, color: disabled ? C.muted : C.amber, borderRadius: 10, fontFamily: sans, fontSize: 15, fontWeight: 800, lineHeight: 1, cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.4 : 1 }}
+      >
+        {label}
+      </button>
+    );
+    /* in the run: to the top, up one, down one. In the queue below it: add
+       at the top, or at the end. */
+    const runMoveControls = (r, i) => {
+      const name = r.contact.name || "Unnamed";
+      if (r.pick !== -1)
+        return (
+          <div data-run-move={r.contact.id} style={{ display: "flex", gap: 5, flexShrink: 0, alignItems: "center" }}>
+            {moveBtn("⤒", `Move ${name} to the top — called first`, () => moveRunTo(r.contact.id, 0, name), i === 0, { "data-run-top": r.contact.id })}
+            {moveBtn("↑", `Move ${name} up one`, () => moveRunTo(r.contact.id, i - 1, name), i === 0, { "data-run-up": r.contact.id })}
+            {moveBtn("↓", `Move ${name} down one`, () => moveRunTo(r.contact.id, i + 1, name), i >= picked - 1, { "data-run-down": r.contact.id })}
+          </div>
+        );
+      const can = r.dialable && !isDnc(r.contact, r.account);
+      return (
+        <div data-run-move={r.contact.id} style={{ display: "flex", gap: 5, flexShrink: 0, alignItems: "center" }}>
+          {can && moveBtn("⤒", `Add ${name} at the top of the run — called first`, () => moveRunTo(r.contact.id, 0, name), false, { "data-run-add-top": r.contact.id })}
+          {moveBtn("+", `Add ${name} at the end of the run`, () => toggleCallSession(r.contact.id), false, { "data-run-add-end": r.contact.id })}
+        </div>
+      );
+    };
+    const runHandle = (r, i) => {
+      const name = r.contact.name || "Unnamed";
+      const held = runDrag?.id === r.contact.id;
+      return (
+        <button
+          type="button"
+          data-run-handle={r.contact.id}
+          aria-label={`Move ${name} — drag, or use the arrow keys`}
+          title="Drag to move · ↑ ↓ keys move one place, Home / End to the top or the end"
+          onPointerDown={(e) => startDrag(e, r, i)}
+          onPointerMove={(e) => runDragRef.current?.id === r.contact.id && dragAt(e.clientY)}
+          onPointerUp={() => endDrag(true)}
+          onPointerCancel={() => endDrag(false)}
+          onLostPointerCapture={() => endDrag(false)}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            const to = e.key === "ArrowUp" ? i - 1 : e.key === "ArrowDown" ? i + 1 : e.key === "Home" ? 0 : e.key === "End" ? picked - 1 : null;
+            if (to == null) return;
+            e.preventDefault();
+            if (to < 0 || to > picked - 1 || to === i) return;
+            moveRunTo(r.contact.id, to, name);
+            /* the row moves in the page, so the key keeps working on it */
+            const id = r.contact.id;
+            requestAnimationFrame(() => document.querySelector(`[data-run-handle="${CSS.escape(id)}"]`)?.focus());
+          }}
+          style={{ width: 26, height: 34, flexShrink: 0, margin: "0 -4px 0 -6px", padding: 0, border: "none", borderRadius: 8, background: held ? "rgba(245,185,66,0.14)" : "transparent", color: held ? C.amber : C.muted, fontSize: 17, lineHeight: 1, cursor: held ? "grabbing" : "grab", touchAction: "none", userSelect: "none", WebkitUserSelect: "none" }}
+        >
+          ⠿
+        </button>
+      );
+    };
 
     /* one row, used by both lists */
-    const callRow = (r, i, fx = "") => (
-      <FocusFade key={r.contact.id} data-call-row={r.contact.id} data-focus={fx || undefined} fade={fx === "fade"} open session={runSession} style={fx === "glow" && focusing ? FOCUS_ENTER : undefined}>
+    const callRow = (r, i, fx = "") => {
+      const motion = reordering ? rowLit(r) : null;
+      return (
+      <div key={r.contact.id} data-call-row={r.contact.id} data-focus={fx || undefined} style={fx === "glow" && focusing ? FOCUS_ENTER : undefined}>
       <div
+        data-run-card
+        data-run-dragging={runDrag?.id === r.contact.id ? "" : undefined}
         style={{
           position: fx === "glow" ? "relative" : undefined,
           background: C.panel,
@@ -15591,9 +15833,11 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           justifyContent: "space-between",
           gap: 8,
           alignItems: "center",
+          ...motion,
         }}
       >
-        {fx === "glow" && <FocusGlow fading={easing} session={runSession} />}
+        {fx === "glow" && <FocusGlow />}
+        {reordering && r.pick !== -1 && runHandle(r, i)}
         {csvMode && !focusing && (
           <button
             onClick={() => r.dialable && toggleCsvPick(r.contact.id)}
@@ -15681,6 +15925,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             {heldIds.has(r.contact.id) && <span style={{ color: C.blue }}> · ⏸ on hold</span>}
           </div>
         </div>
+        {reordering ? (
+          runMoveControls(r, i)
+        ) : (
         <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
           {(() => {
             /* while the Hold switch is on, + builds the held set instead */
@@ -15737,9 +15984,11 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             Log
           </Btn>
         </div>
+        )}
       </div>
-      </FocusFade>
-    );
+      </div>
+      );
+    };
     const seg = (
       <div data-calls-views style={{ display: "flex", gap: 4, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: 3, marginBottom: 12 }}>
         {[
@@ -15762,7 +16011,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     if (!focusing && callsView === "score") return <>{seg}{renderScoreboard()}</>;
     return (
       <>
-        <FocusFade fade={easing} open session={runSession}>
+        <div>
         {!focusing && (
         <>
         {seg}
@@ -15798,7 +16047,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         )}
         </>
         )}
-        </FocusFade>
+        </div>
         {callQueue.length === 0 ? (
           <div style={{ color: C.muted, fontSize: 13, padding: "20px 4px", textAlign: "center", lineHeight: 1.6 }}>
             No contacts have a phone number yet. Add one on a contact and they&apos;ll appear here.
@@ -15808,8 +16057,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             {/* the run you've built, when you've built one — and while a run is
                 live, even after its last call has been made */}
             {(picked > 0 || runSession) && (
-              /* on a phone: one title line, then one row of small buttons —
-                 the explainer text only on desktop */
+              /* on a phone: the title, then ▶ play full width, then the small
+                 tools — the explainer text only on desktop */
               <div
                 data-run-bar
                 style={{
@@ -15845,12 +16094,23 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                   ) : null}
                   {focusing && (
                     <div data-run-focus="focus" style={{ fontSize: 11, color: C.amber, lineHeight: 1.45, marginTop: 2 }}>
-                      🎯 Focus — just the next {five.length} · everyone else is back in {Math.max(1, Math.ceil(focus.leftMs / 60000))} min{runSession.status === "paused" ? " of calling" : ""}
+                      {isDesktop ? `🎯 Focus — just the next ${five.length} while the run's on · stop it to see everyone` : `🎯 Focus — the next ${five.length} until you stop the run`}
                     </div>
                   )}
-                  {easing && (
-                    <div data-run-focus="easing" style={{ fontSize: 11, color: C.amber, lineHeight: 1.45, marginTop: 2 }}>
-                      🎯 Ten minutes in — everyone's coming back
+                  {refocus && (
+                    <div data-run-focus="off" style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginTop: 2 }}>
+                      🎯 You called everyone in the run — focus is off while you add more ·{" "}
+                      <button
+                        type="button"
+                        data-run-refocus
+                        onClick={() => {
+                          focusMem.current.done = null;
+                          setFocusTick((x) => x + 1);
+                        }}
+                        style={{ background: "transparent", border: "none", padding: 0, color: C.amber, fontFamily: sans, fontSize: 11, fontWeight: 700, cursor: "pointer", textDecoration: "underline" }}
+                      >
+                        Focus on the next {next5.length}
+                      </button>
                     </div>
                   )}
                   {runSession?.status === "running" && holdsDue(state, clockNow.getTime()).some((d) => d.replace) && (
@@ -15859,49 +16119,93 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                     </div>
                   )}
                 </div>
-                <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: isDesktop ? "wrap" : "nowrap", justifyContent: isDesktop ? "flex-end" : "flex-start", overflowX: isDesktop ? "visible" : "auto" }}>
-                  {!runSession && picked > 0 && (
-                    <Btn onClick={startCallRun} style={{ padding: isDesktop ? "6px 12px" : "4px 10px", fontSize: 11, whiteSpace: "nowrap" }}>
-                      ▶ Start
-                    </Btn>
-                  )}
-                  {runSession?.status === "running" && (
-                    <Btn ghost onClick={pauseCallRun} style={{ padding: isDesktop ? "6px 11px" : "4px 10px", fontSize: 11, whiteSpace: "nowrap" }}>
-                      ⏸ Pause
-                    </Btn>
-                  )}
-                  {runSession?.status === "paused" && (
-                    <Btn onClick={resumeCallRun} style={{ padding: isDesktop ? "6px 12px" : "4px 10px", fontSize: 11, whiteSpace: "nowrap" }}>
-                      ▶ Resume
-                    </Btn>
-                  )}
-                  {runSession && (
-                    <Btn ghost onClick={() => setConfirmStopRun(true)} style={{ padding: isDesktop ? "6px 11px" : "4px 10px", fontSize: 11, color: C.red, borderColor: C.red, whiteSpace: "nowrap" }}>
+                {(() => {
+                  /* ▶ play is the one thing to find on this bar: big, filled and
+                     glowing to start or resume, outlined while it's playing (to
+                     pause); stop beside it, the small tools after */
+                  const play = !runSession
+                    ? picked > 0 && { kind: "start", label: "▶ Start run", on: startCallRun, filled: true }
+                    : runSession.status === "running"
+                    ? { kind: "pause", label: "⏸ Pause", on: pauseCallRun, filled: false }
+                    : runSession.status === "paused"
+                    ? { kind: "resume", label: "▶ Resume", on: resumeCallRun, filled: true }
+                    : null;
+                  const big = isDesktop ? { padding: "11px 24px", fontSize: 15, minWidth: 168 } : { padding: "13px 16px", fontSize: 16, flex: "1 1 auto" };
+                  const playBtn = play && (
+                    <button
+                      type="button"
+                      data-run-play={play.kind}
+                      onClick={play.on}
+                      style={{
+                        ...big,
+                        fontFamily: sans,
+                        fontWeight: 800,
+                        letterSpacing: "0.05em",
+                        lineHeight: 1.1,
+                        borderRadius: 12,
+                        /* the same 2px edge in every state, so the bar doesn't shift as it toggles */
+                        border: `2px solid ${C.amber}`,
+                        background: play.filled ? C.amber : "rgba(245,185,66,0.1)",
+                        color: play.filled ? "#141a12" : C.amber,
+                        boxShadow: play.filled ? "0 0 0 3px rgba(245,185,66,0.2), 0 6px 20px rgba(245,185,66,0.28)" : "none",
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {play.label}
+                    </button>
+                  );
+                  const stopBtn = runSession && (
+                    <button
+                      type="button"
+                      data-run-stop
+                      onClick={() => setConfirmStopRun(true)}
+                      style={{ padding: isDesktop ? "10px 16px" : "13px 15px", fontSize: isDesktop ? 13 : 14, fontFamily: sans, fontWeight: 700, letterSpacing: "0.05em", lineHeight: 1.1, borderRadius: 12, border: `1px solid ${C.red}`, background: "transparent", color: C.red, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }}
+                    >
                       ■ Stop
-                    </Btn>
-                  )}
-                  {canWebSearch(state.settings) &&
-                    (() => {
-                      /* companies in the run whose zone is only a guess or unknown */
-                      const unsure = new Set(run.filter((r) => !validTz(r.account?.timezone)).map((r) => r.accountId)).size;
-                      return unsure > 0 ? (
+                    </button>
+                  );
+                  /* companies in the run whose zone is only a guess or unknown */
+                  const unsure = canWebSearch(state.settings) ? new Set(run.filter((r) => !validTz(r.account?.timezone)).map((r) => r.accountId)).size : 0;
+                  const small = { padding: isDesktop ? "6px 11px" : "5px 10px", fontSize: 11, whiteSpace: "nowrap", flexShrink: 0 };
+                  const tools = (
+                    <>
+                      {unsure > 0 && (
                         <Btn
                           ghost
                           onClick={() => {
                             agentControl.current?.researchRunHours();
                             flash(`🕐 Looking up ${unsure} ${unsure === 1 ? "company" : "companies"} — the 💬 button shows progress`);
                           }}
-                          style={{ padding: isDesktop ? "6px 11px" : "4px 10px", fontSize: 11, whiteSpace: "nowrap" }}
+                          style={small}
                           title="Find each company's HQ, time zone and opening hours on the web — only the companies in this run"
                         >
                           🕐 {isDesktop ? "Find time zones" : "Zones"} ({unsure})
                         </Btn>
-                      ) : null;
-                    })()}
-                  <Btn ghost onClick={clearCallSession} style={{ padding: isDesktop ? "6px 11px" : "4px 10px", fontSize: 11, flexShrink: 0, whiteSpace: "nowrap", marginLeft: isDesktop ? 0 : "auto" }}>
-                    Clear
-                  </Btn>
-                </div>
+                      )}
+                      <Btn ghost onClick={clearCallSession} style={small}>
+                        Clear
+                      </Btn>
+                    </>
+                  );
+                  return isDesktop ? (
+                    <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center" }}>
+                      {playBtn}
+                      {stopBtn}
+                      {tools}
+                    </div>
+                  ) : (
+                    <>
+                      {(playBtn || stopBtn) && (
+                        <div data-run-play-row style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
+                          {playBtn}
+                          {stopBtn}
+                        </div>
+                      )}
+                      <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>{tools}</div>
+                    </>
+                  );
+                })()}
               </div>
             )}
 
@@ -15920,7 +16224,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 </div>
               </div>
             )}
-            <FocusFade fade={easing} open session={runSession}>
+            <div>
             {!focusing && (
             <>
             {/* the next set, put aside for later */}
@@ -15961,9 +16265,21 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 Off by default so the queue stays a calling screen. Turning it
                 on puts a tick box on every row; the bulk buttons act on what's
                 currently shown, so searching first is how you export a slice. */}
-            {!csvMode ? (
-              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 10 }}>
-                <Btn ghost onClick={() => setCsvMode(true)} style={{ padding: "7px 12px", fontSize: 12 }}>
+            {/* ↕ re-ordering the run by hand — like the CSV ticks, a way of
+                working the list that's off until you want it */}
+            {reordering ? (
+              reorderPanel
+            ) : !csvMode ? (
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginBottom: 10 }}>
+                {reorderSwitch}
+                <Btn
+                  ghost
+                  onClick={() => {
+                    setCsvMode(true);
+                    setRunReorder(false);
+                  }}
+                  style={{ padding: "7px 12px", fontSize: 12 }}
+                >
                   ⬇ Export CSV
                 </Btn>
               </div>
@@ -16007,7 +16323,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             )}
             </>
             )}
-            </FocusFade>
+            </div>
 
             {/* Run and remainder are rendered as SEPARATE lists with the search
                 box between them. It used to sit inside a single map at the
@@ -16015,12 +16331,15 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 rendered nothing so the box vanished, and every keystroke
                 changed the key of the element holding it, so React remounted
                 the input and focus was lost after each character. */}
+            {/* during a run: the switch above the five, or — re-ordering — the
+                whole run to arrange, until Done brings the five back */}
+            {focusing && (reordering ? reorderPanel : reorderSwitch ? <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>{reorderSwitch}</div> : null)}
             {/* its own layer, so the five's glow sits behind every card */}
             <div data-run-list style={{ isolation: "isolate" }}>
-              {run.map((r, i) => (!focusing || glowIds.has(r.contact.id) ? callRow(r, i, fxOf(r)) : null))}
+              {run.map((r, i) => (!focusing || reordering || glowIds.has(r.contact.id) ? callRow(r, i, reordering ? "" : fxOf(r)) : null))}
             </div>
 
-            <FocusFade fade={easing} session={runSession}>
+            <div>
             {!focusing && (
             <>
             <div style={{ margin: "16px 0 8px" }}>
@@ -16135,7 +16454,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             )}
             </>
             )}
-            </FocusFade>
+            </div>
           </>
         )}
       </>
@@ -16246,10 +16565,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         input, textarea, select { font-size: 16px !important; max-width: 100%; box-sizing: border-box; }
         @keyframes fdFocusPulse { 0%, 100% { opacity: 0.22; } 50% { opacity: 1; } }
         @keyframes fdFocusEnter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-        @keyframes fdFocusIn { from { opacity: 0; } to { opacity: 1; } }
-        @keyframes fdFocusOut { from { opacity: 1; } to { opacity: 0; } }
-        @keyframes fdFocusOpen { from { grid-template-rows: 0fr; } to { grid-template-rows: 1fr; } }
-        @media (prefers-reduced-motion: reduce) { [data-focus-glow] > span { animation: none !important; opacity: 0.7; } [data-focus="glow"] { animation: none !important; } [data-focus-open] { grid-template-rows: 1fr !important; } }
+        @keyframes fdRunMovedA { from { box-shadow: 0 0 0 2px rgba(245,185,66,0.95), 0 0 16px 2px rgba(245,185,66,0.45); } to { box-shadow: 0 0 0 2px rgba(245,185,66,0), 0 0 16px 2px rgba(245,185,66,0); } }
+        @keyframes fdRunMovedB { from { box-shadow: 0 0 0 2px rgba(245,185,66,0.95), 0 0 16px 2px rgba(245,185,66,0.45); } to { box-shadow: 0 0 0 2px rgba(245,185,66,0), 0 0 16px 2px rgba(245,185,66,0); } }
+        @media (prefers-reduced-motion: reduce) { [data-focus-glow] > span { animation: none !important; opacity: 0.7; } [data-focus="glow"] { animation: none !important; } }
         input[type="date"] { width: auto; }
         input[type="date"]::-webkit-calendar-picker-indicator { padding: 3px; margin-left: 4px; }
         input[type="date"]::-webkit-datetime-edit { padding: 0; }
@@ -22129,6 +22447,185 @@ function parsePositions(a) {
   return Array.from(out).sort((x, y) => x - y);
 }
 
+/* ---- WHERE PEOPLE GO IN THE RUN ----
+   One way of putting people at a place in the run, for the assistant
+   (move_in_run, or an add with a place) and the Calls page's own ⤒ ↑ ↓ and
+   drag: WHO — ids in the order they'll be called, positions as the Calls page
+   numbers them, or find criteria — and WHERE — a position, the end, or right
+   before or after someone. Anyone not in the run yet is added there, by the
+   same rules as any add: a number, not closed, not DNC. (It used to refuse
+   anyone not already in the run, so "add Andreas first" did nothing.) */
+const RUN_TOP_RE = /^(top|first|start|front|next|beginning)$/i;
+const RUN_END_RE = /^(end|last|bottom|back)$/i;
+/* the run's visible order, changed. Anyone in it but not shown (archived,
+   closed, number gone) keeps a place after it, so a re-order never takes
+   anyone out. */
+function withRunOrder(st, ids) {
+  const want = new Set(ids);
+  return withCallRun(st, [...ids, ...(st.callSession || []).filter((id) => !want.has(id))]);
+}
+/* where an action says to put them — null when it doesn't say */
+function runPlaceOf(a) {
+  const has = (v) => v != null && String(v).trim() !== "";
+  if (has(a?.before)) return { before: String(a.before).trim() };
+  if (has(a?.after)) return { after: String(a.after).trim() };
+  const raw = [a?.to, a?.at, a?.position].find(has);
+  if (raw == null) return null;
+  const t = String(raw).trim();
+  if (RUN_TOP_RE.test(t)) return { pos: 1 };
+  if (RUN_END_RE.test(t)) return { end: true };
+  const n = num(t.replace(/^#/, ""));
+  return n != null ? { pos: Math.max(1, Math.round(n)) } : { bad: t };
+}
+/* the person a "before" or "after" points at: a contact id, or a position */
+function runAnchorOf(run, ref) {
+  const t = String(ref).trim().replace(/^#/, "");
+  return /^\d+$/.test(t) ? run.find((x) => x.pos === +t) || null : run.find((x) => x.id === t) || null;
+}
+/* who and where, against the CRM as it is: the people in the order they'll
+   be called (named ids as listed, then positions, then whoever matches the
+   criteria, in run order), who was left out and why, and the run after */
+function runMovePlan(st, a) {
+  const run = runOrder(st);
+  const byId = new Map(run.map((r) => [r.id, r]));
+  const want = [];
+  const put = (id) => {
+    const t = String(id ?? "").trim();
+    if (t && !want.includes(t)) want.push(t);
+  };
+  [a.contactIds, a.ids].forEach((l) => Array.isArray(l) && l.forEach(put));
+  [a.contactId, a.id].forEach(put);
+  const pos = parsePositions({ positions: a.positions });
+  /* {"from":15,"to":3} — "move #15 to #3" */
+  if (!want.length && !pos.length && num(a.from) != null) pos.push(Math.round(num(a.from)));
+  const noPos = [];
+  pos.forEach((p) => {
+    const r = run.find((x) => x.pos === p);
+    if (r) put(r.id);
+    else noPos.push(p);
+  });
+  if (a.criteria && typeof a.criteria === "object") {
+    const ok = runMatchIds(st, a.criteria);
+    const lim = num(a.criteria.limit);
+    const hits = run.filter((r) => ok.has(r.id));
+    (lim != null && lim >= 0 ? hits.slice(0, Math.round(lim)) : hits).forEach((r) => put(r.id));
+  }
+  const skip = { dnc: [], closed: [], nonumber: [], gone: [], lead: [], unknown: [] };
+  const group = [];
+  want.forEach((id) => {
+    const live = byId.get(id);
+    if (live) return group.push({ id, c: live.c, acc: live.acc, from: live.pos });
+    const r = locateRecord(st, id);
+    if (!r || r.kind === "account") return skip.unknown.push(id);
+    if (r.kind !== "contact") return skip.lead.push(recordLabel(r));
+    const why = runBlock(r.c, r.acc);
+    if (why) return skip[why].push(r.c.name || "Unnamed");
+    group.push({ id, c: r.c, acc: r.acc, from: 0 });
+  });
+  const place = runPlaceOf(a) || { pos: 1 };
+  const ids = group.map((g) => g.id);
+  const now = run.map((r) => r.id);
+  const base = now.filter((id) => !ids.includes(id));
+  const out = { run, group, skip, noPos, place, at: 0, next: now, anchor: null, error: "" };
+  if (!group.length) return out;
+  if (place.bad) return { ...out, error: `“${place.bad}” isn't a place in the run — a number (1 is first), "end", or before or after someone` };
+  let at;
+  if (place.before || place.after) {
+    const anc = runAnchorOf(run, place.before || place.after);
+    if (!anc) return { ...out, error: `no one in the run to go ${place.before ? "before" : "after"} (“${place.before || place.after}”)` };
+    if (ids.includes(anc.id)) return { ...out, error: `${anc.c.name || "Unnamed"} can't go ${place.before ? "before" : "after"} themselves` };
+    out.anchor = anc;
+    at = base.indexOf(anc.id) + (place.after ? 1 : 0);
+  } else at = place.end ? base.length : Math.min(base.length, place.pos - 1);
+  return { ...out, at, next: [...base.slice(0, at), ...ids, ...base.slice(at)] };
+}
+/* who matches criteria, in the run or not: the call-run criteria (attempts,
+   warmth, last outcome, callable now…) and anything else a find understands,
+   read the way add_to_run_where reads them */
+function runMatchIds(st, crit) {
+  const { limit, order, ...k } = crit && typeof crit === "object" ? crit : {};
+  const ok = new Set(matchCallCriteria(st, k, { anyone: true }).map((r) => r.c.id));
+  if (!findOnlyKeys(k).length) return ok;
+  const { text, search, ...rest } = k;
+  const found = new Set(findPeople(st, rest).map((p) => p.id));
+  return new Set([...ok].filter((id) => found.has(id)));
+}
+/* who a move left out, in words */
+function runSkipWords(plan) {
+  const s = plan.skip;
+  const who = (l) => `${l.slice(0, 4).join(", ")}${l.length > 4 ? ` +${l.length - 4} more` : ""}`;
+  return [
+    s.dnc.length ? `⛔ ${who(s.dnc)} left out — tagged DNC` : "",
+    s.closed.length ? `${who(s.closed)} left out — closed` : "",
+    s.nonumber.length ? `${who(s.nonumber)} left out — no number` : "",
+    s.gone.length ? `${who(s.gone)} left out — archived` : "",
+    s.lead.length ? `${who(s.lead)} left out — a lead, not an account contact` : "",
+    s.unknown.length ? `${s.unknown.length} not found` : "",
+    plan.noPos.length ? `no one at #${plan.noPos.join(", #")} (the run has ${plan.run.length})` : "",
+  ].filter(Boolean);
+}
+/* a move, checked: what it does in words, or why it can't */
+function runMoveCheck(plan) {
+  const g = plan.group;
+  const notes = runSkipWords(plan);
+  const tail = notes.length ? ` (${notes.join("; ")})` : "";
+  if (plan.error) return { ok: false, text: `Call run: ${plan.error}` };
+  if (!g.length) return { ok: false, text: `Call run: ${notes.length ? notes.join("; ") : "no one to move — name them by contact id or position"}` };
+  const first = plan.at + 1;
+  const where = g.length === 1 ? `#${first}` : `#${first}–#${first + g.length - 1}`;
+  const name = (x) => x.c.name || "Unnamed";
+  if (plan.next.join("\n") === plan.run.map((r) => r.id).join("\n")) return { ok: false, text: `Call run: ${g.length === 1 ? `${name(g[0])} is already #${first}` : `they're already at ${where}`}${tail}` };
+  const near = plan.anchor ? ` — right ${plan.place.before ? "before" : "after"} ${name(plan.anchor)}` : plan.place.end ? " — the end" : "";
+  if (g.length === 1) {
+    const x = g[0];
+    return { ok: true, text: x.from ? `☎ Move ${name(x)} from #${x.from} to #${first}${near}${tail}` : `☎ Add ${name(x)} (${x.acc.company || "?"}) to the call run at #${first}${near}${tail}` };
+  }
+  const list = g.slice(0, 8).map((x) => `${name(x)} (${x.from ? `was #${x.from}` : "new"})`);
+  return { ok: true, text: `☎ Put at ${where} of the call run${near}, in this order: ${list.join(", ")}${g.length > 8 ? ` +${g.length - 8} more` : ""}${tail}` };
+}
+/* the Calls page's own moves: one person to a place (0 = first), added
+   when they weren't in the run */
+function runMoveTo(st, id, index) {
+  const ids = runOrder(st).map((r) => r.id).filter((x) => x !== id);
+  ids.splice(Math.max(0, Math.min(ids.length, index)), 0, id);
+  return withRunOrder(st, ids);
+}
+/* ways to sort the whole run; several in a row each break the ties of the
+   one before ("callable now, then hottest") */
+const RUN_SORTS = ["due", "hottest", "fewest_attempts", "never_called", "longest_since_call", "company", "callable_now"];
+function runSortKeys(by) {
+  return (Array.isArray(by) ? by : String(by ?? "").split(/\s*(?:,|;|>|\bthen\b)\s*/i))
+    .map((x) => String(x).trim().toLowerCase().replace(/[\s-]+/g, "_"))
+    .filter(Boolean);
+}
+function sortRunIds(run, keys) {
+  const facts = new Map(run.map((x) => [x.id, callFacts(x.acc, x.c)]));
+  const tr = (f) => TEMP_RANK[f.temp] ?? 3;
+  /* sorting by when someone's due, or by who can be called now, has always
+     put the hottest first among equals */
+  const all = !keys.includes("hottest") && ["due", "callable_now"].includes(keys[keys.length - 1]) ? [...keys, "hottest"] : keys;
+  const cmp = {
+    due: (P, Q) => (Q.callDue ? 1 : 0) - (P.callDue ? 1 : 0),
+    hottest: (P, Q) => tr(P) - tr(Q),
+    fewest_attempts: (P, Q) => P.attempts - Q.attempts,
+    never_called: (P, Q) => (P.attempts ? 1 : 0) - (Q.attempts ? 1 : 0),
+    longest_since_call: (P, Q) => (P.daysSinceCall === Q.daysSinceCall ? 0 : Q.daysSinceCall > P.daysSinceCall ? 1 : -1),
+    company: (P, Q) => (P.acc.company || "").localeCompare(Q.acc.company || ""),
+    callable_now: (P, Q) => WIN_RANK[callWindowOf(P.c, P.acc).window] - WIN_RANK[callWindowOf(Q.c, Q.acc).window],
+  };
+  return run
+    .map((x) => x.id)
+    .sort((p, q) => {
+      const P = facts.get(p);
+      const Q = facts.get(q);
+      for (const k of all) {
+        const d = cmp[k] ? cmp[k](P, Q) : 0;
+        if (d) return d;
+      }
+      return 0;
+    });
+}
+
 /* contact status, the way the contact card sets it */
 function setContactStatusPure(c, status) {
   if ((c.status || "") === status) return c;
@@ -22399,73 +22896,28 @@ const sessionActiveMs = (s, now = Date.now()) => {
   const pausedNow = s.status === "paused" && s.pausedAt ? end - new Date(s.pausedAt).getTime() : 0;
   return Math.max(0, end - new Date(s.startedAt).getTime() - (s.pausedMs || 0) - pausedNow);
 };
-/* ---- 🎯 the first ten minutes of a run ----
+/* ---- 🎯 focus while a run is going ----
    Pressing play narrows the Calls page to the next five people still to
    call in the run, each with a soft pulsing glow — the rest of the run and
-   the queue below are out of sight. Call one and the next slides in. Ten
-   minutes of calling in (pauses don't count; once per run, so Resume
-   carries on where it was), the glow fades and everything else fades back
-   in over a minute. */
-const FOCUS_MS = 10 * 60 * 1000;
-const FOCUS_EASE_MS = 60 * 1000;
+   the queue below are out of sight. Call one and the next slides in. It
+   stays that way the whole time the run is going, playing or paused;
+   stopping the run brings everything back. (It used to end by itself after
+   ten minutes of calling, fading everything back in over a minute.) */
 const FOCUS_N = 5;
-function runFocus(s, now = Date.now()) {
-  if (!s?.startedAt || s.status === "ended" || s.endedAt) return { phase: "off" };
-  const a = sessionActiveMs(s, now);
-  if (a < FOCUS_MS) return { phase: "focus", leftMs: FOCUS_MS - a, activeMs: a };
-  if (a < FOCUS_MS + FOCUS_EASE_MS) return { phase: "easing", intoMs: a - FOCUS_MS, activeMs: a };
-  return { phase: "off", activeMs: a };
+function runFocus(s) {
+  return !s?.startedAt || s.status === "ended" || s.endedAt ? { phase: "off" } : { phase: "focus" };
 }
 /* someone called since the run started drops out of the five */
 const calledInRun = (c, s) => !!s?.startedAt && (c?.touchpoints || []).some((t) => isOutboundCall(t) && t.at && t.at >= s.startedAt);
 /* the next five you can actually ring — no number, no slot */
 const focusFive = (run, s) => run.filter((r) => r.dialable !== false && !calledInRun(r.contact, s)).slice(0, FOCUS_N);
-/* when the focus next changes: its end, then the end of the fade */
-const focusNextMs = (s, now = Date.now()) => {
-  const f = runFocus(s, now);
-  if (s?.status !== "running") return null;
-  return f.phase === "focus" ? f.leftMs : f.phase === "easing" ? FOCUS_EASE_MS - f.intoMs : null;
-};
 const FOCUS_PULSE_MS = 2800;
-/* A CSS animation's clock starts when it's first applied, so each piece that
-   fades back in fixes where in the minute it starts, once, the first time
-   it's drawn fading — moving that on a later redraw would make it jump. */
-function useFadeFrom(on, session) {
-  const at = useRef(null);
-  if (!on) at.current = null;
-  else if (at.current == null) {
-    const f = runFocus(session);
-    at.current = f.phase === "easing" ? f.intoMs : 0;
-  }
-  return at.current;
-}
-/* paused with the run, so the minute is a minute of calling too */
-const fadeAnimation = (name, fromMs, session) => ({
-  animation: `${name} ${FOCUS_EASE_MS / 1000}s linear ${-(fromMs / 1000)}s both`,
-  animationPlayState: session?.status === "paused" ? "paused" : "running",
-});
-/* a block of the Calls page that comes back over the minute after the focus —
-   and, where it reappears above or between the five (open), first opens out
-   over a second and a half, so the cards you're on slide down to make room
-   instead of jumping */
-const FOCUS_OPEN_MS = 1500;
-function FocusFade({ fade, open = false, session, style, children, ...rest }) {
-  const from = useFadeFrom(fade, session);
-  const anim = fade ? fadeAnimation("fdFocusIn", from, session) : null;
-  if (anim && open) anim.animation = `fdFocusOpen ${FOCUS_OPEN_MS / 1000}s ease-in-out ${-(from / 1000)}s both, ${anim.animation}`;
-  return (
-    <div {...rest} data-focus-open={anim && open ? "" : undefined} style={anim ? { ...style, ...(open ? { display: "grid" } : null), ...anim } : style}>
-      {open ? <div style={anim ? { minHeight: 0, overflow: "hidden" } : undefined}>{children}</div> : children}
-    </div>
-  );
-}
 /* the soft pulse round each of the five — behind the card, and in step with
    the others whenever this one arrived */
-function FocusGlow({ fading, session }) {
-  const from = useFadeFrom(fading, session);
+function FocusGlow() {
   const [beat] = useState(() => -((Date.now() % FOCUS_PULSE_MS) / 1000));
   return (
-    <span data-focus-glow aria-hidden="true" style={{ position: "absolute", inset: -1, borderRadius: 10, pointerEvents: "none", zIndex: -1, ...(fading ? fadeAnimation("fdFocusOut", from, session) : null) }}>
+    <span data-focus-glow aria-hidden="true" style={{ position: "absolute", inset: -1, borderRadius: 10, pointerEvents: "none", zIndex: -1 }}>
       <span style={{ position: "absolute", inset: 0, borderRadius: 10, boxShadow: "0 0 0 1px rgba(245,185,66,0.55), 0 0 20px 3px rgba(245,185,66,0.38)", animation: `fdFocusPulse ${FOCUS_PULSE_MS / 1000}s ease-in-out ${beat}s infinite` }} />
     </span>
   );
@@ -24714,7 +25166,7 @@ const AGENT_ACTION_DOC = `Actions (use ids exactly as they appear in the data):
 - {"type":"delete_list","list":"<list id or name>"}   (the list only — its accounts stay)
 - {"type":"add_to_list_where","list":"<list id or name, may be created earlier in the same reply>","criteria":{"industry":"text","search":"text","notInAnyList":true,"inLists":["list"],"accountStatus":"open"|"closed"|"any","contactTemperature":["hot"],"contactTags":["tag"],"hasCallable":true,"noIndustry":true}}   (the app picks the matching accounts — use this instead of listing many ids)
 - {"type":"set_industry","accountId":"<account id>","industry":"Fintech"}
-- {"type":"add_to_run","contactIds":["<contact id>"]}   (call run, specific people; only contacts with a phone number)
+- {"type":"add_to_run","contactIds":["<contact id>"]}   (call run, specific people; only contacts with a phone number. They go at the end — for a place, use move_in_run, which adds them there)
 - ${CALL_CRITERIA_DOC}
   Use add_to_run_where whenever the user describes WHO they want to call by a quality (warmth, attempts, outcome, stage, touches, list…) rather than naming people. The app finds the matches itself — don't list ids for it.
 - {"type":"note","id":"<account, contact or lead id>","text":"short note"}
@@ -24742,8 +25194,8 @@ ${READ_TOOL_DOC}
 CALL RUN (positions as numbered on the Calls page, listed under CALL RUN in the data):
 - {"type":"remove_from_run","positions":"31-36"}  or  {"type":"remove_from_run","contactIds":["<id>"]}   (positions also as [31,32,33] or "31,33")
 - {"type":"clear_run"}
-- {"type":"move_in_run","contactId":"<id>","to":1}
-- {"type":"order_run","by":"due"|"hottest"|"fewest_attempts"|"longest_since_call"|"company"|"callable_now"}   (callable_now: in business hours first, then after hours, closed last)
+- {"type":"move_in_run","contactIds":["<id>", …],"to":1}   (PUTS PEOPLE AT A PLACE IN THE RUN, in the order listed — anyone not in the run yet is ADDED there (a number, not closed, not DNC), so never add_to_run them as well. "to": a position (1 = first, "end" = last), or "before"/"after": "<contact id>" instead. Who: "contactIds" — or "positions":"24-28" (as numbered now), or "criteria":{ same as add_to_run_where, or find } for everyone in the run who matches, in run order ("limit" for the first N). "Add Andreas first" / "call Sarah next" → {"contactIds":["<id>"],"to":1}; "move #15 to #3" → {"positions":"15","to":3}; "the last five to the top" → {"positions":"24-28","to":1}; "Tom after Ana" → {"contactIds":["<Tom>"],"after":"<Ana>"}; a whole new order → every id in that order, "to":1.)
+- {"type":"order_run","by":"due"|"hottest"|"fewest_attempts"|"never_called"|"longest_since_call"|"company"|"callable_now"}   (sorts the whole run — callable_now: in business hours first, then after hours, closed last. Several in order: "by":["callable_now","hottest"] — each breaks the ties of the one before.)
 - {"type":"hold_run","contactIds":["<contact id>"],"when":"business" | "YYYY-MM-DDTHH:MM","mode":"add" | "replace"}   (CALLS FOR LATER — puts people on hold; they join the call run by themselves. when "business" = each person as their own business hours open (their time zone; anyone with no zone comes in with the first), or a time on the user's own clock. mode "add" = to the end of the run; "replace" = swaps the whole run for them, once, when the first opens — it waits while a run is going. Only people with a number, not closed or DNC.)
 - {"type":"update_hold","holdId":"<id>","when":"…","mode":"…","contactIds":["…"]}   (change a held set from HELD CALL SETS — any of when / mode / who; contactIds replaces who's in it)
 - {"type":"release_hold","holdId":"<id>"}   (put a held set into the run now)
@@ -24900,9 +25352,9 @@ function crmDigest(st) {
     }
   }
 
-  lines.push(`\nCALL RUN (${run.length}, in calling order — pos | contact id | name | company):`);
+  lines.push(`\nCALL RUN (${run.length}, in calling order — pos | contact id | name | company | temperature):`);
   if (!run.length) lines.push("(empty)");
-  run.forEach((r) => lines.push(`${r.pos} | ${r.id} | ${r.c.name || "?"} | ${r.acc.company || "?"}`));
+  run.forEach((r) => lines.push(`${r.pos} | ${r.id} | ${r.c.name || "?"} | ${r.acc.company || "?"}${r.c.temperature ? ` | ${r.c.temperature}` : ""}`));
   /* the runs start_next_steps can plan */
   const pastRuns = (st.callRuns || []).filter((r) => r?.startedAt).slice(0, 5);
   if (pastRuns.length) {
@@ -25020,9 +25472,17 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       const dncNote = dnc.length ? ` — ⛔ ${dnc.length} left out, tagged DNC: ${dnc.slice(0, 5).map((r) => r.c.name || "Unnamed").join(", ")}${dnc.length > 5 ? ` +${dnc.length - 5} more` : ""}` : "";
       if (!rows.length) return bad(dnc.length ? `Call run (${what}): everyone who matches is tagged DNC${dncNote}` : `Call run (${what}): nobody callable matches — or they're already in the run`);
       const names = rows.map((r) => `${r.c.name || "Unnamed"} (${r.acc.company || "?"})`);
-      return { ok: true, text: `☎ Add ${rows.length} to the call run — ${what}: ${names.slice(0, 8).join(", ")}${names.length > 8 ? ` +${names.length - 8} more` : ""}${dncNote}` };
+      /* with a place ("…at the top"), they go in there as a block instead of at the end */
+      let at = "";
+      if (runPlaceOf(a)) {
+        const plan = runMovePlan(st, { ...a, criteria: undefined, contactIds: rows.map((r) => r.c.id) });
+        if (plan.error) return bad(`Call run: ${plan.error}`);
+        at = ` at #${plan.at + 1}${rows.length > 1 ? `–#${plan.at + rows.length}` : ""}${plan.anchor ? `, right ${plan.place.before ? "before" : "after"} ${plan.anchor.c.name || "Unnamed"}` : ""}`;
+      }
+      return { ok: true, text: `☎ Add ${rows.length} to the call run${at} — ${what}: ${names.slice(0, 8).join(", ")}${names.length > 8 ? ` +${names.length - 8} more` : ""}${dncNote}` };
     }
     case "add_to_run": {
+      if (runPlaceOf(a)) return runMoveCheck(runMovePlan(st, a));
       const rs = (a.contactIds || []).map((id) => locateRecord(st, id)).filter((r) => r?.kind === "contact");
       const dnc = rs.filter((r) => isDnc(r.c, r.acc));
       const callable = rs.filter((r) => hasPhone(r.c) && r.c.status !== "closed" && !isDnc(r.c, r.acc));
@@ -25169,18 +25629,16 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       const n = runOrder(st).length;
       return n ? { ok: true, text: `☎ Clear the call run (${n} people)` } : bad("The call run is already empty");
     }
-    case "move_in_run": {
-      const run = runOrder(st);
-      const r = run.find((x) => x.id === a.contactId);
-      if (!r) return bad(`Call run: ${a.contactId} isn't in the run`);
-      const to = Math.max(1, Math.min(run.length, Math.round(num(a.to) || 1)));
-      return { ok: true, text: `☎ Move ${r.c.name || "Unnamed"} from #${r.pos} to #${to}` };
-    }
+    case "move_in_run":
+      return runMoveCheck(runMovePlan(st, a));
     case "order_run": {
-      const n = runOrder(st).length;
-      if (!n) return bad("The call run is empty");
-      if (!["due", "hottest", "fewest_attempts", "longest_since_call", "company", "callable_now"].includes(a.by)) return bad(`Can't order the run by “${a.by}”`);
-      return { ok: true, text: `☎ Re-order the call run (${n}) by ${String(a.by).replace(/_/g, " ")}` };
+      const run = runOrder(st);
+      if (!run.length) return bad("The call run is empty");
+      const keys = runSortKeys(a.by);
+      const off = keys.filter((k) => !RUN_SORTS.includes(k));
+      if (!keys.length || off.length) return bad(`Can't order the run by “${off.join(", ") || "nothing"}” — by ${RUN_SORTS.map((k) => k.replace(/_/g, " ")).join(", ")}`);
+      if (sortRunIds(run, keys).join("\n") === run.map((r) => r.id).join("\n")) return bad(`Call run: already in that order`);
+      return { ok: true, text: `☎ Re-order the call run (${run.length}) by ${keys.map((k) => k.replace(/_/g, " ")).join(", then ")}` };
     }
     case "create_account": {
       if (!String(a.company || "").trim()) return bad("New account: no company name");
@@ -25381,34 +25839,14 @@ function runAgentActions(st0, reviewed) {
         if ((st.callHolds || []).some((h) => h.id === a.holdId)) st = dropHold(st, a.holdId);
         break;
       case "move_in_run": {
-        const live = runOrder(st).map((x) => x.id).filter((id) => id !== a.contactId);
-        const to = Math.max(1, Math.min(live.length + 1, Math.round(num(a.to) || 1)));
-        live.splice(to - 1, 0, a.contactId);
-        st = withCallRun(st, live);
+        /* checked again here, against the CRM as the changes before it left it */
+        const plan = runMovePlan(st, a);
+        if (!plan.error && plan.group.length) st = withRunOrder(st, plan.next);
         break;
       }
       case "order_run": {
-        const run = runOrder(st);
-        const facts = new Map(run.map((x) => [x.id, callFacts(x.acc, x.c)]));
-        const tr = (id) => TEMP_RANK[facts.get(id).temp] ?? 3;
-        const ids = run.map((x) => x.id);
-        const by = a.by;
-        ids.sort((p, q) => {
-          const P = facts.get(p);
-          const Q = facts.get(q);
-          return by === "hottest"
-            ? tr(p) - tr(q)
-            : by === "fewest_attempts"
-            ? P.attempts - Q.attempts
-            : by === "longest_since_call"
-            ? Q.daysSinceCall - P.daysSinceCall
-            : by === "company"
-            ? (P.acc.company || "").localeCompare(Q.acc.company || "")
-            : by === "callable_now"
-            ? WIN_RANK[callWindowOf(P.c, P.acc).window] - WIN_RANK[callWindowOf(Q.c, Q.acc).window] || tr(p) - tr(q)
-            : (Q.callDue ? 1 : 0) - (P.callDue ? 1 : 0) || tr(p) - tr(q);
-        });
-        st = withCallRun(st, ids);
+        const keys = runSortKeys(a.by).filter((k) => RUN_SORTS.includes(k));
+        if (keys.length) st = withRunOrder(st, sortRunIds(runOrder(st), keys));
         break;
       }
       case "update_projection":
@@ -25499,10 +25937,19 @@ function runAgentActions(st0, reviewed) {
         const cur = st.callSession || [];
         /* DNC is checked here, at the moment of adding, so it holds even if
            the tag went on earlier in the same batch */
-        st = withCallRun(st, [...cur, ...callRowsWhere(st, a.criteria).filter((r) => !isDnc(r.c, r.acc)).map((r) => r.c.id).filter((id) => !cur.includes(id))]);
+        const ids = callRowsWhere(st, a.criteria).filter((r) => !isDnc(r.c, r.acc)).map((r) => r.c.id).filter((id) => !cur.includes(id));
+        if (runPlaceOf(a)) {
+          const plan = runMovePlan(st, { ...a, criteria: undefined, contactIds: ids });
+          if (!plan.error && plan.group.length) st = withRunOrder(st, plan.next);
+        } else st = withCallRun(st, [...cur, ...ids]);
         break;
       }
       case "add_to_run": {
+        if (runPlaceOf(a)) {
+          const plan = runMovePlan(st, a);
+          if (!plan.error && plan.group.length) st = withRunOrder(st, plan.next);
+          break;
+        }
         const cur = st.callSession || [];
         const ids = (a.contactIds || []).filter((id) => {
           const rr = locateRecord(st, id);
@@ -26992,6 +27439,7 @@ Rules:
 - "temp" is lead temperature (how keen); it is separate from outreach status.
 - DO NOT CALL: before putting anyone in the call run, check their tags and their company's tags. Anyone tagged DNC (or "do not call") is never added — leave them out of add_to_run ids, and tell the user who you left out and why. The app enforces this too and will drop them, so don't try to work around it; if the user wants someone back in, they remove the DNC tag first.
 - Conditions inside one add_to_run_where must ALL match. For "X, plus Y" or "hot first, then warm", use one add_to_run_where per group, in the order the user wants them called. Someone already added isn't added twice.
+- WHERE SOMEONE GOES IN THE RUN — "add Andreas to the 1st place", "call him first / next", "put her at #3", "move Tom after Ana", "the last five to the top", "these three first, in this order" — is ONE move_in_run: it adds anyone who isn't in the run yet, at that place, so never also add_to_run them, and it's fine that they aren't in the run now. Positions are the CALL RUN's numbering in the data. To rearrange the run the way the user describes: a quality ("hot ones first", "who I can call now, then hottest") → order_run with "by" in their order; specific people or an order they spell out → move_in_run with the ids in that order. Your reply says what WILL happen once they apply it — never that it already has.
 - When the user asks to find, show, look up or list people or leads — one person by name or a set by criteria — ALWAYS include a find action, with a "title" in their words. The app shows them on a people card: the count, each person with the facts the question is about (when they connected, their last message, their last touch…) and buttons to act on them. So your reply is a line or two — what the list is, and anything the card can't show — never the people one by one, and never a count you worked out yourself (the CRM DATA lines and the card are the counts).
 - For any question or change about due/overdue follow-ups across many people, use find (dueFollowUp, overdueMinDays) or remove_followups_where. The FOLLOW-UPS DUE line at the top is the true count — quote it, don't recount from the table.
 - You can add or remove PENDING follow-ups. "fu" in the data lists each one as date + channel, with DUE when it's due today or earlier. You cannot tick a follow-up as done, or remove ticked ones.
