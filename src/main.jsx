@@ -1,4 +1,4 @@
-import { Component, useState, useEffect, useRef, useCallback, useMemo, memo, useSyncExternalStore } from "react";
+import { Component, Fragment, useState, useEffect, useRef, useCallback, useMemo, memo, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 
@@ -877,6 +877,116 @@ const hasPhone = (c) => dialableDigits(c?.phone) >= 7;
 const phoneNotFound = (c) => /^0+$/.test((c?.phone || "").trim());
 const phoneMissing = (c) => !hasPhone(c) && !phoneNotFound(c);
 
+/* ---- what kind of number it is ----
+   mobile · office · unknown (a number, but no telling which) · none.
+   The number plan decides where it can: Australia (04 mobiles; 02/03/07/08
+   lines, 13 / 1300 / 1800 business numbers), New Zealand (02x mobiles), the
+   UK (07 mobiles; 01/02/03 lines, 08 business), Ireland (08x mobiles), the
+   Philippines (09 mobiles), Singapore (8/9 mobiles, 6 lines), India (6–9
+   mobiles), Germany (015–017 mobiles), France (06/07 mobiles), and a dozen
+   more of the places her numbers are from (Hong Kong, the Gulf, South-East
+   Asia, South Africa…). Country codes never begin with another one, so a
+   number's code matches one entry at most. A US or Canadian number can be
+   either — so it's what's typed beside it ("mobile",
+   "cell", "M:", "office", "main", "T:"), or what LeadOcean said when it
+   added them, or unknown. An extension means an office line. A field with
+   several numbers ("+61 7 … | +61 417 …") counts as mobile if any of them
+   is, since there's a mobile to ring. A number without its country code is
+   read by the zone the person or company is in. */
+const PHONE_KINDS = [
+  { key: "mobile", icon: "📱", label: "Mobile" },
+  { key: "office", icon: "🏢", label: "Office" },
+  { key: "unknown", icon: "❔", label: "Unknown type" },
+  { key: "none", icon: "∅", label: "No number" },
+];
+const phoneKindMeta = (k) => PHONE_KINDS.find((x) => x.key === k) || PHONE_KINDS[2];
+/* the kinds as the assistant or a person might write them */
+function phoneKindKey(v) {
+  const s = String(v ?? "").trim().toLowerCase().replace(/[\s_-]+/g, " ");
+  if (["mobile", "mobiles", "mob", "cell", "cells", "cellphone", "cell phone", "cellular"].includes(s)) return "mobile";
+  if (["office", "offices", "office line", "office number", "landline", "landlines", "land line", "work", "desk", "main", "business", "direct"].includes(s)) return "office";
+  if (["unknown", "unknown type", "type unknown", "cant tell", "can't tell", "?"].includes(s)) return "unknown";
+  if (["none", "no number", "no phone", "missing", "nonumber", "no"].includes(s)) return "none";
+  return "";
+}
+const PHONE_EXT_RE = /(?:\bext|\bextn|\bx)\.?\s*\d+/i;
+const PHONE_MOBILE_WORD = /\b(?:mobile|mob|cell(?:phone)?|cellular)\b|(?:^|[\s(])m\s*[:.)]/i;
+const PHONE_OFFICE_WORD = /\b(?:office|work|main|landline|reception|switchboard|hq|direct line)\b|(?:^|[\s(])(?:t|tel|o|w)\s*[:.)]/i;
+/* country calling codes the plan below knows */
+const PHONE_CCS = ["353", "374", "852", "971", "974", "61", "64", "44", "63", "65", "91", "49", "33", "27", "60", "62", "66", "92", "94", "86", "81", "82", "34", "31", "1"];
+const PHONE_PLAN = {
+  61: (n) => (/^4\d{8}$/.test(n) ? "mobile" : /^[2378]\d{8}$/.test(n) || /^1(?:3|300|800)\d{4,6}$/.test(n) ? "office" : ""),
+  64: (n) => (/^2\d{7,9}$/.test(n) ? "mobile" : /^[34679]\d{7}$/.test(n) || /^(?:800|508)\d{6}$/.test(n) ? "office" : ""),
+  44: (n) => (/^7[1-57-9]\d{8}$/.test(n) ? "mobile" : /^[1238]\d{8,9}$/.test(n) ? "office" : ""),
+  353: (n) => (/^8[35-9]\d{7}$/.test(n) ? "mobile" : /^[1-79]\d{6,8}$/.test(n) ? "office" : ""),
+  63: (n) => (/^9\d{9}$/.test(n) ? "mobile" : /^[2-8]\d{7,9}$/.test(n) ? "office" : ""),
+  65: (n) => (/^[89]\d{7}$/.test(n) ? "mobile" : /^6\d{7}$/.test(n) ? "office" : ""),
+  91: (n) => (/^[6-9]\d{9}$/.test(n) ? "mobile" : /^[1-5]\d{9}$/.test(n) ? "office" : ""),
+  49: (n) => (/^1[5-7]\d{8,9}$/.test(n) ? "mobile" : /^[2-9]\d{5,10}$/.test(n) ? "office" : ""),
+  33: (n) => (/^[67]\d{8}$/.test(n) ? "mobile" : /^[1-59]\d{8}$/.test(n) ? "office" : ""),
+  27: (n) => (/^(?:[67]\d|8[1-4])\d{7}$/.test(n) ? "mobile" : /^(?:[1-5]\d|8[67])\d{7}$/.test(n) ? "office" : ""),
+  60: (n) => (/^1\d{8,9}$/.test(n) ? "mobile" : /^[3-9]\d{7,8}$/.test(n) ? "office" : ""),
+  62: (n) => (/^8\d{8,11}$/.test(n) ? "mobile" : /^[2-79]\d{6,10}$/.test(n) ? "office" : ""),
+  66: (n) => (/^[689]\d{8}$/.test(n) ? "mobile" : /^[2-57]\d{7}$/.test(n) ? "office" : ""),
+  92: (n) => (/^3\d{9}$/.test(n) ? "mobile" : /^[24-9]\d{7,9}$/.test(n) ? "office" : ""),
+  94: (n) => (/^7\d{8}$/.test(n) ? "mobile" : /^[1-689]\d{8}$/.test(n) ? "office" : ""),
+  86: (n) => (/^1[3-9]\d{9}$/.test(n) ? "mobile" : /^[2-9]\d{8,10}$/.test(n) ? "office" : ""),
+  81: (n) => (/^[789]0\d{8}$/.test(n) ? "mobile" : /^[1-9]\d{8}$/.test(n) ? "office" : ""),
+  82: (n) => (/^1[016-9]\d{7,8}$/.test(n) ? "mobile" : /^[2-6]\d{7,9}$/.test(n) ? "office" : ""),
+  34: (n) => (/^(?:6\d|7[1-4])\d{7}$/.test(n) ? "mobile" : /^[89]\d{8}$/.test(n) ? "office" : ""),
+  31: (n) => (/^6[1-58]\d{7}$/.test(n) ? "mobile" : /^[1-578]\d{8}$/.test(n) ? "office" : ""),
+  852: (n) => (/^[4-79]\d{7}$/.test(n) ? "mobile" : /^[23]\d{7}$/.test(n) ? "office" : ""),
+  971: (n) => (/^5\d{8}$/.test(n) ? "mobile" : /^[2-79]\d{7}$/.test(n) ? "office" : ""),
+  974: (n) => (/^[3567]\d{7}$/.test(n) ? "mobile" : /^4\d{7}$/.test(n) ? "office" : ""),
+  374: (n) => (/^(?:33|4[1349]|55|77|9[1-9])\d{6}$/.test(n) ? "mobile" : ""),
+  1: () => "",
+};
+/* a number written without its country code: the country its zone is in */
+const TZ_CALLING_CODE = {
+  "Pacific/Auckland": "64", "Pacific/Chatham": "64", "Europe/London": "44", "Europe/Dublin": "353", "Asia/Manila": "63", "Asia/Singapore": "65", "Asia/Kolkata": "91", "Asia/Calcutta": "91",
+  "Europe/Berlin": "49", "Europe/Paris": "33", "Africa/Johannesburg": "27", "Asia/Kuala_Lumpur": "60", "Asia/Jakarta": "62", "Asia/Bangkok": "66", "Asia/Karachi": "92", "Asia/Colombo": "94",
+  "Asia/Shanghai": "86", "Asia/Tokyo": "81", "Asia/Seoul": "82", "Europe/Madrid": "34", "Europe/Amsterdam": "31", "Asia/Hong_Kong": "852", "Asia/Dubai": "971", "Asia/Qatar": "974", "Asia/Yerevan": "374",
+};
+const tzCallingCode = (tz) => {
+  const z = String(tz || "");
+  /* (the US and Canada's plan can't tell a mobile anyway) */
+  return /^Australia\//.test(z) ? "61" : /^America\//.test(z) ? "1" : TZ_CALLING_CODE[z] || "";
+};
+function phonePieceKind(piece, cc0) {
+  const raw = String(piece || "");
+  if (PHONE_EXT_RE.test(raw)) return "office";
+  const word = PHONE_MOBILE_WORD.test(raw) ? "mobile" : PHONE_OFFICE_WORD.test(raw) ? "office" : "";
+  const d = raw.replace(/[^\d+]/g, "");
+  if (d.replace(/\D/g, "").replace(/^0+/, "").length < 7) return null;
+  let cc = "";
+  let nat = "";
+  const intl = d.startsWith("+") ? d.slice(1) : d.startsWith("00") ? d.slice(2) : "";
+  if (intl) {
+    cc = PHONE_CCS.find((x) => intl.startsWith(x)) || "";
+    nat = cc ? intl.slice(cc.length).replace(/^0/, "") : "";
+  } else if (cc0) {
+    cc = cc0;
+    nat = cc0 === "1" ? d.replace(/^1(?=\d{10}$)/, "") : d.replace(/^0/, "");
+  }
+  const plan = cc && PHONE_PLAN[cc];
+  /* a country code written without its + ("61 412 345 678") */
+  const byPlan = plan ? plan(nat) || (!intl && d.startsWith(cc) ? plan(d.slice(cc.length).replace(/^0/, "")) : "") : "";
+  return byPlan || word || "unknown";
+}
+function phoneKindOf(c, acc = null) {
+  if (!hasPhone(c)) return "none";
+  const cc0 = tzCallingCode(c?.timezone) || tzCallingCode(acc?.timezone);
+  const kinds = String(c.phone)
+    .split(/\s*(?:\||\/|;|,|\bor\b|&)\s*/i)
+    .map((x) => phonePieceKind(x, cc0))
+    .filter(Boolean);
+  const k = kinds.includes("mobile") ? "mobile" : kinds.includes("office") ? "office" : "unknown";
+  if (k !== "unknown") return k;
+  /* what LeadOcean said it was, when the number itself can't tell */
+  const lo = String(c?.leadOcean?.phoneType || "").toLowerCase();
+  return /mobile|cell/.test(lo) ? "mobile" : /office|work|landline|direct|main|hq/.test(lo) ? "office" : "unknown";
+}
+
 const DEFAULT_TOUCH_CHANNEL = "Cold email";
 
 /* Ticking a follow-up means you actually sent something, so it should leave a
@@ -1745,25 +1855,126 @@ const CALL_OUTCOMES = [
   { key: "voicemail", label: "Left a voicemail", tone: "amber", connects: false },
   { key: "callback", label: "Asked to call back", tone: "blue", connects: true },
   { key: "noanswer", label: "No answer", tone: "muted", connects: false, fixed: true },
-  { key: "gatekeeper", label: "Blocked by gatekeeper", tone: "amber", connects: false },
-  { key: "wrongnumber", label: "Wrong number", tone: "red", connects: false, fixed: true },
+  /* something stands between you and them: calls are off from here —
+     email or LinkedIn only (see CANT_REACH). Not fixed: a receptionist who
+     put you through is a real conversation. */
+  { key: "phonesystem", label: "Blocked by company phone", tone: "amber", connects: false, reach: "phone" },
+  { key: "gatekeeper", label: "Blocked by reception", was: ["Blocked by gatekeeper"], tone: "amber", connects: false, reach: "reception" },
+  { key: "aiassistant", label: "Blocked by an AI assistant", tone: "amber", connects: false, reach: "ai" },
+  /* bad data: the number comes off the contact — close them, or research
+     a new one */
+  { key: "wrongnumber", label: "Wrong number", tone: "red", connects: false, fixed: true, reach: "bad" },
+  { key: "notinservice", label: "Not in service / won't connect", tone: "red", connects: false, fixed: true, reach: "bad" },
   { key: "notinterested", label: "Not interested", tone: "red", connects: true },
   /* a "no" from someone who fits — not now, but worth another try in two
      months, so it books that call itself instead of closing them */
   { key: "qualified", label: "Not interested — but qualified", tone: "amber", connects: true, fixed: true, autoCallback: 60 },
-  { key: "cannotcontact", label: "Can't be reached", tone: "red", connects: false, fixed: true },
+  /* the old catch-all, used for all of the above. Still read — what it was
+     is read from what you wrote — but no longer offered: the log asks which. */
+  { key: "cannotcontact", label: "Can't be reached", tone: "red", connects: false, fixed: true, retired: true },
 ];
 const callOutcome = (k) => CALL_OUTCOMES.find((o) => o.key === k) || null;
+/* an older log carries only its note, which starts with the outcome's label
+   — or the label it had then. Longest first, so "Not interested — but
+   qualified" isn't read as "Not interested". */
+let callLabelsLongest = null;
+const CALL_LABELS_LONGEST = () => callLabelsLongest || (callLabelsLongest = CALL_OUTCOMES.flatMap((o) => [o.label, ...(o.was || [])].map((label) => ({ label, o }))).sort((a, b) => b.label.length - a.label.length));
+const outcomeOfNote = (note) => CALL_LABELS_LONGEST().find((x) => String(note || "").startsWith(x.label))?.o || null;
 const isCallTouch = (t) => t?.channel === "Phone call";
 /* Did this logged call connect? New calls say so outright. Older ones only
    carry the outcome label at the start of the note, so that is read back; a
    phone touch point typed in by hand has neither and is taken at its word. */
 const callConnected = (t) => {
   if (typeof t?.connected === "boolean") return t.connected;
-  const o = CALL_OUTCOMES.find((x) => (t?.note || "").startsWith(x.label));
+  const o = outcomeOfNote(t?.note);
   return o ? o.connects : true;
 };
 const isUnconnectedCall = (t) => isCallTouch(t) && !callConnected(t);
+
+/* ---- who can't be reached by phone, and why ----
+   bad        the number is wrong, out of service, or never connects — the
+              data is bad: close them, or research a new number.
+   phone · reception · ai
+              a company phone system, a receptionist or an AI assistant
+              stands between you and them: calls are off, email or LinkedIn
+              only.
+   Read from their latest call — its outcome, or for the old catch-alls
+   ("Can't be reached", "Blocked by gatekeeper", a no-answer where an AI
+   picked up) from what you wrote: "Company phone blocked me", "answered by a
+   company AI", "not in service", "check the data provider". It holds until
+   a later call (one that connects says they can be reached after all), or a
+   new number — one that differs from the one that failed is worth a try. */
+const CANT_REACH = [
+  { key: "bad", icon: "⚠", label: "Bad data", short: "bad data", advice: "close them, or research a new number", tone: "red" },
+  { key: "phone", icon: "🔒", label: "Blocked: company phone", short: "blocked by the company phone", advice: "email or LinkedIn only", tone: "amber" },
+  { key: "reception", icon: "🛎", label: "Blocked: reception", short: "blocked by reception", advice: "email or LinkedIn only", tone: "amber" },
+  { key: "ai", icon: "🤖", label: "Blocked: AI assistant", short: "blocked by an AI assistant", advice: "email or LinkedIn only", tone: "amber" },
+];
+const cantReachMeta = (k) => CANT_REACH.find((x) => x.key === k) || null;
+const isBlockedKind = (k) => k === "phone" || k === "reception" || k === "ai";
+/* what you wrote, read for the three blocks — "bad reception" is the
+   signal, not a receptionist */
+const REACH_AI_RE = /\b(?:ai|a\.i\.)[\s-]*(?:assistant|receptionist|agent|screen(?:er|ing)?|bot)\b|answered by[^.;!?]{0,24}\b(?:ai|a\.i\.|bot|robot)\b|\bvirtual (?:assistant|receptionist)\b|\bcall[\s-]*screen(?:er|ing)?\b/i;
+const REACH_PHONE_RE = /\bcompany (?:phone|line|number|system|switchboard)\b|\bphone (?:system|tree)\b|\bswitchboard\b|\bivr\b|\bauto[\s-]*attendant\b|\bredirect(?:s|ed|ing)? (?:me )?to\b|\bsupport (?:number|line)\b|\bdial[\s-]*by[\s-]*name\b|\bpress \d\b/i;
+const REACH_RECEPTION_RE = /\breceptionist\b|(?<!\b(?:bad|poor|no|weak|low|signal|patchy|terrible)\s)\breception\b|\bfront (?:desk|office)\b|\bsecretary\b|\bgate[\s-]*keeper\b|\b(?:wouldn'?t|won'?t|would not|will not|refused to|didn'?t|did not) (?:put me through|transfer)\b/i;
+function reachOfOutcome(outcome, said = "") {
+  const s = String(said || "");
+  const words = REACH_AI_RE.test(s) ? "ai" : REACH_PHONE_RE.test(s) ? "phone" : REACH_RECEPTION_RE.test(s) ? "reception" : "";
+  /* the old catch-alls say what they were in what you wrote */
+  if (outcome === "gatekeeper") return words || "reception";
+  if (outcome === "cannotcontact") return words || "bad";
+  /* a no-answer where an AI assistant picked up */
+  if (outcome === "noanswer" || outcome === "voicemail") return words === "ai" ? "ai" : "";
+  return callOutcome(outcome)?.reach || "";
+}
+/* one logged call: "" when it says nothing about reaching them */
+function reachOfCall(t) {
+  if (!isOutboundCall(t) || callConnected(t)) return "";
+  return reachOfOutcome(callInfo(t).outcome, [splitCallNote(t).typed, tpMemo(t)].filter(Boolean).join(" · "));
+}
+/* the same number, however it's written: the last nine digits */
+const phoneTail = (p) => {
+  const d = String(p || "").replace(/\D/g, "");
+  return d.length >= 7 ? d.slice(-9) : "";
+};
+const samePhone = (a, b) => !!phoneTail(a) && phoneTail(a) === phoneTail(b);
+/* why they can't be reached by phone right now, or null */
+function cantReachOf(c, phoneKey = "phone") {
+  let last = null;
+  for (const t of c?.touchpoints || []) {
+    if (!isCallTouch(t)) continue;
+    if (!last || (t.at || t.date || "") >= (last.at || last.date || "")) last = t;
+  }
+  const kind = last ? reachOfCall(last) : "";
+  if (!kind) return null;
+  const now = String(c?.[phoneKey] || "");
+  const has = dialableDigits(now) >= 7;
+  const outcome = callInfo(last).outcome;
+  /* a different number since: worth a try. Older logs don't say which number
+     failed, but a wrong number was taken off the contact when it was logged,
+     so any number there now is a new one. */
+  if (last.dialed ? has && !samePhone(now, last.dialed) : kind === "bad" && outcome === "wrongnumber" && has) return null;
+  return { kind, ...cantReachMeta(kind), outcome, date: last.date || "", at: last.at || "", dialed: last.dialed || (kind === "bad" ? "" : now), said: splitCallNote(last).typed, tpId: last.id || "" };
+}
+const isCallBlocked = (c) => isBlockedKind(cantReachOf(c)?.kind);
+/* why they weren't put in the run, in words */
+const cantReachRefusal = (c) => {
+  const r = cantReachOf(c);
+  const name = c?.name || "They";
+  return !r ? "" : r.kind === "bad" ? `${name}'s number doesn't work — close them or add a new number` : `${name} was ${r.short} — email or LinkedIn only, not added to the call run`;
+};
+/* the kinds as the assistant or a person might write them */
+function cantReachKey(v) {
+  const s = String(v ?? "").trim().toLowerCase().replace(/[\s_-]+/g, " ");
+  if (["any", "yes", "true", "all", "cant reach", "can't reach", "unreachable"].includes(s)) return "any";
+  if (["blocked", "block", "email only", "email or linkedin only"].includes(s)) return "blocked";
+  if (["bad", "bad data", "bad number", "wrong number", "not in service", "disconnected", "invalid"].includes(s)) return "bad";
+  if (["phone", "company phone", "phone system", "switchboard", "ivr", "company"].includes(s)) return "phone";
+  if (["reception", "receptionist", "gatekeeper", "front desk"].includes(s)) return "reception";
+  if (["ai", "ai assistant", "bot", "assistant", "ai screening", "call screening"].includes(s)) return "ai";
+  if (["none", "no", "false", "reachable"].includes(s)) return "none";
+  return "";
+}
 /* a call they made to you — returning a missed call, usually. It's a real
    conversation (connected), but not one of YOUR attempts. */
 const isInboundCall = (t) => isCallTouch(t) && t?.direction === "in";
@@ -1959,16 +2170,27 @@ function cadenceSweepContact(c, acc, st) {
     /* tick off every step the touch points already cover, in order */
     let cur = { ...cad, done: [...(cad.done || [])], used: [...(cad.used || [])] };
     const used = new Set(cur.used);
+    /* blocked on the phone (email or LinkedIn only), or a number that
+       doesn't work: the calls are skipped, the rest carries on */
+    const noCalls = !!cantReachOf(c);
     for (let guard = 0; guard < 20; guard++) {
       const i = cur.step || 0;
       const rest = i >= def.steps.length;
       const ch = rest ? "call" : def.steps[i].ch;
+      /* a call already made still ticks its step (the one that found the
+         block, say) — only the calls not yet made are skipped */
+      const callMade = ch === "call" && tps.some((t) => after(t) && !used.has(t.id) && touchMatches(t, "call"));
+      if (rest && noCalls && !callMade) {
+        cur = { ...cur, done: [...cur.done, { step: i, date: today(), skipped: "can't call" }], stoppedAt: today(), reason: "can't be reached by phone" };
+        break;
+      }
       /* a step this lead can't take is skipped rather than left due forever:
-         no email address, no LinkedIn profile, or blocked there */
-      const cantTake = !rest && ((ch === "email" && !String(c.email || "").includes("@")) || (ch === "linkedin" && (!String(c.linkedin || "").trim() || c.liStatus === "blocked")));
+         no email address, no LinkedIn profile, or blocked there — or a call
+         to someone who can't be called */
+      const cantTake = !rest && ((ch === "email" && !String(c.email || "").includes("@")) || (ch === "linkedin" && (!String(c.linkedin || "").trim() || c.liStatus === "blocked")) || (ch === "call" && noCalls && !callMade));
       if (cantTake) {
         const nx = def.steps[i + 1];
-        cur = { ...cur, done: [...cur.done, { step: i, date: today(), skipped: ch === "email" ? "no email" : "no LinkedIn" }], step: i + 1, due: cur.due > today() ? cur.due : today(), window: nx?.flip ? cur.window || (cur.lastHalf ? (cur.lastHalf === "am" ? "pm" : "am") : "") : "" };
+        cur = { ...cur, done: [...cur.done, { step: i, date: today(), skipped: ch === "email" ? "no email" : ch === "linkedin" ? "no LinkedIn" : "can't call" }], step: i + 1, due: cur.due > today() ? cur.due : today(), window: nx?.flip ? cur.window || (cur.lastHalf ? (cur.lastHalf === "am" ? "pm" : "am") : "") : "" };
         continue;
       }
       /* a request sent or a message marked on their LinkedIn status counts */
@@ -2221,7 +2443,7 @@ const missedCallToReturn = (c) =>
    the outcome label and carries the stage after a "·". */
 const callInfo = (t) => {
   const note = t?.note || "";
-  const outcome = t?.outcome || CALL_OUTCOMES.find((o) => note.startsWith(o.label))?.key || "";
+  const outcome = t?.outcome || outcomeOfNote(note)?.key || "";
   const stage = t?.stage || (callConnected(t) ? CALL_STAGES.find((x) => note.includes(` · ${x.label}`))?.key || "" : "");
   return { outcome, connected: callConnected(t), stage, date: t?.date || "" };
 };
@@ -2291,7 +2513,8 @@ const CALL_FILTER_GROUPS = [
   },
   {
     label: "Last call",
-    items: ["callback", "spoke", "voicemail", "noanswer", "gatekeeper", "qualified", "notinterested"].map((k) => ({
+    /* (the blocks and bad numbers have their own group, Can't reach) */
+    items: ["callback", "spoke", "voicemail", "noanswer", "qualified", "notinterested"].map((k) => ({
       key: `out:${k}`,
       label: k === "callback" ? "Connected — asked to call back" : callOutcome(k).label,
       test: (r) => r.lastOutcome === k,
@@ -2316,6 +2539,14 @@ CALL_FILTER_GROUPS.push(
       { key: "win:closed", label: "⚫ Closed", test: (r) => callWindowOf(r.contact, r.account).window === "closed" },
       { key: "win:unknown", label: "❔ Time zone unknown", test: (r) => callWindowOf(r.contact, r.account).window === "unknown" },
     ],
+  },
+  {
+    label: "Their number",
+    items: PHONE_KINDS.map((k) => ({ key: `phone:${k.key}`, label: `${k.icon} ${k.label}`, test: (r) => (r.phoneKind || phoneKindOf(r.contact, r.account)) === k.key })),
+  },
+  {
+    label: "Can't reach",
+    items: CANT_REACH.map((k) => ({ key: `reach:${k.key}`, label: `${k.icon} ${k.label}`, test: (r) => (r.reach === undefined ? cantReachOf(r.contact) : r.reach)?.kind === k.key })),
   },
   {
     label: "How keen",
@@ -2351,7 +2582,7 @@ function parseAttempts(text) {
 const CALLBACK_DAYS = [3, 5, 7, 14, 30, 60];
 /* outcomes that end the pursuit — the contact closes so it drops out of due
    lists and the nurture clock instead of sitting there looking live */
-const CALL_CLOSES = ["notinterested", "cannotcontact", "wrongnumber"];
+const CALL_CLOSES = ["notinterested"];
 /* speaking to someone, or being asked to call back, means a human engaged —
    that's the same signal the email side calls a reply */
 const CALL_IS_REPLY = ["spoke", "callback"]; /* only when the call connected */
@@ -3821,17 +4052,20 @@ const trackPos = (fus, i) => (fus || []).slice(0, i + 1).filter((x) => trackOf(x
    logged (account form, call queue / contact card, application form) so they
    can't drift apart. `phoneKey` and `closes`/`closedStatus` differ between a
    contact and an application; everything else is the same. */
-function applyCallLog(c, { outcome, notes, tickFollowUp, followUpIndex, stage, callbackDays: cbDays, connected, temperature, wantsEmail, inbound = false, nextStep = null }, { phoneKey = "phone", closes = CALL_CLOSES, closedStatus = "closed" } = {}) {
+function applyCallLog(c, { outcome, notes, tickFollowUp, followUpIndex, stage, callbackDays: cbDays, connected, temperature, wantsEmail, inbound = false, nextStep = null, closeLead = false }, { phoneKey = "phone", closes = CALL_CLOSES, closedStatus = "closed" } = {}) {
   const o = callOutcome(outcome);
   /* they rang you: always a real conversation, and it answers the missed
      call it returns, rather than standing beside it as a separate story */
   if (inbound) connected = true;
   const returns = inbound ? missedCallToReturn(c) : null;
-  /* an outcome can carry its own call-back — "qualified" books 60 days unless
-     you picked another date in the log */
-  const callbackDays = cbDays > 0 ? cbDays : o?.autoCallback || 0;
   /* what you indicated in the log, unless the outcome settles it by itself */
   const reached = inbound ? true : o?.fixed || typeof connected !== "boolean" ? !!o?.connects : connected;
+  /* can't reach them this way: bad data, or blocked (see CANT_REACH) */
+  const reach = reached ? "" : reachOfOutcome(outcome, notes);
+  /* an outcome can carry its own call-back — "qualified" books 60 days unless
+     you picked another date in the log. Never a retry on a number that's bad
+     or blocked: that's the point of saying so. */
+  const callbackDays = reach ? 0 : cbDays > 0 ? cbDays : o?.autoCallback || 0;
   const st = reached ? callStage(stage) : null;
   /* said out loud only when it differs from what the outcome implies */
   const flag = (reached === !!o?.connects ? "" : reached ? " · connected" : " · didn't connect") + (reached && wantsEmail ? " · asked for an email" : "");
@@ -3857,6 +4091,8 @@ function applyCallLog(c, { outcome, notes, tickFollowUp, followUpIndex, stage, c
         ...(inbound ? { direction: "in", ...(returns ? { returnsId: returns.id } : {}) } : {}),
         ...(leadTemp(temperature) ? { temperature } : {}),
         ...(reached && wantsEmail ? { wantsEmail: true } : {}),
+        /* the number that failed, so a new one can be told from it */
+        ...(reach && String(c[phoneKey] || "").trim() ? { dialed: String(c[phoneKey]).trim() } : {}),
       },
     ],
   };
@@ -3909,9 +4145,13 @@ function applyCallLog(c, { outcome, notes, tickFollowUp, followUpIndex, stage, c
     next.nextStep = { kind: k, ...(nextStep.date ? { date: nextStep.date } : {}), ...(nextStep.days != null ? { days: nextStep.days } : {}), at: today() };
   }
   if (closes.includes(outcome)) next.status = closedStatus;
+  /* bad data: closing them is a choice made in the log, not automatic —
+     the other is researching a new number */
+  if (reach === "bad" && closeLead) next.status = closedStatus;
   if (reached && CALL_IS_REPLY.includes(outcome)) next.gotReply = true;
-  /* a wrong number shouldn't stay in the field inviting a redial */
-  if (outcome === "wrongnumber") next[phoneKey] = "";
+  /* a bad number shouldn't stay in the field inviting a redial (the call
+     keeps it, as the number that failed) */
+  if (reach === "bad") next[phoneKey] = "";
   return next;
 }
 
@@ -5744,13 +5984,21 @@ function CopyButton({ text, title = "Copy" }) {
    Why someone can't go in the run: tagged do-not-call (on them or their
    company), closed, no number to dial, or no longer a live contact. Blank
    means they can. The same rules the assistant's add_to_run follows. */
-const runBlock = (c, acc) => (!c || c.archivedAt || c.tombstoned ? "gone" : isDnc(c, acc) ? "dnc" : c.status === "closed" ? "closed" : !hasPhone(c) ? "nonumber" : "");
+const runBlock = (c, acc) => {
+  if (!c || c.archivedAt || c.tombstoned) return "gone";
+  if (isDnc(c, acc)) return "dnc";
+  if (c.status === "closed") return "closed";
+  if (!hasPhone(c)) return "nonumber";
+  /* blocked last time (email or LinkedIn only), or a number that doesn't work */
+  const r = cantReachOf(c);
+  return !r ? "" : r.kind === "bad" ? "baddata" : "blocked";
+};
 /* who on a card could go in the run, from the live CRM: the ones to add (in
    the card's order), and why the rest can't — so a bulk add says plainly
    what it left out instead of a number that doesn't match the list */
 function runAddPlan(st, ids) {
   const inRun = new Set(st?.callSession || []);
-  const out = { add: [], inRun: 0, nonumber: 0, closed: 0, dnc: [], leads: 0 };
+  const out = { add: [], inRun: 0, nonumber: 0, closed: 0, dnc: [], leads: 0, cantReach: 0 };
   const seen = new Set();
   for (const id of ids || []) {
     if (!id || seen.has(id)) continue;
@@ -5768,9 +6016,101 @@ function runAddPlan(st, ids) {
     const why = runBlock(r.c, r.acc);
     if (why === "dnc") out.dnc.push(r.c.name || "Unnamed");
     else if (why === "closed" || why === "nonumber") out[why]++;
+    else if (why === "blocked" || why === "baddata") out.cantReach++;
     else if (!why) out.add.push(r.c.id);
   }
   return out;
+}
+/* Why someone can't be reached by phone, and what to do about it — on their
+   row in the CRM and on their card. Bad data: close them, or put in a new
+   number (a closed one comes back). Blocked: email or LinkedIn only. */
+function CantReachPanel({ contact: c, reach: r, onResolve, style }) {
+  const [adding, setAdding] = useState(false);
+  const [num, setNum] = useState("");
+  if (!r || !c) return null;
+  const bad = r.kind === "bad";
+  const closed = c.status === "closed";
+  const col = bad ? C.red : C.amber;
+  const stop = (e) => e.stopPropagation();
+  const o = callOutcome(r.outcome);
+  const when = isIsoDay(r.date) ? pcDay(r.date) : r.date;
+  const email = String(c.email || "").includes("@") ? String(c.email).trim() : "";
+  const li = String(c.linkedin || "").trim();
+  const okNum = dialableDigits(num) >= 7 && !samePhone(num, r.dialed);
+  const chip = { fontFamily: sans, fontSize: 11.5, fontWeight: 700, padding: "5px 10px", borderRadius: 8, cursor: "pointer", background: "transparent", textDecoration: "none", whiteSpace: "nowrap" };
+  return (
+    <div data-cant-reach={r.kind} onClick={stop} onTouchStart={stop} onTouchEnd={stop} style={{ marginTop: 8, border: `1px solid ${col}66`, background: `${col}12`, borderRadius: 10, padding: "8px 10px", cursor: "default", ...style }}>
+      <div style={{ fontSize: 12, fontWeight: 800, color: col }}>
+        {r.icon} {r.label}
+        {closed ? <span style={{ fontWeight: 600, color: C.muted }}> · closed</span> : null}
+      </div>
+      <div data-cant-why style={{ fontSize: 11.5, color: C.muted, lineHeight: 1.5, marginTop: 2, overflowWrap: "anywhere" }}>
+        {/* the outcome's label only when it says what this was ("Blocked by
+            reception" on a note that says the company phone doesn't) */}
+        {[o && !o.retired && o.reach === r.kind ? o.label : "", when, r.dialed ? `${bad ? "the number that failed:" : "on"} ${r.dialed}` : "", r.said ? `“${clip(r.said, 90)}”` : ""].filter(Boolean).join(" · ")}
+      </div>
+      <div data-cant-advice style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
+        →{" "}
+        {bad ? (closed ? "Research a new number to bring them back" : "Close them, or research a new number") : closed ? "Closed — reopen them to email or LinkedIn them" : "Email or LinkedIn only — calls are off"}
+      </div>
+      {onResolve && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 7 }}>
+          {bad && !adding && (
+            <button type="button" data-cant-new onClick={() => setAdding(true)} style={{ ...chip, border: `1px solid ${C.blue}`, color: C.blue }}>
+              🔎 {closed ? "Add a new number & reopen" : "Add a new number"}
+            </button>
+          )}
+          {bad && !closed && !adding && (
+            <button type="button" data-cant-close onClick={() => onResolve("close")} style={{ ...chip, border: `1px solid ${C.red}`, color: C.red }}>
+              ✕ Close
+            </button>
+          )}
+          {adding && (
+            <>
+              <input
+                data-cant-input
+                autoFocus
+                value={num}
+                onChange={(e) => setNum(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && okNum) onResolve("number", num);
+                  if (e.key === "Escape") setAdding(false);
+                }}
+                placeholder="The new number, e.g. +61 4…"
+                aria-label="New phone number"
+                style={{ ...inputStyle, flex: "1 1 160px", minWidth: 0, fontSize: 13, padding: "6px 9px", margin: 0 }}
+              />
+              <button type="button" data-cant-save disabled={!okNum} onClick={() => okNum && onResolve("number", num)} style={{ ...chip, border: `1px solid ${okNum ? C.green : C.panelEdge}`, color: okNum ? C.green : C.muted, cursor: okNum ? "pointer" : "default" }}>
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdding(false);
+                  setNum("");
+                }}
+                style={{ ...chip, border: `1px solid ${C.panelEdge}`, color: C.muted }}
+              >
+                Cancel
+              </button>
+              {num && samePhone(num, r.dialed) && <div style={{ flexBasis: "100%", fontSize: 11, color: C.amber }}>That&apos;s the number that failed.</div>}
+            </>
+          )}
+          {!bad && !closed && email && (
+            <a data-cant-email href={`mailto:${email}`} onClick={stop} style={{ ...chip, border: `1px solid ${C.blue}`, color: C.blue }}>
+              ✉ Email
+            </a>
+          )}
+          {!bad && !closed && li && (
+            <a data-cant-linkedin href={li.startsWith("http") ? li : `https://${li}`} target="_blank" rel="noreferrer" onClick={stop} style={{ ...chip, border: `1px solid ${C.blue}`, color: C.blue }}>
+              in LinkedIn
+            </a>
+          )}
+          {!bad && !closed && !email && !li && <span style={{ fontSize: 11, color: C.amber }}>No email or LinkedIn on file — add one to the contact</span>}
+        </div>
+      )}
+    </div>
+  );
 }
 const RUN_LABELS = { sm: ["☎ +run", "✓ in run"], touch: ["☎ Add to run", "✓ In run"], md: ["☎ Add to call run", "✓ In the call run"], lg: ["☎ Add to call run", "✓ In the call run"] };
 /* One person in or out of the run from wherever they're listed. Nothing
@@ -5783,6 +6123,15 @@ function RunToggle({ contact, account, inRun, onToggle, size = "sm", style }) {
   const block = runBlock(c, account);
   const stop = (e) => e.stopPropagation();
   if (!inRun && block) {
+    /* can't be reached by phone: says so, where the add would be */
+    if (block === "blocked" || block === "baddata") {
+      const r = cantReachOf(c);
+      return (
+        <span data-run-cant={r?.kind || ""} title={r ? `${r.label} — ${r.advice}` : ""} style={{ fontFamily: mono, fontSize: size === "sm" ? 9 : 10, fontWeight: 700, color: block === "baddata" ? C.red : C.amber, whiteSpace: "nowrap", flexShrink: 0, ...style }}>
+          {block === "baddata" ? "⚠ Bad number" : "📵 Email/LinkedIn only"}
+        </span>
+      );
+    }
     if (block !== "dnc") return null;
     /* just a label: a tap on it opens the row like the rest of it, which is
        where the tag comes off */
@@ -7568,6 +7917,24 @@ export default function FlightDeck() {
       `🌱 ${nurtureTrack(trackKey)?.label || "Nurture"} set`
     );
 
+  /* can't be reached by phone: close a bad number's lead, or put in the new
+     number you found (which reopens a closed one — they're worth a call) */
+  const resolveCantReach = (accountId, contactId, what, value = "") => {
+    const c0 = ((state.accounts || []).find((a) => a.id === accountId)?.contacts || []).find((c) => c.id === contactId);
+    if (!c0) return;
+    const name = c0.name || "They";
+    const num = String(value || "").trim();
+    if (what === "number" && dialableDigits(num) < 7) return flash("That doesn't look like a phone number");
+    mutate(
+      (st) => {
+        const oldContacts = (st.accounts || []).find((a) => a.id === accountId)?.contacts || [];
+        const fix = (c) => (what === "close" ? { ...c, status: "closed" } : { ...c, phone: num, ...(c.status === "closed" ? { status: c.contacted ? "outreach" : "" } : {}) });
+        const next = { ...st, accounts: (st.accounts || []).map((a) => (a.id !== accountId ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === contactId ? fix(c) : c)) })) };
+        return reconcileAccountApplications(next, accountId, oldContacts);
+      },
+      what === "close" ? `✕ ${name} closed — bad number` : `☎ New number for ${name}${c0.status === "closed" ? " — reopened," : ""} back in the call queue`
+    );
+  };
   /* 📄 Proposal sent / 🏆 Won from the contact card — the tags the sales
      process counts, and the contact's pipeline row picks them up */
   const markDeal = (accountId, contactId, tag) => {
@@ -13041,6 +13408,19 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
     const tagCounts = new Map();
     allContacts.forEach((c) => new Set(tagsOf(c).map(tagKey)).forEach((k) => k && tagCounts.set(k, (tagCounts.get(k) || 0) + 1)));
     const allTags = [...tagCounts.keys()].sort((a, b) => tagCounts.get(b) - tagCounts.get(a) || a.localeCompare(b));
+    /* what kind of number each person has — read with their company, whose
+       zone says which country a number without its code is in */
+    const phoneKinds = new Map();
+    accounts.forEach((a) => (a.contacts || []).forEach((c) => phoneKinds.set(c.id, phoneKindOf(c, a))));
+    /* who can't be reached by phone, and why — the closed too: a bad number
+       closed before is still one to research */
+    const reachOf = new Map();
+    accounts.forEach((a) =>
+      (a.contacts || []).forEach((c) => {
+        const r = cantReachOf(c);
+        if (r) reachOf.set(c.id, r);
+      })
+    );
     const personFilters = {
       ...Object.fromEntries(LEAD_TEMPS.map((t) => [`temp:${t.key}`, (c) => c.temperature === t.key])),
       qualified: (c) => !!c.qualifiedAt && c.status !== "closed",
@@ -13048,7 +13428,24 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       ...Object.fromEntries(SENT_KINDS.map((k) => [`sent:${k.key}`, (c) => hasSent(c, k.key)])),
       sentAny: (c) => sentKindsOf(c).length > 0,
       ...Object.fromEntries(allTags.map((tg) => [`tag:${tg}`, (c) => tagsOf(c).some((t) => tagKey(t) === tg)])),
+      /* like Callable, the closed are left out: these are leads to ring */
+      ...Object.fromEntries(PHONE_KINDS.map((k) => [`phone:${k.key}`, (c) => phoneKinds.get(c.id) === k.key && c.status !== "closed"])),
+      ...Object.fromEntries(CANT_REACH.map((k) => [`reach:${k.key}`, (c) => reachOf.get(c.id)?.kind === k.key])),
     };
+    /* mobile, office, unknown, none — next to the other phone filters */
+    accFilterGroups.splice(
+      2,
+      0,
+      {
+        group: "Their number",
+        items: PHONE_KINDS.map((k) => ({ key: `phone:${k.key}`, label: `${k.icon} ${k.label} (${allContacts.filter(personFilters[`phone:${k.key}`]).length})` })),
+      },
+      /* bad data, and the three blocks — what to do with each on their row */
+      {
+        group: "Can't reach",
+        items: CANT_REACH.map((k) => ({ key: `reach:${k.key}`, label: `${k.icon} ${k.label} (${allContacts.filter(personFilters[`reach:${k.key}`]).length})` })),
+      }
+    );
     accFilterGroups.push(
       {
         group: "Tagged",
@@ -13068,7 +13465,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       }
     );
     const accFilters = accFilterGroups.flatMap((g) => g.items);
-    const v = { allContacts, accFilterGroups, tagCounts, allTags, personFilters, accFilters };
+    const v = { allContacts, accFilterGroups, tagCounts, allTags, personFilters, accFilters, phoneKinds, reachOf };
     accFilterMemo.current = { src: state.accounts, day, v };
     return v;
   };
@@ -13078,7 +13475,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
        they answer — what am I looking at, what needs doing, where does the
        relationship stand — so the one you want is findable rather than
        remembered by position. */
-    const { allContacts, accFilterGroups, tagCounts, allTags, personFilters, accFilters } = accountFilterData();
+    const { allContacts, accFilterGroups, tagCounts, allTags, personFilters, accFilters, phoneKinds, reachOf } = accountFilterData();
     /* the list picker narrows whatever filter is on — "hot leads in my SaaS list" */
     const activeList = (state.accountLists || []).find((l) => l.id === accList) || null;
     /* who's in the call run, for the ☎ button on each contact */
@@ -13563,6 +13960,16 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                   ? "No contacts outreached yet."
                   : accFilter === "notContacted"
                   ? "Everyone on your accounts has been contacted. Add contacts to an account to build the queue back up."
+                  : accFilter === "phone:none"
+                  ? "Everyone open has a number."
+                  : accFilter.startsWith("phone:")
+                  ? `No one open has ${{ mobile: "a mobile", office: "an office number", unknown: "a number of unknown type" }[accFilter.slice(6)] || "that kind of number"}.`
+                  : accFilter === "reach:bad"
+                  ? "No bad numbers — nothing to close or research."
+                  : accFilter.startsWith("reach:")
+                  ? `No one ${cantReachMeta(accFilter.slice(6))?.short || "blocked"}.`
+                  : personFilters[accFilter]
+                  ? "No one matches this filter."
                   : "No contacts due for follow-up."}
               </div>
             )}
@@ -13576,6 +13983,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                 return (
                   <div
                     key={c.id}
+                    data-person-row={c.id}
                     onClick={() => acc && setModal({ kind: "account", entry: acc })}
                     style={{ background: C.panel, border: `1px solid ${due ? C.red : C.panelEdge}`, borderRadius: 12, padding: "12px 14px", cursor: "pointer" }}
                   >
@@ -13592,9 +14000,12 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                       )}
                     </div>
                     <div style={{ fontSize: 12, color: C.muted, marginTop: 2 }}>
-                      {[c.position, c.email, c.phone].filter(Boolean).join(" · ") || "—"}
+                      {/* the number with what kind it is */}
+                      {[c.position, c.email, hasPhone(c) ? `${phoneKindMeta(phoneKinds.get(c.id)).icon} ${c.phone}` : c.phone].filter(Boolean).join(" · ") || "—"}
                     </div>
                     <ContactBadges contact={c} style={{ marginTop: 5 }} />
+                    {/* can't be reached by phone: why, and what to do */}
+                    <CantReachPanel contact={c} reach={reachOf.get(c.id)} onResolve={(what, value) => acc && resolveCantReach(acc.id, c.id, what, value)} />
                     <div style={{ display: "flex", gap: 10, marginTop: 6, flexWrap: "wrap", alignItems: "center" }}>
                       {c.outreachKind && (
                         <span style={{ fontFamily: mono, fontSize: 10, color: outreachKindColor(c.outreachKind), textTransform: "uppercase" }}>{c.outreachKind}</span>
@@ -14935,11 +15346,18 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
      each row one tap from the phone and one tap from logging the result. */
   /* toggling keeps pick order: appending puts a new pick at the end of the
      run, which is what "call these next, in this order" means */
-  const toggleCallSession = (contactId) =>
+  const toggleCallSession = (contactId) => {
+    /* someone who can't be reached by phone doesn't go in (taking them out still works) */
+    if (!(state.callSession || []).includes(contactId)) {
+      const r = locateRecord(state, contactId);
+      const why = r?.kind === "contact" ? runBlock(r.c, r.acc) : "";
+      if (why === "blocked" || why === "baddata") return flash(cantReachRefusal(r.c));
+    }
     mutate((st) => {
       const cur = st.callSession || [];
       return withCallRun(st, cur.includes(contactId) ? cur.filter((x) => x !== contactId) : [...cur, contactId]);
     });
+  };
   const clearCallSession = () => mutate((st) => withCallRun(st, []), "Run cleared");
   /* ---- start / pause / stop ---- */
   const [confirmStopRun, setConfirmStopRun] = useState(false);
@@ -14972,16 +15390,16 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     mutate(
       (st) =>
         st.callRunSession?.status === "paused"
-          ? { ...st, callRunSession: { ...st.callRunSession, status: "running", pausedMs: (st.callRunSession.pausedMs || 0) + (Date.now() - new Date(st.callRunSession.pausedAt).getTime()), pausedAt: null } }
+          ? { ...st, callRunSession: { ...st.callRunSession, status: "running", pausedMs: (st.callRunSession.pausedMs || 0) + (Date.now() - new Date(st.callRunSession.pausedAt).getTime()), pausedAt: null, breakUntil: null } }
           : st,
-      "▶ Resumed"
+      state.callRunSession?.breakUntil ? `▶ Session ${(state.callRunSession.breaks || 0) + 1} — go` : "▶ Resumed"
     );
   /* ends the session and files its summary — then shows it */
   const stopCallRun = () => {
     const sess = state.callRunSession;
     if (!sess) return;
     const endedAt = new Date().toISOString();
-    const closed = { ...sess, endedAt, ...(sess.status === "paused" && sess.pausedAt ? { pausedMs: (sess.pausedMs || 0) + (Date.now() - new Date(sess.pausedAt).getTime()), pausedAt: null } : {}), status: "ended" };
+    const closed = { ...sess, endedAt, ...(sess.status === "paused" && sess.pausedAt ? { pausedMs: (sess.pausedMs || 0) + (Date.now() - new Date(sess.pausedAt).getTime()), pausedAt: null } : {}), status: "ended", breakUntil: undefined };
     const run = { ...closed, summary: summarizeCallRun(state, closed, endedAt) };
     setConfirmStopRun(false);
     /* nothing logged: not a run worth keeping. It ends without being saved —
@@ -15019,7 +15437,18 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       return;
     }
     const why = runBlock(r.c, r.acc);
-    if (why) return flash(why === "dnc" ? `${name} is tagged DNC — not added to the call run` : why === "closed" ? `${name} is closed — not added to the call run` : why === "nonumber" ? `No number to dial for ${name}` : "That contact isn't in Accounts any more");
+    if (why)
+      return flash(
+        why === "dnc"
+          ? `${name} is tagged DNC — not added to the call run`
+          : why === "closed"
+          ? `${name} is closed — not added to the call run`
+          : why === "nonumber"
+          ? `No number to dial for ${name}`
+          : why === "blocked" || why === "baddata"
+          ? cantReachRefusal(r.c)
+          : "That contact isn't in Accounts any more"
+      );
     const n = runOrder(state).length + 1;
     mutate((st) => {
       const cur = st.callSession || [];
@@ -15127,6 +15556,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       .map((r) => {
         const cad = cadenceNext(r.contact);
         const cadCall = !!(cad && cad.ch === "call" && cad.due <= today());
+        /* blocked last time (email or LinkedIn only) or a number that doesn't
+           work: listed, but not something to dial */
+        const reach = cantReachOf(r.contact);
         return {
           ...r,
           ...callStanding(r.contact),
@@ -15137,7 +15569,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           lastCall: lastCall(r.contact),
           due: isContactDue(r.contact) || isCallDue(r.contact) || cadCall,
           dueDate: cadCall ? cad.due : followUpOf(r.contact),
-          dialable: hasPhone(r.contact),
+          dialable: hasPhone(r.contact) && !reach,
+          reach,
+          phoneKind: phoneKindOf(r.contact, r.account),
           pick: session.indexOf(r.contact.id),
         };
       })
@@ -15162,6 +15596,36 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           (a.company || "").localeCompare(b.company || "")
       );
   }, [state.accounts, state.callSession]);
+  /* ---- ⏱ sessions: when this session's calls are done, the break ---- */
+  const runSplit = runSplitOf(state);
+  const runMade = useMemo(() => (runSession && runSession.status !== "ended" ? summarizeCallRun(state, runSession).counts.calls : 0), [state.accounts, state.applications, runSession]);
+  const runToCall = useMemo(() => callQueue.filter((r) => r.pick !== -1 && r.dialable && !(runSession && calledInRun(r.contact, runSession))).length, [callQueue, runSession]);
+  const runPlan = runSessionPlan(runSplit, { planned: runSession?.plannedCount || 0, made: runMade, left: runToCall, breaks: runSession?.breaks || 0 });
+  useEffect(() => {
+    if (!loaded || runSession?.status !== "running" || !runPlan.breakDue) return;
+    const min = runSplit.breakMin;
+    mutate((st) => startRunBreak(st, runSplitOf(st).breakMin), `☕ Session ${runPlan.current} of ${runPlan.count} done — take ${min} ${min === 1 ? "minute" : "minutes"}`);
+  }, [loaded, runSession, runPlan.breakDue]);
+  /* the break's over: said wherever you are in the app (and a buzz, on a phone) */
+  useEffect(() => {
+    const until = Date.parse(runSession?.breakUntil || "");
+    if (!until || runSession?.status !== "paused") return undefined;
+    const ms = until - Date.now();
+    if (ms <= 0) return undefined;
+    const next = (runSession.breaks || 0) + 1;
+    const t = setTimeout(() => {
+      flash(`☕ Break's over — ▶ start session ${next} when you're ready`);
+      try {
+        navigator.vibrate?.([200, 100, 200]);
+      } catch {
+        /* no vibration here */
+      }
+    }, ms);
+    return () => clearTimeout(t);
+  }, [runSession?.breakUntil, runSession?.status]);
+  const setRunSplit = (patch) => mutate((st) => ({ ...st, settings: { ...(st.settings || {}), runSessions: { ...runSplitOf(st), ...patch } } }));
+  const extendBreak = (min = 1) =>
+    mutate((st) => (st.callRunSession?.breakUntil ? { ...st, callRunSession: { ...st.callRunSession, breakUntil: new Date(Math.max(Date.now(), Date.parse(st.callRunSession.breakUntil) || 0) + min * 60000).toISOString() } } : st), `☕ +${min} min`);
   /* The filter menu shows a count beside every option. Worked out once per
      queue change (and once a minute, since the local-time options move with
      the clock) — on every render it was ~30 passes over the whole queue. */
@@ -15594,7 +16058,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
        nothing else, until it's stopped */
     const mem = focusMem.current;
     const runLive = runFocus(runSession).phase === "focus";
-    const next5 = runLive ? focusFive(run, runSession) : [];
+    /* in sessions: the five are this session's (the break comes first) */
+    const next5 = runLive ? focusFive(run, runSession).slice(0, runPlan.count > 1 && !runPlan.last && runPlan.leftInSession > 0 ? runPlan.leftInSession : FOCUS_N) : [];
     /* called everyone in the run (Log takes each one out of it): the focus
        steps aside so you can add more from the queue. Adding them doesn't
        bring it back and hide the queue you're adding from — "🎯 Focus on the
@@ -15912,7 +16377,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             onClick={() => r.dialable && toggleCsvPick(r.contact.id)}
             disabled={!r.dialable}
             aria-label={csvPick.has(r.contact.id) ? "Remove from CSV" : "Add to CSV"}
-            title={r.dialable ? (csvPick.has(r.contact.id) ? "In the CSV — tap to remove" : "Add to the CSV") : "No usable number, so it can't be exported"}
+            title={r.dialable ? (csvPick.has(r.contact.id) ? "In the CSV — tap to remove" : "Add to the CSV") : r.reach ? `${r.reach.label} — not exported` : "No usable number, so it can't be exported"}
             style={{
               width: 26,
               height: 26,
@@ -15949,7 +16414,16 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           <ContactBadges contact={r.contact} compact />
           <div style={{ fontFamily: mono, fontSize: 10, color: r.calls === 0 ? C.amber : C.muted, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {r.dialable ? (
-              r.contact.phone
+              <>
+                <span data-phone-kind={r.phoneKind} title={phoneKindMeta(r.phoneKind).label}>
+                  {phoneKindMeta(r.phoneKind).icon}
+                </span>{" "}
+                {r.contact.phone}
+              </>
+            ) : r.reach ? (
+              <span data-call-reach={r.reach.kind} style={{ color: r.reach.kind === "bad" ? C.red : C.amber }}>
+                {r.contact.phone} · {r.reach.icon} {r.reach.label} — {r.reach.advice}
+              </span>
             ) : (
               <span style={{ color: C.amber }}>{phoneNotFound(r.contact) ? "number not found" : "no usable number"}</span>
             )}
@@ -16045,7 +16519,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
               fontSize: 16,
               cursor: r.dialable ? "pointer" : "not-allowed",
             }}
-            title={r.dialable ? `Call ${r.contact.phone}` : "No usable number — add one on the contact"}
+            title={r.dialable ? `Call ${r.contact.phone}` : r.reach ? `${r.reach.label} — ${r.reach.advice}` : "No usable number — add one on the contact"}
           >
             ☎
           </a>
@@ -16152,8 +16626,17 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                     (() => {
                       const so = summarizeCallRun(state, runSession);
                       return (
-                        <div style={{ fontSize: 11, color: runSession.status === "paused" ? C.amber : C.green, lineHeight: 1.45, marginTop: 1, fontWeight: 700 }}>
-                          {runSession.status === "paused" ? "⏸ Paused" : "● Live"} · {fmtDuration(sessionActiveMs(runSession, clockNow.getTime()))} · {so.counts.calls} logged · {so.counts.connected} connected
+                        <div data-run-status={runSession.breakUntil ? "break" : runSession.status} style={{ fontSize: 11, color: runSession.status === "paused" ? C.amber : C.green, lineHeight: 1.45, marginTop: 1, fontWeight: 700 }}>
+                          {runSession.breakUntil ? (
+                            <>
+                              ☕ Break · <BreakCountdown until={runSession.breakUntil} />
+                            </>
+                          ) : runSession.status === "paused" ? (
+                            "⏸ Paused"
+                          ) : (
+                            "● Live"
+                          )}{" "}
+                          · {fmtDuration(sessionActiveMs(runSession, clockNow.getTime()))} · {so.counts.calls} logged · {so.counts.connected} connected
                           {so.counts.booked ? ` · ${so.counts.booked} booked` : ""}
                         </div>
                       );
@@ -16182,6 +16665,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                       </button>
                     </div>
                   )}
+                  <RunSessionsControl split={runSplit} plan={runPlan} session={runSession} onChange={setRunSplit} isDesktop={isDesktop} />
                   {runSession?.status === "running" && holdsDue(state, clockNow.getTime()).some((d) => d.replace) && (
                     <div data-hold-waiting style={{ fontSize: 11, color: C.blue, lineHeight: 1.45, marginTop: 2, fontWeight: 700 }}>
                       ⏳ A held set is due — it replaces this run when you pause or stop
@@ -16197,7 +16681,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                     : runSession.status === "running"
                     ? { kind: "pause", label: "⏸ Pause", on: pauseCallRun, filled: false }
                     : runSession.status === "paused"
-                    ? { kind: "resume", label: "▶ Resume", on: resumeCallRun, filled: true }
+                    ? { kind: "resume", label: runSession.breakUntil ? `▶ Start session ${runPlan.current}` : "▶ Resume", on: resumeCallRun, filled: true }
                     : null;
                   const big = isDesktop ? { padding: "11px 24px", fontSize: 15, minWidth: 168 } : { padding: "13px 16px", fontSize: 16, flex: "1 1 auto" };
                   const playBtn = play && (
@@ -16222,6 +16706,18 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                       }}
                     >
                       {play.label}
+                    </button>
+                  );
+                  /* on a break: a minute more */
+                  const moreBtn = runSession?.breakUntil && (
+                    <button
+                      type="button"
+                      data-run-break-extend
+                      onClick={() => extendBreak(1)}
+                      title="A minute more of break"
+                      style={{ padding: isDesktop ? "10px 12px" : "13px 12px", fontSize: isDesktop ? 13 : 14, fontFamily: sans, fontWeight: 700, lineHeight: 1.1, borderRadius: 12, border: `1px solid ${C.amber}`, background: "transparent", color: C.amber, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }}
+                    >
+                      +1 min
                     </button>
                   );
                   const stopBtn = runSession && (
@@ -16260,6 +16756,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                   return isDesktop ? (
                     <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center" }}>
                       {playBtn}
+                      {moreBtn}
                       {stopBtn}
                       {tools}
                     </div>
@@ -16268,6 +16765,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                       {(playBtn || stopBtn) && (
                         <div data-run-play-row style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
                           {playBtn}
+                          {moreBtn}
                           {stopBtn}
                         </div>
                       )}
@@ -16327,7 +16825,21 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
               <div style={{ flex: 1, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "10px 12px" }}>
                 <div style={{ fontSize: 9, letterSpacing: "0.16em", color: C.muted }}>DIALABLE</div>
                 <div style={{ fontFamily: mono, fontSize: 20, fontWeight: 700, color: C.ink }}>{callQueue.length - unreachable}</div>
-                {unreachable > 0 && <div style={{ fontFamily: mono, fontSize: 9, color: C.amber }}>+{unreachable} need a number</div>}
+                {(() => {
+                  /* the ones not to dial: no usable number, or can't be reached by phone */
+                  const cant = callQueue.filter((r) => r.reach).length;
+                  const need = unreachable - cant;
+                  return (
+                    <>
+                      {need > 0 && <div style={{ fontFamily: mono, fontSize: 9, color: C.amber }}>+{need} need a number</div>}
+                      {cant > 0 && (
+                        <div data-queue-cant={cant} style={{ fontFamily: mono, fontSize: 9, color: C.amber }}>
+                          +{cant} can&apos;t be reached by phone
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
               <div style={{ flex: 1, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "10px 12px" }}>
                 <div style={{ fontSize: 9, letterSpacing: "0.16em", color: C.muted }}>NEVER CALLED</div>
@@ -16376,7 +16888,36 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
               ))}
             {/* its own layer, so the five's glow sits behind every card */}
             <div data-run-list style={{ isolation: "isolate" }}>
-              {run.map((r, i) => (!focusing || reordering || csvMode || glowIds.has(r.contact.id) ? callRow(r, i, reordering || csvMode ? "" : fxOf(r)) : null))}
+              {(() => {
+                /* ⏱ in sessions: a line where each break falls, counted on
+                   the ones still to call */
+                const breaksAt = new Map();
+                if (runPlan.count > 1) {
+                  const todo = [];
+                  run.forEach((r, i) => r.dialable !== false && !(runSession && calledInRun(r.contact, runSession)) && todo.push(i));
+                  let at = runPlan.leftInSession;
+                  for (let n = runPlan.current + 1; n <= runPlan.count && at < todo.length; n++) {
+                    breaksAt.set(todo[at], n);
+                    at += runPlan.sizes[n - 1] || runPlan.size;
+                  }
+                }
+                return run.map((r, i) => {
+                  if (focusing && !reordering && !csvMode && !glowIds.has(r.contact.id)) return null;
+                  const row = callRow(r, i, reordering || csvMode ? "" : fxOf(r));
+                  const n = breaksAt.get(i);
+                  if (!n) return row;
+                  return (
+                    <Fragment key={`sb-${r.contact.id}`}>
+                      <div data-run-session-break={n} style={{ display: "flex", alignItems: "center", gap: 8, margin: "10px 2px", fontSize: 11, fontWeight: 700, color: C.amber, whiteSpace: "nowrap" }}>
+                        <span style={{ flex: 1, height: 1, background: "rgba(245,185,66,0.35)" }} />
+                        ☕ {runSplit.breakMin}-min break · session {n} of {runPlan.count}
+                        <span style={{ flex: 1, height: 1, background: "rgba(245,185,66,0.35)" }} />
+                      </div>
+                      {row}
+                    </Fragment>
+                  );
+                });
+              })()}
             </div>
 
             <div>
@@ -17131,6 +17672,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             setContactCard(null);
           }}
           onMark={markDeal}
+          onCantReach={resolveCantReach}
           onGamePlan={(id) => {
             /* written in the assistant, on its own card, from everything on their record */
             if (agentControl.current?.busy) return flash("The assistant is still on something — stop it or let it finish, then ask again");
@@ -17786,6 +18328,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
           company={f.company}
           onClose={() => setCallContact(null)}
           closes={callContact.app ? APP_CALL_CLOSES : CALL_CLOSES}
+          forApp={!!callContact.app}
           onSave={(payload) => {
             if (callContact.app) {
               /* an application: the lead IS the form. Only "not interested"
@@ -19838,7 +20381,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                       const inRun = (callSession || []).includes(c.id);
                       const draftOk = hasPhone(c) && c.status !== "closed";
                       const block = saved ? runBlock(saved, entry) : "new";
-                      if (saved && (inRun || (draftOk && (block === "" || block === "dnc"))))
+                      if (saved && (inRun || (draftOk && ["", "dnc", "blocked", "baddata"].includes(block))))
                         return (
                           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
                             <RunToggle contact={saved} account={entry} inRun={inRun} onToggle={onRunToggle} size="md" />
@@ -21286,7 +21829,7 @@ function CallLogsModal({ contact, company, calls, onClose }) {
     </div>
   );
 }
-function ColdCallModal({ contact, company, account = null, onClose, onSave, closes = CALL_CLOSES }) {
+function ColdCallModal({ contact, company, account = null, onClose, onSave, closes = CALL_CLOSES, forApp = false }) {
   const [outcome, setOutcome] = useState("");
   /* "they called me back": a missed call of yours is what it usually answers */
   const missed = missedCallToReturn(contact);
@@ -21307,8 +21850,14 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
   const [connectedPick, setConnectedPick] = useState(null);
   const picked = callOutcome(outcome);
   const connected = !picked ? false : inbound ? true : picked.fixed || connectedPick === null ? picked.connects : connectedPick;
-  /* when they rang you, "no answer" and the like don't apply */
-  const outcomesShown = inbound ? CALL_OUTCOMES.filter((o) => o.connects) : CALL_OUTCOMES;
+  /* when they rang you, "no answer" and the like don't apply; the old
+     catch-all "Can't be reached" isn't offered — the log asks which */
+  const outcomesShown = inbound ? CALL_OUTCOMES.filter((o) => o.connects) : CALL_OUTCOMES.filter((o) => !o.retired);
+  /* can't reach them this way: bad data, or blocked — read as you type, so a
+     note that says an AI picked up says so here too */
+  const reach = picked && !connected && !inbound ? cantReachMeta(reachOfOutcome(outcome, notes)) : null;
+  /* bad data: research a new number (the lead stays open), or close it */
+  const [badChoice, setBadChoice] = useState("research");
   const fus = Array.isArray(contact.followUps) ? contact.followUps : [];
   /* only a PHONE follow-up can be ticked by a call. Ticking the next entry
      regardless of channel meant logging a call marked an email you hadn't
@@ -21593,7 +22142,51 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
             </div>
           </>
         )}
-        {picked && !closes.includes(picked.key) && (!connected || nextKind === "callback") && (
+        {/* bad data or blocked: no retry — what to do instead */}
+        {reach && (
+          <div data-log-reach={reach.key} style={{ background: reach.key === "bad" ? "rgba(248,113,113,0.07)" : "rgba(245,185,66,0.07)", border: `1px solid ${reach.key === "bad" ? C.red : C.amber}`, borderRadius: 10, padding: "9px 11px", marginBottom: 12 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 800, color: reach.key === "bad" ? C.red : C.amber }}>
+              {reach.icon} {reach.label}
+            </div>
+            {reach.key === "bad" && forApp ? (
+              /* an application carries on by email — a bad number doesn't end it */
+              <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
+                {contact.phone ? `${contact.phone} comes off the application (this call keeps it). ` : ""}The application carries on by email.
+              </div>
+            ) : reach.key === "bad" ? (
+              <>
+                <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, margin: "3px 0 8px" }}>
+                  {contact.phone ? `${contact.phone} comes off their record (this call keeps it). ` : ""}Research a new number, or close them?
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {[
+                    ["research", "🔎 Research a new number"],
+                    ["close", "✕ Close the lead"],
+                  ].map(([k, lab]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      data-bad-choice={k}
+                      aria-pressed={badChoice === k}
+                      onClick={() => setBadChoice(k)}
+                      style={{ flex: 1, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "8px 6px", borderRadius: 10, cursor: "pointer", border: `1px solid ${badChoice === k ? C.red : C.panelEdge}`, background: badChoice === k ? "rgba(248,113,113,0.12)" : "transparent", color: badChoice === k ? C.red : C.muted }}
+                    >
+                      {lab}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 6 }}>
+                  {badChoice === "close" ? "Closes the lead — it leaves the queue and due lists." : "They wait in CRM → Can't reach → Bad data until you add a new number, then they're back in the queue."}
+                </div>
+              </>
+            ) : (
+              <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
+                📵 Calls are off for them — email or LinkedIn only. They leave the call queue and runs; a cadence skips its calls and carries on with the emails and LinkedIn. A different number later (their mobile, say) makes them callable again.
+              </div>
+            )}
+          </div>
+        )}
+        {picked && !reach && !closes.includes(picked.key) && (!connected || nextKind === "callback") && (
           <>
             <Label>{connected ? "Call back in…" : cad ? "Try again in… (your cadence decides if you don't)" : "Try again in…"}</Label>
             <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginBottom: 4 }}>
@@ -21769,6 +22362,7 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
                 wantsEmail: connected && wantsEmail,
                 inbound,
                 nextStep: connected && nextKind ? { kind: nextKind, ...(nextKind === "email" ? { days: emailDays } : {}), ...(nextKind === "meeting" ? { date: meetingDate } : {}) } : null,
+                closeLead: !forApp && reach?.key === "bad" && badChoice === "close",
               })
             }
             style={{ flex: 2 }}
@@ -22299,7 +22893,7 @@ const CALL_CRITERIA_DOC = `{"type":"add_to_run_where","criteria":{ ...any of the
   temperature: ["hot","warm","cold","none"]
   attemptsMin / attemptsMax: numbers (logged calls, connected or not; 0 = never called)
   connected: true (ever reached on the phone) | false (called but never reached)
-  lastOutcome: ["spoke","voicemail","callback","noanswer","gatekeeper","qualified","notinterested"]   (how the most recent call ended)
+  lastOutcome: ["spoke","voicemail","callback","noanswer","qualified","notinterested"]   (how the most recent call ended — the blocked and bad numbers are never in a call run)
   lastStage: ["nostart","opener","pitch","objection","interest","booked"]   (where the most recent CONNECTED call stopped; "pitch" = got to the pitch then it ended)
   callDue: true (a call follow-up is due today or overdue)
   notCalledForDays: N (last call at least N days ago, or never called)
@@ -22314,8 +22908,9 @@ const CALL_CRITERIA_DOC = `{"type":"add_to_run_where","criteria":{ ...any of the
   industry: "text"  (account industry contains this)
   search: "text"  (name, position or company contains this)
   phonePrefix: "+1"  (number starts with this code)   text: "words" (also searches email, notes, tags)
+  phoneType: ["mobile","office","unknown"]  (what kind of number — the PHONE NUMBERS line and the phone column say who has which)
   callWindow: "callable"|"business"|"after"|"closed"  (their local time right now)
-  order: "queue" (default: due, never-called, hottest, longest since last call) | "hottest" | "fewest_attempts" | "most_attempts" | "longest_since_call"
+  order: "queue" (default: due, never-called, hottest, longest since last call) | "hottest" | "fewest_attempts" | "most_attempts" | "longest_since_call" | "mobile_first" (mobiles, then office lines, then unknown)
   limit: N  (cap how many are added)
   plus any find criteria (liStatus, touched / notTouched, dueFollowUp…) — reusing a find's criteria adds exactly the people it showed who can be called (a number, not closed, not DNC)`;
 const TEMP_RANK = { hot: 0, warm: 1, cold: 2 };
@@ -22339,8 +22934,11 @@ function callFacts(acc, c) {
     lastCall,
     touches: tps.length,
     written: tps.filter((t) => !isCallTouch(t)).length,
+    phoneType: phoneKindOf(c, acc),
+    cantReach: cantReachOf(c)?.kind || "",
   };
 }
+const PHONE_KIND_RANK = { mobile: 0, office: 1, unknown: 2, none: 3 };
 function matchCallCriteria(st, crit = {}, { anyone = false } = {}) {
   const k = crit || {};
   const temps = arr(k.temperature);
@@ -22349,6 +22947,7 @@ function matchCallCriteria(st, crit = {}, { anyone = false } = {}) {
   const sent = arr(k.sent);
   const tags = arr(k.tags).map(normTag);
   const statuses = arr(k.status);
+  const ptypes = arr(k.phoneType).map(phoneKindKey).filter(Boolean);
   const lists = arr(k.lists)
     .map((ref) => findList(st, ref))
     .filter(Boolean)
@@ -22359,8 +22958,11 @@ function matchCallCriteria(st, crit = {}, { anyone = false } = {}) {
   const inRun = new Set(st.callSession || []);
   const between = (v, lo, hi) => (num(lo) == null || v >= num(lo)) && (num(hi) == null || v <= num(hi));
   let rows = (st.accounts || [])
-    .flatMap((acc) => (acc.contacts || []).filter((c) => !c.archivedAt && !c.tombstoned && (anyone || (hasPhone(c) && c.status !== "closed" && !inRun.has(c.id)))).map((c) => callFacts(acc, c)))
+    /* not someone who can't be reached by phone (blocked: email or LinkedIn
+       only; or a number that doesn't work) */
+    .flatMap((acc) => (acc.contacts || []).filter((c) => !c.archivedAt && !c.tombstoned && (anyone || (hasPhone(c) && c.status !== "closed" && !inRun.has(c.id) && !cantReachOf(c)))).map((c) => callFacts(acc, c)))
     .filter((r) => !k.phonePrefix || phoneMatches(r.c.phone, String(k.phonePrefix).startsWith("+") ? k.phonePrefix : `+${k.phonePrefix}`))
+    .filter((r) => !ptypes.length || ptypes.includes(r.phoneType))
     .filter((r) => !k.callWindow || windowMatches(callWindowOf(r.c, r.acc).window, String(k.callWindow)))
     .filter((r) => !k.text || [r.c.name, r.c.position, r.acc.company, r.c.email, r.c.notes, ...tagsOf(r.c)].filter(Boolean).join(" ").toLowerCase().includes(String(k.text).toLowerCase()))
     .filter((r) => !temps.length || temps.includes(r.temp))
@@ -22391,6 +22993,8 @@ function matchCallCriteria(st, crit = {}, { anyone = false } = {}) {
       ? b.attempts - a.attempts
       : order === "longest_since_call"
       ? b.daysSinceCall - a.daysSinceCall
+      : order === "mobile_first"
+      ? PHONE_KIND_RANK[a.phoneType] - PHONE_KIND_RANK[b.phoneType] || (b.callDue ? 1 : 0) - (a.callDue ? 1 : 0) || tempRank(a) - tempRank(b)
       : (b.callDue ? 1 : 0) - (a.callDue ? 1 : 0) || (a.attempts === 0 ? 0 : 1) - (b.attempts === 0 ? 0 : 1) || tempRank(a) - tempRank(b) || (a.lastCall || "").localeCompare(b.lastCall || "")
   );
   const lim = num(k.limit);
@@ -22402,7 +23006,7 @@ function matchCallCriteria(st, crit = {}, { anyone = false } = {}) {
    through the find. Reusing a find's criteria then adds exactly the people
    that find showed — before, the parts it didn't know were dropped, and
    "add them to the run" meant everyone callable. */
-const CALL_CRIT_KEYS = new Set(["temperature", "attemptsMin", "attemptsMax", "connected", "lastOutcome", "lastStage", "callDue", "notCalledForDays", "touchesMin", "touchesMax", "writtenTouchesMin", "writtenTouchesMax", "sent", "wantsEmail", "qualified", "status", "tags", "lists", "industry", "search", "phonePrefix", "text", "callWindow", "order", "limit"]);
+const CALL_CRIT_KEYS = new Set(["temperature", "attemptsMin", "attemptsMax", "connected", "lastOutcome", "lastStage", "callDue", "notCalledForDays", "touchesMin", "touchesMax", "writtenTouchesMin", "writtenTouchesMax", "sent", "wantsEmail", "qualified", "status", "tags", "lists", "industry", "search", "phonePrefix", "phoneType", "text", "callWindow", "order", "limit"]);
 const findOnlyKeys = (crit) => Object.keys(crit || {}).filter((x) => !CALL_CRIT_KEYS.has(x) && crit[x] !== undefined && crit[x] !== null && crit[x] !== "");
 function callRowsWhere(st, crit = {}) {
   const k = crit && typeof crit === "object" ? crit : {};
@@ -22550,7 +23154,7 @@ function runMovePlan(st, a) {
     const hits = run.filter((r) => ok.has(r.id));
     (lim != null && lim >= 0 ? hits.slice(0, Math.round(lim)) : hits).forEach((r) => put(r.id));
   }
-  const skip = { dnc: [], closed: [], nonumber: [], gone: [], lead: [], unknown: [] };
+  const skip = { dnc: [], closed: [], nonumber: [], blocked: [], baddata: [], gone: [], lead: [], unknown: [] };
   const group = [];
   want.forEach((id) => {
     const live = byId.get(id);
@@ -22598,6 +23202,8 @@ function runSkipWords(plan) {
     s.dnc.length ? `⛔ ${who(s.dnc)} left out — tagged DNC` : "",
     s.closed.length ? `${who(s.closed)} left out — closed` : "",
     s.nonumber.length ? `${who(s.nonumber)} left out — no number` : "",
+    s.blocked.length ? `📵 ${who(s.blocked)} left out — blocked on the phone, email or LinkedIn only` : "",
+    s.baddata.length ? `⚠ ${who(s.baddata)} left out — bad number` : "",
     s.gone.length ? `${who(s.gone)} left out — archived` : "",
     s.lead.length ? `${who(s.lead)} left out — a lead, not an account contact` : "",
     s.unknown.length ? `${s.unknown.length} not found` : "",
@@ -22632,10 +23238,12 @@ function runMoveTo(st, id, index) {
 }
 /* ways to sort the whole run; several in a row each break the ties of the
    one before ("callable now, then hottest") */
-const RUN_SORTS = ["due", "hottest", "fewest_attempts", "never_called", "longest_since_call", "company", "callable_now"];
+const RUN_SORTS = ["due", "hottest", "fewest_attempts", "never_called", "longest_since_call", "company", "callable_now", "mobile_first"];
+const RUN_SORT_ALIAS = { mobiles_first: "mobile_first", mobile: "mobile_first", mobiles: "mobile_first", phone_type: "mobile_first" };
 function runSortKeys(by) {
   return (Array.isArray(by) ? by : String(by ?? "").split(/\s*(?:,|;|>|\bthen\b)\s*/i))
     .map((x) => String(x).trim().toLowerCase().replace(/[\s-]+/g, "_"))
+    .map((x) => RUN_SORT_ALIAS[x] || x)
     .filter(Boolean);
 }
 function sortRunIds(run, keys) {
@@ -22652,6 +23260,7 @@ function sortRunIds(run, keys) {
     longest_since_call: (P, Q) => (P.daysSinceCall === Q.daysSinceCall ? 0 : Q.daysSinceCall > P.daysSinceCall ? 1 : -1),
     company: (P, Q) => (P.acc.company || "").localeCompare(Q.acc.company || ""),
     callable_now: (P, Q) => WIN_RANK[callWindowOf(P.c, P.acc).window] - WIN_RANK[callWindowOf(Q.c, Q.acc).window],
+    mobile_first: (P, Q) => PHONE_KIND_RANK[P.phoneType] - PHONE_KIND_RANK[Q.phoneType],
   };
   return run
     .map((x) => x.id)
@@ -22860,7 +23469,7 @@ function personActionPreview(a, targets) {
    then " — " and what you typed. Deleting call notes takes away only what you
    typed, and/or your own sticky note on the call. The call itself stays, so
    call counts, stats and cadences don't move. */
-const CALL_NOTE_LABELS = () => [...CALL_OUTCOMES.map((o) => o.label), "Call"].sort((a, b) => b.length - a.length);
+const CALL_NOTE_LABELS = () => [...CALL_OUTCOMES.flatMap((o) => [o.label, ...(o.was || [])]), "Call"].sort((a, b) => b.length - a.length);
 const CALL_NOTE_TAGS = () => [" · connected", " · didn't connect", " · asked for an email", ...CALL_STAGES.map((x) => ` · ${x.label}`)];
 /* a label only counts as one when a word doesn't run on from it ("Call" ≠ "Called") */
 const labelAt = (s, i, l) => s.startsWith(l, i) && !/[A-Za-z0-9]/.test(s.charAt(i + l.length));
@@ -22951,6 +23560,113 @@ function runFocus(s) {
 const calledInRun = (c, s) => !!s?.startedAt && (c?.touchpoints || []).some((t) => isOutboundCall(t) && t.at && t.at >= s.startedAt);
 /* the next five you can actually ring — no number, no slot */
 const focusFive = (run, s) => run.filter((r) => r.dialable !== false && !calledInRun(r.contact, s)).slice(0, FOCUS_N);
+/* ---- a run in sessions ----
+   "20 calls in 2 sessions" is 10 calls, a break, 10 calls. The size comes
+   from how many were in the run when it started (before that, from the run
+   as you build it), so adding people later only lengthens the last
+   session. The break is yours to size, in minutes: when a session's calls
+   are done the run pauses for it, counts it down, and the next session
+   starts when you say — a break that ran on while you were away isn't
+   counted as calling time. */
+const RUN_SESSIONS_MAX = 10;
+function runSplitOf(st) {
+  const r = st?.settings?.runSessions || {};
+  return { count: Math.max(1, Math.min(RUN_SESSIONS_MAX, Math.round(+r.count) || 1)), breakMin: Math.max(1, Math.min(60, Math.round(+r.breakMin) || 5)) };
+}
+/* where a run is: its sessions' sizes, which one you're on, how many calls
+   are left in it, and whether its break is due */
+function runSessionPlan(split, { planned = 0, made = 0, left = 0, breaks = 0 } = {}) {
+  const base = planned > 0 ? planned : made + left;
+  if (!(split?.count > 1) || base <= 0) return { count: 1, size: base, sizes: [base], current: 1, leftInSession: left, breakDue: false, last: true };
+  const size = Math.max(1, Math.ceil(base / split.count));
+  /* with fewer people than sessions, fewer sessions */
+  const sizes = Array.from({ length: split.count }, (_, i) => Math.min(size, base - size * i)).filter((n) => n > 0);
+  const count = sizes.length;
+  const current = Math.min(count, breaks + 1);
+  const last = current >= count;
+  const leftInSession = last ? left : Math.max(0, Math.min(left, size * current - made));
+  return { count, size, sizes, current, leftInSession, breakDue: !last && made >= size * current && left > 0, last };
+}
+/* the break: a pause the app takes for you, with its end time */
+function startRunBreak(st, breakMin, now = Date.now()) {
+  const s = st?.callRunSession;
+  if (s?.status !== "running") return st;
+  return { ...st, callRunSession: { ...s, status: "paused", pausedAt: new Date(now).toISOString(), pausedCount: (s.pausedCount || 0) + 1, breaks: (s.breaks || 0) + 1, breakUntil: new Date(now + breakMin * 60000).toISOString() } };
+}
+/* "4:05" */
+const fmtClock = (ms) => {
+  const t = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+};
+/* the countdown, ticking on its own so the rest of the page doesn't redraw
+   every second */
+function BreakCountdown({ until }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const iv = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(iv);
+  }, []);
+  const left = (Date.parse(until) || 0) - now;
+  return <span data-break-left={left > 0 ? Math.ceil(left / 1000) : 0}>{left > 0 ? `${fmtClock(left)} left` : "over — start when you're ready"}</span>;
+}
+/* ⏱ how many sessions, how long the break — and where the run is */
+function RunSessionsControl({ split, plan, session, onChange, isDesktop }) {
+  const live = !!session;
+  const onBreak = !!session?.breakUntil;
+  const step = (label, title, onClick, disabled, data) => (
+    <button
+      type="button"
+      {...data}
+      title={title}
+      aria-label={title}
+      disabled={disabled}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!disabled) onClick();
+      }}
+      style={{ width: 26, height: 26, padding: 0, borderRadius: 8, border: `1px solid ${disabled ? C.panelEdge : C.amber}`, background: "transparent", color: disabled ? C.muted : C.amber, fontFamily: mono, fontSize: 14, fontWeight: 800, lineHeight: 1, cursor: disabled ? "default" : "pointer", flexShrink: 0 }}
+    >
+      {label}
+    </button>
+  );
+  const words =
+    split.count <= 1
+      ? live
+        ? ""
+        : "one go — or split it, with breaks"
+      : !live
+      ? `${plan.sizes.join(" + ")} ${plan.sizes.length === 1 && plan.sizes[0] === 1 ? "call" : "calls"}${plan.count < split.count ? ` — only ${plan.count} ${plan.count === 1 ? "session" : "sessions"} for ${plan.sizes.reduce((a, b) => a + b, 0)} in the run` : `, a ${split.breakMin}-min break between`}`
+      : onBreak
+      ? `Next: session ${plan.current} of ${plan.count}${plan.last ? " — the last" : ` · ${plan.sizes[plan.current - 1]} calls`}`
+      : plan.last
+      ? `Session ${plan.current} of ${plan.count} — the last`
+      : `Session ${plan.current} of ${plan.count} · ${plan.leftInSession} left before the break`;
+  return (
+    <div data-run-sessions={split.count} style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 6, fontSize: 11.5, color: C.ink }}>
+      <span style={{ color: C.muted, fontWeight: 700 }}>⏱ Sessions</span>
+      {step("−", "Fewer sessions", () => onChange({ count: split.count - 1 }), split.count <= 1, { "data-run-sessions-less": "" })}
+      <span data-run-sessions-n style={{ fontFamily: mono, fontWeight: 800, minWidth: 14, textAlign: "center" }}>
+        {split.count}
+      </span>
+      {step("+", "More sessions", () => onChange({ count: split.count + 1 }), split.count >= RUN_SESSIONS_MAX, { "data-run-sessions-more": "" })}
+      {split.count > 1 && (
+        <>
+          <span style={{ color: C.muted, fontWeight: 700, marginLeft: 6 }}>☕ Break</span>
+          {step("−", "A shorter break", () => onChange({ breakMin: split.breakMin - 1 }), split.breakMin <= 1, { "data-run-break-less": "" })}
+          <span data-run-break-min style={{ fontFamily: mono, fontWeight: 800, whiteSpace: "nowrap" }}>
+            {split.breakMin} min
+          </span>
+          {step("+", "A longer break", () => onChange({ breakMin: split.breakMin + 1 }), split.breakMin >= 60, { "data-run-break-more": "" })}
+        </>
+      )}
+      {words && (
+        <span data-run-sessions-plan style={{ color: C.muted, flexBasis: isDesktop ? "auto" : "100%", marginLeft: isDesktop ? 4 : 0 }}>
+          {words}
+        </span>
+      )}
+    </div>
+  );
+}
 const FOCUS_PULSE_MS = 2800;
 /* the soft pulse round each of the five — behind the card, and in step with
    the others whenever this one arrived */
@@ -23017,6 +23733,8 @@ function runSummaryFrom(calls, activeMs = 0) {
     return calls.some((x, j) => j > i && x.id === c.id && x.connected);
   };
   const by = (fn) => calls.filter(fn);
+  /* bad data or blocked, from the outcome and what was written */
+  const reach = (c) => (c.connected || c.inbound ? "" : reachOfOutcome(c.outcome, c.note));
   const groups = [
     { key: "returned", icon: "↩", label: "Called you back", tone: "green", items: by((c) => c.inbound) },
     { key: "booked", icon: "📅", label: "Booked a meeting", tone: "green", items: by((c) => c.stage === "booked") },
@@ -23027,8 +23745,9 @@ function runSummaryFrom(calls, activeMs = 0) {
     { key: "qualified", icon: "🎯", label: "Not now, but qualified (call in 60 days)", tone: "amber", items: by((c) => c.outcome === "qualified") },
     { key: "early", icon: "✋", label: "Hung up early (opener or before)", tone: "muted", items: by((c) => c.connected && (c.stage === "nostart" || c.stage === "opener")) },
     { key: "no", icon: "✖", label: "Not interested", tone: "red", items: by((c) => c.outcome === "notinterested") },
-    { key: "unreached", icon: "📵", label: "Didn't reach (no answer, voicemail, gatekeeper)", tone: "muted", items: by((c) => !c.connected && ["noanswer", "voicemail", "gatekeeper"].includes(c.outcome) && !reachedLater(c)) },
-    { key: "dead", icon: "☠", label: "Wrong number / can't be reached", tone: "red", items: by((c) => ["wrongnumber", "cannotcontact"].includes(c.outcome)) },
+    { key: "unreached", icon: "📵", label: "Didn't reach (no answer, voicemail)", tone: "muted", items: by((c) => !c.connected && ["noanswer", "voicemail"].includes(c.outcome) && !reach(c) && !reachedLater(c)) },
+    { key: "blocked", icon: "🔒", label: "Blocked (company phone, reception, AI assistant) — email or LinkedIn only", tone: "amber", items: by((c) => isBlockedKind(reach(c)) && !reachedLater(c)) },
+    { key: "dead", icon: "⚠", label: "Bad data — close them, or research a new number", tone: "red", items: by((c) => reach(c) === "bad") },
   ].filter((g) => g.items.length);
   /* calls = the dials you made; connected = people you actually spoke to,
      whoever rang whom */
@@ -23086,11 +23805,13 @@ function joinCloseRuns(st) {
     let pausedMs = 0;
     let pausedCount = 0;
     let addedCalls = 0;
+    let breaks = 0;
     let end = null;
     g.runs.forEach((r) => {
       pausedMs += r.pausedMs || 0;
       pausedCount += r.pausedCount || 0;
       addedCalls += r.addedCalls || 0;
+      breaks += r.breaks || 0;
       /* the stretch between two runs is a pause */
       if (end && ms(r.startedAt) > ms(end)) {
         pausedMs += ms(r.startedAt) - ms(end);
@@ -23111,6 +23832,7 @@ function joinCloseRuns(st) {
       pausedCount,
       plannedCount: Math.max(...g.runs.map((r) => r.plannedCount || 0)),
       ...(addedCalls ? { addedCalls } : {}),
+      ...(breaks ? { breaks } : {}),
       ...(g.runs.every((r) => r.fromLog) ? { fromLog: true } : {}),
     };
     return { ...run, summary: summarizeCallRun(st, run, run.endedAt) };
@@ -23166,6 +23888,7 @@ function dayRun(st, runs, day) {
     startedAt: first.startedAt,
     runCount: list.length,
     pausedCount: list.reduce((n, r) => n + (r.pausedCount || 0), 0),
+    breaks: list.reduce((n, r) => n + (r.breaks || 0), 0),
     addedCalls: list.reduce((n, r) => n + (r.addedCalls || 0), 0),
     fromLog: list.every((r) => r.fromLog),
     summary: runSummaryFrom(calls, list.reduce((n, r) => n + (r.summary?.activeMs || 0), 0)),
@@ -23461,9 +24184,10 @@ const dropHold = (st, id) => ({ ...st, callHolds: (st.callHolds || []).filter((h
 /* puts what's due in: the end of the run, or the whole run swapped — a swap
    waits while a run is going */
 function applyHolds(st, now = Date.now(), force = null) {
+  /* (a break between sessions isn't the pause a held set waits for) */
   const due = holdsDue(st, now, force);
   if (!due.length) return { st, events: [] };
-  const live = st.callRunSession?.status === "running";
+  const live = st.callRunSession?.status === "running" || !!st.callRunSession?.breakUntil;
   let next = st;
   const events = [];
   due.forEach(({ hold, ids, gone, replace, empty, zones }) => {
@@ -25240,6 +25964,8 @@ const FIND_DOC = `{"type":"find","title":"the question in a few words, in the us
   text: "words"  (anywhere: name, position, company, email, number, notes, tags, touch-point notes, industry)
   phonePrefix: "+1"  (number starts with this country/area code — "+1" US/Canada, "+44" UK, "+61" Australia, "+63" Philippines)
   phoneContains: "415"  (digits anywhere in the number)
+  phoneType: ["mobile"|"office"|"unknown"|"none"]  (what kind of number they have — "unknown": a number, but nothing says which, as with most US/Canadian numbers; "none": no usable number)
+  cantReach: ["bad"|"phone"|"reception"|"ai"|"blocked"|"any"]  (can't be reached by phone, from their last call: bad data — close or research a new number; blocked by a company phone, reception or an AI assistant — email or LinkedIn only. Closed ones count too; add "status" to narrow)
   emailDomain: "gmail.com"
   hasPhone / hasEmail / hasLinkedIn: true|false
   callWindow: "business"|"after"|"callable"|"closed"|"unknown"  (their local time RIGHT NOW, from this device's clock)
@@ -25308,7 +26034,8 @@ CALL RUN (positions as numbered on the Calls page, listed under CALL RUN in the 
 - {"type":"remove_from_run","positions":"31-36"}  or  {"type":"remove_from_run","contactIds":["<id>"]}   (positions also as [31,32,33] or "31,33")
 - {"type":"clear_run"}
 - {"type":"move_in_run","contactIds":["<id>", …],"to":1}   (PUTS PEOPLE AT A PLACE IN THE RUN, in the order listed — anyone not in the run yet is ADDED there (a number, not closed, not DNC), so never add_to_run them as well. "to": a position (1 = first, "end" = last), or "before"/"after": "<contact id>" instead. Who: "contactIds" — or "positions":"24-28" (as numbered now), or "criteria":{ same as add_to_run_where, or find } for everyone in the run who matches, in run order ("limit" for the first N). "Add Andreas first" / "call Sarah next" → {"contactIds":["<id>"],"to":1}; "move #15 to #3" → {"positions":"15","to":3}; "the last five to the top" → {"positions":"24-28","to":1}; "Tom after Ana" → {"contactIds":["<Tom>"],"after":"<Ana>"}; a whole new order → every id in that order, "to":1.)
-- {"type":"order_run","by":"due"|"hottest"|"fewest_attempts"|"never_called"|"longest_since_call"|"company"|"callable_now"}   (sorts the whole run — callable_now: in business hours first, then after hours, closed last. Several in order: "by":["callable_now","hottest"] — each breaks the ties of the one before.)
+- {"type":"order_run","by":"due"|"hottest"|"fewest_attempts"|"never_called"|"longest_since_call"|"company"|"callable_now"|"mobile_first"}   (sorts the whole run — callable_now: in business hours first, then after hours, closed last. mobile_first: mobiles, then office lines, then numbers of unknown type. Several in order: "by":["callable_now","hottest"] — each breaks the ties of the one before.)
+- {"type":"set_run_sessions","sessions":2,"breakMin":5}   (SESSIONS — splits the call run into blocks with a break between: 20 in the run, 2 sessions = 10 calls, a break, 10 calls. sessions 1 = one go, no breaks (up to 10); breakMin 1–60. When a session's calls are done the run pauses for the break and counts it down; the user starts the next one.)
 - {"type":"hold_run","contactIds":["<contact id>"],"when":"business" | "YYYY-MM-DDTHH:MM","mode":"add" | "replace"}   (CALLS FOR LATER — puts people on hold; they join the call run by themselves. when "business" = each person as their own business hours open (their time zone; anyone with no zone comes in with the first), or a time on the user's own clock. mode "add" = to the end of the run; "replace" = swaps the whole run for them, once, when the first opens — it waits while a run is going. Only people with a number, not closed or DNC.)
 - {"type":"update_hold","holdId":"<id>","when":"…","mode":"…","contactIds":["…"]}   (change a held set from HELD CALL SETS — any of when / mode / who; contactIds replaces who's in it)
 - {"type":"release_hold","holdId":"<id>"}   (put a held set into the run now)
@@ -25465,7 +26192,12 @@ function crmDigest(st) {
     }
   }
 
-  lines.push(`\nCALL RUN (${run.length}, in calling order — pos | contact id | name | company | temperature):`);
+  {
+    /* in sessions? said with the run */
+    const sp = runSplitOf(st);
+    const plan = runSessionPlan(sp, { left: run.length });
+    lines.push(`\nCALL RUN (${run.length}, in calling order${sp.count > 1 ? ` — in ${plan.count} ${plan.count === 1 ? "session" : "sessions"} (${plan.sizes.join(" + ")}) with a ${sp.breakMin}-min break between` : ""} — pos | contact id | name | company | temperature):`);
+  }
   if (!run.length) lines.push("(empty)");
   run.forEach((r) => lines.push(`${r.pos} | ${r.id} | ${r.c.name || "?"} | ${r.acc.company || "?"}${r.c.temperature ? ` | ${r.c.temperature}` : ""}`));
   /* the runs start_next_steps can plan */
@@ -25485,7 +26217,28 @@ function crmDigest(st) {
     const unfiled = loRefilePlan(st).people.length;
     if (unfiled) lines.push(`\nLEADOCEAN, NOT YET FILED: ${unfiled} ${unfiled === 1 ? "person" : "people"} added from LeadOcean before the app filed them like the rest (the CRM's industry label, its tags, the company's time zone) — {"type":"file_leadocean"} files them, for approval.`);
   }
-  lines.push(`\nACCOUNTS (id | company | industry | lists | status) with their contacts indented (id | name | position | status | contacted | temp | tags | phone | email | calls(connected) last-outcome last-stage | touches | sent | wants-email | last touch | fu | linkedin | nurture/cadence | tz, their local time now, window):`);
+  {
+    /* what kind of numbers there are, so "how many mobiles" isn't counted by eye */
+    const tally = { mobile: 0, office: 0, unknown: 0, none: 0 };
+    (st.accounts || []).forEach((acc) => liveContacts(acc).forEach((c) => c.status !== "closed" && tally[phoneKindOf(c, acc)]++));
+    /* who can't be reached by phone, closed or not */
+    const cant = { bad: [], phone: [], reception: [], ai: [] };
+    (st.accounts || []).forEach((acc) =>
+      liveContacts(acc).forEach((c) => {
+        const r = cantReachOf(c);
+        if (r) cant[r.kind].push(`${c.id}${c.status === "closed" ? " (closed)" : ""}`);
+      })
+    );
+    const ids = (l) => (l.length ? `: ${l.slice(0, 12).join(", ")}${l.length > 12 ? ` +${l.length - 12} more` : ""}` : "");
+    if (CANT_REACH.some((k) => cant[k.key].length))
+      lines.push(
+        `\nCAN'T REACH BY PHONE (from their last call): ${cant.bad.length} bad data — close them or research a new number${ids(cant.bad)} · ${cant.phone.length} blocked by a company phone${ids(cant.phone)} · ${cant.reception.length} blocked by reception${ids(cant.reception)} · ${cant.ai.length} blocked by an AI assistant${ids(cant.ai)}. The blocked are email or LinkedIn only. Find them with {"type":"find","criteria":{"cantReach":["blocked"]}} (or "bad", "phone", "reception", "ai").`
+      );
+    lines.push(
+      `\nPHONE NUMBERS (contacts, not closed): ${tally.mobile} mobile · ${tally.office} office · ${tally.unknown} unknown type (a number, but nothing says which — US and Canadian numbers look the same either way, so they're unknown unless a word beside the number or LeadOcean says) · ${tally.none} no number. The phone column below says which. Find them with {"type":"find","criteria":{"phoneType":["mobile"]}}, add them to the run with add_to_run_where {"criteria":{"phoneType":["mobile"]}}, put the mobiles first with order_run "mobile_first".`
+    );
+  }
+  lines.push(`\nACCOUNTS (id | company | industry | lists | status) with their contacts indented (id | name | position | status | contacted | temp | tags | phone: mobile/office/unknown/none, and why if they can't be reached | email | calls(connected) last-outcome last-stage | touches | sent | wants-email | last touch | fu | linkedin | nurture/cadence | tz, their local time now, window):`);
   lines.push(`  nurture/cadence reads: "plan 60 c2 1/3 next 2027-01-29 email" = on the 60-day plan, cycle 2, 1 of 3 touches sent, next one then · "no plan" = in nurture with none · "quiet 74d" / "cold 120d" = going quiet / gone cold, days since you last reached out · "cad standard 3/8 call 2026-12-01 pm" = cadence step 3 of 8 next, a call due then in their afternoon · "cad quick finished" = ran the whole cadence, never reached. The nurture tool has the full detail.`);
   (st.accounts || []).forEach((acc) => {
     const ln = (acc.listIds || []).map((id) => lists.find((l) => l.id === id)).filter(Boolean).map(listName);
@@ -25496,7 +26249,10 @@ function crmDigest(st) {
         const cs = callStanding(c);
         const last = [...(c.touchpoints || [])].map((t) => t.date).sort().pop() || "-";
         lines.push(
-          `  ${c.id} | ${c.name || "?"} | ${c.position || "-"} | ${c.status || "not contacted"} | ${c.contacted || "-"} | ${c.temperature || "-"} | ${tagsOf(c).join(",") || "-"} | ${hasPhone(c) ? "yes" : "no"} | ${c.email ? "yes" : "no"} | ${cs.count}(${cs.connectedCount}) ${cs.lastOutcome || "-"} ${cs.talkStage || "-"} | ${(c.touchpoints || []).filter((t) => !t.engage).length} | ${sentKindsOf(c).join(",") || "-"} | ${emailRequestOpen(c) ? "yes" : "-"} | ${last} | ${fuDigest(c)} | ${c.liStatus ? `${c.liStatus}${isIsoDay(c.liStatusAt) ? ` ${c.liStatusAt}` : ""}` : "-"} | ${nurtureCol(c)} | ${(() => {
+          `  ${c.id} | ${c.name || "?"} | ${c.position || "-"} | ${c.status || "not contacted"} | ${c.contacted || "-"} | ${c.temperature || "-"} | ${tagsOf(c).join(",") || "-"} | ${phoneKindOf(c, acc)}${(() => {
+            const r = cantReachOf(c);
+            return r ? ` (${r.kind === "bad" ? "bad data" : r.short})` : "";
+          })()} | ${c.email ? "yes" : "no"} | ${cs.count}(${cs.connectedCount}) ${cs.lastOutcome || "-"} ${cs.talkStage || "-"} | ${(c.touchpoints || []).filter((t) => !t.engage).length} | ${sentKindsOf(c).join(",") || "-"} | ${emailRequestOpen(c) ? "yes" : "-"} | ${last} | ${fuDigest(c)} | ${c.liStatus ? `${c.liStatus}${isIsoDay(c.liStatusAt) ? ` ${c.liStatusAt}` : ""}` : "-"} | ${nurtureCol(c)} | ${(() => {
             const w = callWindowOf(c, acc);
             return w.tz ? `${w.tz}${w.guess ? "?" : ""} ${w.local} ${w.window}` : "tz unknown";
           })()}`
@@ -25602,9 +26358,15 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       if (runPlaceOf(a)) return runMoveCheck(runMovePlan(st, a));
       const rs = (a.contactIds || []).map((id) => locateRecord(st, id)).filter((r) => r?.kind === "contact");
       const dnc = rs.filter((r) => isDnc(r.c, r.acc));
-      const callable = rs.filter((r) => hasPhone(r.c) && r.c.status !== "closed" && !isDnc(r.c, r.acc));
-      const noNum = rs.length - callable.length - dnc.length;
-      const notes = [noNum > 0 ? `${noNum} skipped, no number` : "", dnc.length ? `⛔ ${dnc.length} left out, tagged DNC: ${dnc.slice(0, 5).map(recordLabel).join(", ")}${dnc.length > 5 ? ` +${dnc.length - 5} more` : ""}` : ""].filter(Boolean);
+      /* can't be reached by phone: blocked (email or LinkedIn only), or a bad number */
+      const cant = rs.filter((r) => !isDnc(r.c, r.acc) && hasPhone(r.c) && r.c.status !== "closed" && cantReachOf(r.c));
+      const callable = rs.filter((r) => hasPhone(r.c) && r.c.status !== "closed" && !isDnc(r.c, r.acc) && !cantReachOf(r.c));
+      const noNum = rs.length - callable.length - dnc.length - cant.length;
+      const notes = [
+        noNum > 0 ? `${noNum} skipped, no number` : "",
+        dnc.length ? `⛔ ${dnc.length} left out, tagged DNC: ${dnc.slice(0, 5).map(recordLabel).join(", ")}${dnc.length > 5 ? ` +${dnc.length - 5} more` : ""}` : "",
+        cant.length ? `📵 ${cant.length} left out, can't be reached by phone: ${cant.slice(0, 5).map((r) => `${recordLabel(r)} — ${cantReachOf(r.c).short}`).join(", ")}${cant.length > 5 ? ` +${cant.length - 5} more` : ""}` : "",
+      ].filter(Boolean);
       if (!callable.length) return bad(dnc.length && !noNum ? `Call run: ${dnc.length === 1 ? "that contact is" : "those contacts are"} tagged DNC — not added (${notes.join("; ")})` : `Call run: none of those contacts can be added${notes.length ? ` (${notes.join("; ")})` : ""}`);
       return { ok: true, text: `☎ Add ${callable.length} to the call run: ${callable.slice(0, 6).map(recordLabel).join(", ")}${callable.length > 6 ? ` +${callable.length - 6} more` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}` };
     }
@@ -25692,7 +26454,7 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       const rs = (a.contactIds || []).map((id) => locateRecord(st, id)).filter((r) => r?.kind === "contact");
       const ok = rs.filter((r) => !runBlock(r.c, r.acc));
       const dnc = rs.filter((r) => isDnc(r.c, r.acc));
-      if (!ok.length) return bad(rs.length ? `⏸ Hold: none of those can go in a call run (no number, closed${dnc.length ? ", or tagged DNC" : ""})` : "⏸ Hold: no contacts with those ids");
+      if (!ok.length) return bad(rs.length ? `⏸ Hold: none of those can go in a call run (no number, closed, can't be reached by phone${dnc.length ? ", or tagged DNC" : ""})` : "⏸ Hold: no contacts with those ids");
       const spec = holdSpec(a);
       if (spec.error) return bad(`⏸ Hold: ${spec.error}`);
       const now = new Date().toISOString();
@@ -25748,6 +26510,15 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
     }
     case "move_in_run":
       return runMoveCheck(runMovePlan(st, a));
+    case "set_run_sessions": {
+      const n = Math.round(+a.sessions);
+      const m = a.breakMin == null || a.breakMin === "" ? runSplitOf(st).breakMin : Math.round(+a.breakMin);
+      if (!(n >= 1 && n <= RUN_SESSIONS_MAX)) return bad(`Sessions: 1 to ${RUN_SESSIONS_MAX}, not “${a.sessions}”`);
+      if (!(m >= 1 && m <= 60)) return bad(`Break: 1 to 60 minutes, not “${a.breakMin}”`);
+      if (n === 1) return { ok: true, text: "⏱ Call run in one go — no sessions, no breaks" };
+      const plan = runSessionPlan({ count: n, breakMin: m }, { left: runOrder(st).length });
+      return { ok: true, text: `⏱ Call run in ${n} sessions${runOrder(st).length ? ` (${plan.sizes.join(" + ")} calls)` : ""}, a ${m}-min break between` };
+    }
     case "order_run": {
       const run = runOrder(st);
       if (!run.length) return bad("The call run is empty");
@@ -25966,6 +26737,12 @@ function runAgentActions(st0, reviewed) {
         if (!plan.error && plan.group.length) st = withRunOrder(st, plan.next);
         break;
       }
+      case "set_run_sessions": {
+        const n = Math.round(+a.sessions);
+        const m = a.breakMin == null || a.breakMin === "" ? runSplitOf(st).breakMin : Math.round(+a.breakMin);
+        if (n >= 1 && n <= RUN_SESSIONS_MAX && m >= 1 && m <= 60) st = { ...st, settings: { ...(st.settings || {}), runSessions: { count: n, breakMin: m } } };
+        break;
+      }
       case "order_run": {
         const keys = runSortKeys(a.by).filter((k) => RUN_SORTS.includes(k));
         if (keys.length) st = withRunOrder(st, sortRunIds(runOrder(st), keys));
@@ -26075,7 +26852,7 @@ function runAgentActions(st0, reviewed) {
         const cur = st.callSession || [];
         const ids = (a.contactIds || []).filter((id) => {
           const rr = locateRecord(st, id);
-          return rr?.kind === "contact" && hasPhone(rr.c) && rr.c.status !== "closed" && !isDnc(rr.c, rr.acc) && !cur.includes(id);
+          return rr?.kind === "contact" && hasPhone(rr.c) && rr.c.status !== "closed" && !isDnc(rr.c, rr.acc) && !cantReachOf(rr.c) && !cur.includes(id);
         });
         st = withCallRun(st, [...cur, ...ids]);
         break;
@@ -27823,6 +28600,7 @@ Rules:
 - Tags are short lower-case labels. Reuse existing tags where they fit.
 - "temp" is lead temperature (how keen); it is separate from outreach status.
 - DO NOT CALL: before putting anyone in the call run, check their tags and their company's tags. Anyone tagged DNC (or "do not call") is never added — leave them out of add_to_run ids, and tell the user who you left out and why. The app enforces this too and will drop them, so don't try to work around it; if the user wants someone back in, they remove the DNC tag first.
+- CAN'T BE REACHED BY PHONE (the CAN'T REACH line and the phone column): blocked by a company phone, reception or an AI assistant → email or LinkedIn only: never put them in a call run (the app drops them), and offer an email or LinkedIn message instead (draft_emails works for them). Bad data (wrong number, not in service, never connects) → recommend closing them or researching a new number; once a new number is on the contact (update_contact phone) they're callable again.
 - Conditions inside one add_to_run_where must ALL match. For "X, plus Y" or "hot first, then warm", use one add_to_run_where per group, in the order the user wants them called. Someone already added isn't added twice.
 - WHERE SOMEONE GOES IN THE RUN — "add Andreas to the 1st place", "call him first / next", "put her at #3", "move Tom after Ana", "the last five to the top", "these three first, in this order" — is ONE move_in_run: it adds anyone who isn't in the run yet, at that place, so never also add_to_run them, and it's fine that they aren't in the run now. Positions are the CALL RUN's numbering in the data. To rearrange the run the way the user describes: a quality ("hot ones first", "who I can call now, then hottest") → order_run with "by" in their order; specific people or an order they spell out → move_in_run with the ids in that order. Your reply says what WILL happen once they apply it — never that it already has.
 - When the user asks to find, show, look up or list people or leads — one person by name or a set by criteria — ALWAYS include a find action, with a "title" in their words. The app shows them on a people card: the count, each person with the facts the question is about (when they connected, their last message, their last touch…) and buttons to act on them. So your reply is a line or two — what the list is, and anything the card can't show — never the people one by one, and never a count you worked out yourself (the CRM DATA lines and the card are the counts).
@@ -28620,6 +29398,8 @@ function rejectionMessage(st, spec = {}) {
 function findPeople(st, crit = {}) {
   const k = crit || {};
   const who = k.who || "all";
+  const ptypes = arr(k.phoneType).map(phoneKindKey).filter(Boolean);
+  const reachWant = arr(k.cantReach).map(cantReachKey).filter(Boolean);
   const text = String(k.text || "").trim().toLowerCase();
   const domain = String(k.emailDomain || "").trim().toLowerCase().replace(/^@/, "");
   const yes = (v) => v === true || v === "true";
@@ -28627,7 +29407,10 @@ function findPeople(st, crit = {}) {
   const people = [];
   /* a no usually closes them — a search for nos takes in closed people */
   const wantsRej = k.rejected !== undefined && k.rejected !== null && k.rejected !== "" && !no(k.rejected);
-  const inclClosed = yes(k.includeClosed) || wantsRej;
+  /* so does a search for who can't be reached — a bad number closed before
+     is still one to research */
+  const wantsCant = reachWant.length > 0 && !reachWant.includes("none");
+  const inclClosed = yes(k.includeClosed) || wantsRej || (wantsCant && !no(k.includeClosed));
   if (who !== "leads")
     (st.accounts || []).forEach((acc) =>
       (acc.contacts || [])
@@ -28759,6 +29542,11 @@ function findPeople(st, crit = {}) {
     }
     if (k.phonePrefix && !phoneMatches(p.phone, String(k.phonePrefix).startsWith("+") ? k.phonePrefix : `+${k.phonePrefix}`)) return false;
     if (k.phoneContains && !phoneMatches(p.phone, String(k.phoneContains).replace(/^\+/, ""))) return false;
+    if (ptypes.length && !ptypes.includes(phoneKindOf(p.kind === "contact" ? p.rec : { phone: p.phone, timezone: p.rec.timezone }, p.acc))) return false;
+    if (reachWant.length) {
+      const kind = cantReachOf(p.rec, p.kind === "contact" ? "phone" : "contactPhone")?.kind || "";
+      if (!reachWant.some((w) => (w === "any" ? !!kind : w === "blocked" ? isBlockedKind(kind) : w === "none" ? !kind : w === kind))) return false;
+    }
     if (domain && !(p.email || "").toLowerCase().endsWith(`@${domain}`) && !(p.email || "").toLowerCase().endsWith(`.${domain}`)) return false;
     if (yes(k.hasPhone) && !hasPhone({ phone: p.phone })) return false;
     if (no(k.hasPhone) && hasPhone({ phone: p.phone })) return false;
@@ -28824,6 +29612,14 @@ function findSummaryParts(crit = {}, st = { accountLists: [] }) {
   if (k.text) parts.push(`“${k.text}”`);
   if (k.phonePrefix) parts.push(`numbers starting ${String(k.phonePrefix).startsWith("+") ? k.phonePrefix : `+${k.phonePrefix}`}`);
   if (k.phoneContains) parts.push(`numbers containing ${k.phoneContains}`);
+  {
+    const ptypes = [...new Set(arr(k.phoneType).map(phoneKindKey).filter(Boolean))];
+    const word = { mobile: "a mobile", office: "an office number", unknown: "a number of unknown type", none: "no number" };
+    if (ptypes.length) parts.push(ptypes.map((x) => word[x]).join(" or "));
+    const cants = [...new Set(arr(k.cantReach).map(cantReachKey).filter(Boolean))];
+    const cw = { any: "can't be reached by phone", blocked: "blocked on the phone (email or LinkedIn only)", bad: "bad data", phone: "blocked by a company phone", reception: "blocked by reception", ai: "blocked by an AI assistant", none: "reachable by phone" };
+    if (cants.length) parts.push(cants.map((x) => cw[x]).join(" or "));
+  }
   if (k.emailDomain) parts.push(`@${String(k.emailDomain).replace(/^@/, "")}`);
   ["hasPhone", "hasEmail", "hasLinkedIn"].forEach((x) => {
     if (k[x] === true || k[x] === "true") parts.push(`with ${x.slice(3).toLowerCase()}`);
@@ -29729,7 +30525,9 @@ const NS_TIERS = [
   { key: "qualified", test: (cs) => cs.some((c) => c.outcome === "qualified") },
   { key: "early", test: (cs) => cs.some((c) => c.connected && c.outcome !== "notinterested") },
   { key: "no", test: (cs) => cs.some((c) => c.outcome === "notinterested") },
-  { key: "unreached", test: (cs) => cs.some((c) => !c.connected && !["wrongnumber", "cannotcontact"].includes(c.outcome)) },
+  { key: "unreached", test: (cs) => cs.some((c) => !c.connected && !reachOfOutcome(c.outcome, c.note)) },
+  /* blocked on the phone: the next step is an email or LinkedIn */
+  { key: "blocked", test: (cs) => cs.some((c) => !c.connected && isBlockedKind(reachOfOutcome(c.outcome, c.note))) },
   { key: "dead", test: () => true },
 ];
 /* "1:58pm" on your clock */
@@ -30853,7 +31651,7 @@ function nqFromFind(fd) {
 /* everything written about someone: their notes, every touch point's note
    and memo, and a call's outcome when it says something about them ("Asked
    to call back", a gatekeeper) — a bare "No answer" says nothing */
-const NQ_TELLING_OUTCOMES = ["callback", "gatekeeper"];
+const NQ_TELLING_OUTCOMES = ["callback", "gatekeeper", "phonesystem", "aiassistant"];
 function nqWritten(rec) {
   const parts = [rec?.notes || ""];
   (rec?.touchpoints || []).forEach((t) => {
@@ -33388,7 +34186,8 @@ function RunSummaryModal({ run, onClose, onEmailFollowUps, onAskAssistant, canAs
                 ? `${run.runCount} runs, the first at ${runTime(run.startedAt)}`
                 : `${started.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} · ${started.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}{" "}
               {run.fromLog ? " · made from calls logged while no run was going" : ` · ${fmtDuration(sm.activeMs || 0)} on the phone`}
-              {run.pausedCount ? ` · paused ${run.pausedCount}×` : ""}
+              {run.breaks ? ` · ${run.breaks} ${run.breaks === 1 ? "break" : "breaks"} between sessions` : ""}
+              {run.pausedCount - (run.breaks || 0) > 0 ? ` · paused ${run.pausedCount - (run.breaks || 0)}×` : ""}
               {!run.fromLog && run.addedCalls ? <span data-run-added> · {run.addedCalls} added from outside the run</span> : null}
             </div>
           </div>
@@ -34023,7 +34822,7 @@ function PeopleCard({ m, state, h, live: liveOn = true, canUndo = false }) {
   const chosen = nSel ? picked : rows;
   const todo = nSel ? chosen : chosen.filter((x) => !isDone(x.id));
   const plan = runAddPlan(state, chosen.map((x) => x.id));
-  const callable = chosen.filter((x) => x.r.kind === "contact" && hasPhone(x.x) && x.x.status !== "closed" && !isDnc(x.x, x.r.acc));
+  const callable = chosen.filter((x) => x.r.kind === "contact" && hasPhone(x.x) && x.x.status !== "closed" && !isDnc(x.x, x.r.acc) && !cantReachOf(x.x));
   const doneWord = touchSpecs(crit.notTouched).length && PC_DONE_WORD[move] ? PC_DONE_WORD[move] : pcTodo(crit) ? "done" : "";
   const title = m.live ? m.title || pcCap(findSummary(crit, state)) : "";
   const chips = m.live && m.title ? findSummaryParts(crit, state) : [];
@@ -34378,7 +35177,7 @@ function RunAddBar({ ids, state, onApply }) {
   const key = (ids || []).join("|");
   /* the card hands over a new list on every update; its contents are the key */
   const p = useMemo(() => runAddPlan(state, ids), [key, state.accounts, state.applications, state.callSession]);
-  const notes = [p.nonumber ? `${p.nonumber} with no number` : "", p.closed ? `${p.closed} closed` : "", p.leads ? `${p.leads} ${p.leads === 1 ? "lead" : "leads"} not in Accounts` : ""].filter(Boolean);
+  const notes = [p.nonumber ? `${p.nonumber} with no number` : "", p.closed ? `${p.closed} closed` : "", p.cantReach ? `${p.cantReach} can't be reached by phone` : "", p.leads ? `${p.leads} ${p.leads === 1 ? "lead" : "leads"} not in Accounts` : ""].filter(Boolean);
   if (!p.add.length && !p.inRun && !p.dnc.length && !notes.length) return null;
   return (
     <div data-run-bar style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", fontSize: 11, margin: "2px 0 6px" }}>
@@ -36549,7 +37348,7 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
   const callable = rows
     .filter((r) => r.hit.person?.kind === "contact")
     .map((r) => locateRecord(state, r.hit.person.id))
-    .filter((x) => x?.kind === "contact" && hasPhone(x.c) && x.c.status !== "closed" && !isDnc(x.c, x.acc) && !inRun.has(x.c.id));
+    .filter((x) => x?.kind === "contact" && hasPhone(x.c) && x.c.status !== "closed" && !isDnc(x.c, x.acc) && !cantReachOf(x.c) && !inRun.has(x.c.id));
   const running = job.status === "running" || job.status === "new";
   /* a lookup of particular people: nothing more to load, only the ones not reached yet */
   const lookup = job.kind === "lookup";
@@ -37017,7 +37816,7 @@ function DealMarks({ contact, onToggle, style }) {
     </div>
   );
 }
-function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark, onGamePlan }) {
+function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark, onCantReach, onGamePlan }) {
   const [pickingPlan, setPickingPlan] = useState(false);
   const c = contact || {};
   const stale = liStaleDays(c);
@@ -37040,6 +37839,11 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
             </a>
           ) : (
             <span style={{ fontSize: 13, color: opts.tone || C.ink, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{value}</span>
+          )}
+          {opts.note && (
+            <span {...(opts.noteData || {})} style={{ fontSize: 11, color: C.muted, flexShrink: 0, whiteSpace: "nowrap" }}>
+              {opts.note}
+            </span>
           )}
           {opts.open && (
             <a
@@ -37093,7 +37897,11 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
           {/* a "0" is shown as what it means, not dialled or copied */}
           {phoneNotFound(c)
             ? line("PHONE", "Couldn't find", null, { tone: C.muted })
-            : line("PHONE", c.phone, hasPhone(c) ? `tel:${c.phone}` : null, { copy: c.phone })}
+            : (() => {
+                /* mobile or office, read with the company's zone */
+                const k = hasPhone(c) ? phoneKindOf(c, runRec?.acc) : "";
+                return line("PHONE", c.phone, hasPhone(c) ? `tel:${c.phone}` : null, { copy: c.phone, ...(k ? { note: `${phoneKindMeta(k).icon} ${phoneKindMeta(k).label.toLowerCase()}`, noteData: { "data-phone-kind": k } } : {}) });
+              })()}
           {/* status stays plain text and coloured by state; the icon is the link */}
           {line("LINKEDIN", c.linkedin ? LI_META(c.liStatus).label : "", null, {
             open: c.linkedin ? (c.linkedin.startsWith("http") ? c.linkedin : `https://${c.linkedin}`) : null,
@@ -37239,7 +38047,9 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
         {/* where the deal is: the tags your sales process counts — read from
             the contact as it is now, so a tap shows straight away */}
         {onMark && <DealMarks contact={runRec?.c || c} onToggle={(tag) => onMark(accountId, (runRec?.c || c).id, tag)} style={{ marginBottom: 8 }} />}
-        {onRunToggle && runRec && (inRun || ["", "dnc"].includes(runBlock(runRec.c, runRec.acc))) && (
+        {/* can't be reached by phone: why, and what to do — read from them as they are now */}
+        {runRec?.c && <CantReachPanel contact={runRec.c} reach={cantReachOf(runRec.c)} onResolve={onCantReach ? (what, value) => onCantReach(accountId, runRec.c.id, what, value) : null} style={{ marginTop: 0, marginBottom: 8 }} />}
+        {onRunToggle && runRec && (inRun || ["", "dnc", "blocked", "baddata"].includes(runBlock(runRec.c, runRec.acc))) && (
           <div style={{ display: "flex", marginBottom: 8 }}>
             <RunToggle contact={runRec.c} account={runRec.acc} inRun={inRun} onToggle={onRunToggle} size="lg" style={{ flex: 1 }} />
           </div>
