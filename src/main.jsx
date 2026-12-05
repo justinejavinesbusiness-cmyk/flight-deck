@@ -1874,6 +1874,13 @@ const CALL_OUTCOMES = [
   { key: "cannotcontact", label: "Can't be reached", tone: "red", connects: false, fixed: true, retired: true },
 ];
 const callOutcome = (k) => CALL_OUTCOMES.find((o) => o.key === k) || null;
+/* the log's dropdown, grouped by what an outcome means */
+const CALL_OUTCOME_GROUPS = [
+  { label: "Reached them", keys: ["spoke", "callback", "notinterested", "qualified"] },
+  { label: "Didn't reach them", keys: ["noanswer", "voicemail"] },
+  { label: "Blocked — email or LinkedIn only", keys: ["phonesystem", "gatekeeper", "aiassistant"] },
+  { label: "Bad data", keys: ["wrongnumber", "notinservice"] },
+];
 /* an older log carries only its note, which starts with the outcome's label
    — or the label it had then. Longest first, so "Not interested — but
    qualified" isn't read as "Not interested". */
@@ -7825,7 +7832,7 @@ export default function FlightDeck() {
   const [callFilter, setCallFilter] = useState("");
   const [callAttempts, setCallAttempts] = useState("");
   const [callList, setCallList] = useState("");
-  const [callShow, setCallShow] = useState({ key: "", n: 50 }); /* how much of the queue remainder is drawn */
+  const [callShow, setCallShow] = useState({ key: "", n: QUEUE_STEP }); /* how much of the queue remainder is drawn */
   const [pipeShow, setPipeShow] = useState({ key: "", n: 30 }); /* rows drawn on the applications page */
   const [accShow, setAccShow] = useState({ key: "", n: 50 }); /* rows drawn on the accounts page */
   /* the queue's local-time labels move with the clock */
@@ -16039,7 +16046,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     /* the remainder draws 30 rows at a time, more as you scroll — the whole
        queue at once was ~14,000 elements and froze phones for seconds */
     const showKey = `${callSearch}|${callFilter}|${callAttempts}|${callList}`;
-    const showN = callShow.key === showKey ? callShow.n : LIST_STEP;
+    /* a new search or filter starts again from the first 50 */
+    const showN = callShow.key === showKey ? callShow.n : QUEUE_STEP;
     const hiddenBySearch = unpicked.length - rest.length;
     const narrowed = !!q || !!activeFilter || !!attemptsTest || !!callListObj;
     /* who's in a held set already, for the row's "on hold" */
@@ -17022,7 +17030,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
 
             {/* numbering continues past the run so positions stay unique */}
             {rest.slice(0, showN).map((r, i) => callRow(r, picked + i))}
-            <AutoMore shown={showN} total={rest.length} step={LIST_STEP} onMore={() => setCallShow({ key: showKey, n: showN + LIST_STEP })} />
+            <AutoMore shown={showN} total={rest.length} step={QUEUE_STEP} auto={false} onMore={() => setCallShow({ key: showKey, n: showN + QUEUE_STEP })} />
             {!q && (activeFilter || attemptsTest || callListObj) && rest.length === 0 && (
               <div style={{ color: C.muted, fontSize: 13, padding: "14px 4px", textAlign: "center", lineHeight: 1.6 }}>
                 Nobody left in the queue matches {[callListObj ? `the ${listName(callListObj)} list` : "", activeFilter ? `“${activeFilter.label}”` : "", attemptsTest ? `${callAttempts.trim()} attempts` : ""].filter(Boolean).join(" with ")}.
@@ -21875,6 +21883,18 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
   const shownN = desktop ? 3 : 2;
   const moreAt = desktop ? 4 : 2;
   const [logsOpen, setLogsOpen] = useState(false);
+  const bodyRef = useRef(null);
+  /* why Log call can't go yet, and the field that needs you */
+  const needNext = !!(connected && picked && !closes.includes(picked.key));
+  const blocker = !outcome
+    ? { text: "Choose how it went", at: 'select[aria-label="How did it go"]' }
+    : needNext && !nextKind
+    ? { text: "Choose what happens next", at: 'select[aria-label="What happens next"]' }
+    : needNext && nextKind === "meeting" && !meetingDate
+    ? { text: "Pick the meeting date", at: 'input[type="date"]' }
+    : needNext && nextKind === "callback" && !callbackDays
+    ? { text: "Pick when to call back", at: "[data-callback-days]" }
+    : null;
   return (
     <div
       data-call-card
@@ -21890,485 +21910,493 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
       {logsOpen && <CallLogsModal contact={contact} company={company} calls={past} onClose={() => setLogsOpen(false)} />}
       <div
         onClick={(e) => e.stopPropagation()}
-        style={{ width: "100%", maxWidth: 440, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box", maxHeight: "86vh", overflowY: "auto" }}
+        style={{ width: "100%", maxWidth: 440, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, boxSizing: "border-box", maxHeight: "86vh", display: "flex", flexDirection: "column", overflow: "hidden" }}
       >
-        <div style={{ fontFamily: sans, fontSize: 16, fontWeight: 800, color: C.ink }}>☎ Log a call</div>
-        <div style={{ fontSize: 12, color: C.muted, marginBottom: 4 }}>
-          {contact.name || "Unnamed contact"}
-          {contact.position ? ` · ${contact.position}` : ""}
-          {company ? ` · ${company}` : ""}
-        </div>
-        {contact.phone ? (
-          <a href={`tel:${contact.phone}`} style={{ display: "inline-block", fontFamily: mono, fontSize: 13, color: C.blue, textDecoration: "none", marginBottom: 12 }}>
-            {contact.phone} →
-          </a>
-        ) : (
-          <div style={{ fontSize: 11, color: C.amber, marginBottom: 12 }}>No phone number saved for this contact.</div>
-        )}
-
-        {cad && cad.ch === "call" && (
-          <div style={{ background: "rgba(245,185,66,0.07)", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "7px 10px", marginBottom: 10, fontSize: 11, color: C.ink, lineHeight: 1.5 }}>
-            🔁 {cad.label} ({cad.index + 1}/{cad.total})
-            {cad.window ? ` · aim for their ${halfLabel(cad.window)}` : ""}
-            {cad.vm && <div style={{ color: C.muted }}>No answer? Leave a voicemail — about 20 seconds: your name, one reason they&apos;d care, your number twice. Log it as “Voicemail”.</div>}
+        {/* the card scrolls; Log call and Cancel stay put below it */}
+        <div data-call-card-body ref={bodyRef} style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", padding: "18px 18px 8px" }}>
+          <div style={{ fontFamily: sans, fontSize: 16, fontWeight: 800, color: C.ink }}>☎ Log a call</div>
+          <div style={{ fontSize: 12, color: C.muted, marginBottom: 4 }}>
+            {contact.name || "Unnamed contact"}
+            {contact.position ? ` · ${contact.position}` : ""}
+            {company ? ` · ${company}` : ""}
           </div>
-        )}
-        {past.length > 0 && (
-          <div data-past-calls={past.length} style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 10px", marginBottom: 12 }}>
-            <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 4 }}>
-              {past.length} PREVIOUS CALL{past.length === 1 ? "" : "S"}
+          {contact.phone ? (
+            <a href={`tel:${contact.phone}`} style={{ display: "inline-block", fontFamily: mono, fontSize: 13, color: C.blue, textDecoration: "none", marginBottom: 12 }}>
+              {contact.phone} →
+            </a>
+          ) : (
+            <div style={{ fontSize: 11, color: C.amber, marginBottom: 12 }}>No phone number saved for this contact.</div>
+          )}
+
+          {cad && cad.ch === "call" && (
+            <div style={{ background: "rgba(245,185,66,0.07)", border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "7px 10px", marginBottom: 10, fontSize: 11, color: C.ink, lineHeight: 1.5 }}>
+              🔁 {cad.label} ({cad.index + 1}/{cad.total})
+              {cad.window ? ` · aim for their ${halfLabel(cad.window)}` : ""}
+              {cad.vm && <div style={{ color: C.muted }}>No answer? Leave a voicemail — about 20 seconds: your name, one reason they&apos;d care, your number twice. Log it as “Voicemail”.</div>}
             </div>
-            {past.slice(0, shownN).map((t) => (
-              <div key={t.id} data-past-call={t.id} style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 2 }}>
-                <div style={desktop ? undefined : CLAMP2}>
-                  {t.date} — {t.note || "call"}
-                </div>
-                {tpMemo(t) && (
-                  <div style={{ display: "flex", gap: 5, alignItems: "flex-start", color: C.ink }}>
-                    <span style={{ paddingTop: 2, flexShrink: 0 }}>
-                      <TpNoteIcon on size={10} />
-                    </span>
-                    <span style={{ minWidth: 0, ...(desktop ? null : CLAMP2) }}>{tpMemo(t)}</span>
+          )}
+          {past.length > 0 && (
+            <div data-past-calls={past.length} style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 10px", marginBottom: 12 }}>
+              <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 4 }}>
+                {past.length} PREVIOUS CALL{past.length === 1 ? "" : "S"}
+              </div>
+              {past.slice(0, shownN).map((t) => (
+                <div key={t.id} data-past-call={t.id} style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 2 }}>
+                  <div style={desktop ? undefined : CLAMP2}>
+                    {t.date} — {t.note || "call"}
                   </div>
-                )}
-              </div>
-            ))}
-            {past.length >= moreAt && (
-              <button
-                type="button"
-                data-past-more
-                onClick={() => setLogsOpen(true)}
-                style={{ display: "block", width: "100%", marginTop: 6, background: "transparent", border: `1px solid ${C.panelEdge}`, borderRadius: 8, color: C.blue, fontSize: 12, fontWeight: 700, padding: "8px 10px", cursor: "pointer", textAlign: "center" }}
-              >
-                See more · all {past.length} calls
-              </button>
-            )}
-          </div>
-        )}
-
-        <Label>Who called?</Label>
-        <div style={{ display: "flex", gap: 6, marginBottom: 4 }}>
-          {[
-            [false, "☎ I called them"],
-            [true, "↩ They called me back"],
-          ].map(([val, lab]) => {
-            const on = inbound === val;
-            return (
-              <button
-                key={lab}
-                data-who-called={val ? "them" : "me"}
-                onClick={() => {
-                  setInbound(val);
-                  if (val && outcome && !callOutcome(outcome)?.connects) setOutcome("");
-                  setConnectedPick(null);
-                }}
-                style={{ flex: 1, background: on ? "rgba(74,222,128,0.1)" : "transparent", border: `1px solid ${on ? C.green : C.panelEdge}`, color: on ? C.green : C.muted, borderRadius: 10, padding: "8px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
-              >
-                {lab}
-              </button>
-            );
-          })}
-        </div>
-        <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 12 }}>
-          {inbound
-            ? missed
-              ? `Answers your ${missed.date} call (${callOutcome(missed.outcome)?.label?.toLowerCase() || "no answer"}) — that one gets marked as returned. Counts as a conversation, not as one of your attempts.`
-              : "Counts as a conversation, not as one of your attempts."
-            : missed
-            ? `Did they ring you back after your ${missed.date} call? Pick "They called me back" so it's linked to it.`
-            : ""}
-        </div>
-        <Label>How did it go?</Label>
-        <div style={{ display: "flex", flexDirection: "column", gap: 5, marginBottom: 12 }}>
-          {outcomesShown.map((o) => {
-            const col = toneCol(o.tone);
-            const on = outcome === o.key;
-            return (
-              <button
-                key={o.key}
-                onClick={() => {
-                  setOutcome(o.key);
-                  /* a new outcome starts from its own default */
-                  setConnectedPick(null);
-                  /* "qualified" pre-picks its 60 days — still changeable below */
-                  if (o.autoCallback) setCallbackDays(o.autoCallback);
-                  else if (callOutcome(outcome)?.autoCallback && callbackDays === callOutcome(outcome).autoCallback) setCallbackDays(0);
-                }}
-                style={{
-                  textAlign: "left",
-                  background: on ? `${col}1f` : "transparent",
-                  border: `1px solid ${on ? col : C.panelEdge}`,
-                  color: on ? col : C.muted,
-                  borderRadius: 10,
-                  padding: "8px 11px",
-                  fontSize: 13,
-                  fontWeight: 700,
-                  cursor: "pointer",
-                }}
-              >
-                {on ? "◉" : "○"} {o.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* The line between an attempt and outreach. Only a connected call
-            stamps the contact date or counts anywhere as outreach, so it is
-            stated here rather than inferred silently. */}
-        {picked && !inbound && (
-          <button
-            onClick={() => !picked.fixed && setConnectedPick(!connected)}
-            disabled={picked.fixed}
-            style={{
-              width: "100%",
-              boxSizing: "border-box",
-              textAlign: "left",
-              background: connected ? "rgba(74,222,128,0.09)" : "transparent",
-              border: `1px solid ${connected ? C.green : C.panelEdge}`,
-              color: connected ? C.green : C.muted,
-              borderRadius: 10,
-              padding: "9px 12px",
-              fontSize: 13,
-              fontWeight: 700,
-              cursor: picked.fixed ? "default" : "pointer",
-              opacity: picked.fixed ? 0.75 : 1,
-              marginBottom: 4,
-            }}
-          >
-            {connected ? "☑ Connected on the phone" : "☐ Didn't connect on the phone"}
-          </button>
-        )}
-        {picked && !inbound && (
-          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 12 }}>
-            {connected
-              ? "Counts as outreach."
-              : "Logged as an attempt only — not counted as outreach."}
-            {picked.fixed ? "" : " Tap to change."}
-          </div>
-        )}
-
-        {/* only meaningful once you actually spoke — a voicemail or a
-            no-answer has no stages to have passed through */}
-        {picked && connected && (
-          <>
-            <Label>How far did the call get?</Label>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 12 }}>
-              {CALL_STAGES.map((st) => {
-                const on = stage === st.key;
-                return (
-                  <button
-                    key={st.key}
-                    onClick={() => setStage(st.key)}
-                    style={{
-                      textAlign: "left",
-                      background: on ? "rgba(96,165,250,0.12)" : "transparent",
-                      border: `1px solid ${on ? C.blue : C.panelEdge}`,
-                      color: on ? C.blue : C.muted,
-                      borderRadius: 10,
-                      padding: "7px 11px",
-                      fontSize: 13,
-                      fontWeight: 700,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {on ? "◉" : "○"} {st.label}
-                    <span style={{ fontSize: 11, fontWeight: 400, color: C.muted, marginLeft: 6 }}>{st.hint}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </>
-        )}
-
-        {/* Offered for every outcome that leaves the lead alive — a no-answer
-            or a gatekeeper block is precisely when you want to schedule the
-            retry, and gating this on a connection meant the outcomes that most
-            need a next attempt were the only ones that couldn't book one.
-            Only the closing outcomes are excluded. */}
-        {/* A conversation always ends with a next step — that's how someone
-            you spoke to stops slipping through. Required before saving. */}
-        {picked && connected && !closes.includes(picked.key) && (
-          <>
-            <Label>What happens next?</Label>
-            <ChipSelect
-              value={nextKind}
-              onChange={(e) => {
-                const k = e.target.value;
-                setNextKind(k);
-                if (k === "callback" && !callbackDays) setCallbackDays(picked.autoCallback || 3);
-                if (k !== "callback") setCallbackDays(0);
-              }}
-              ariaLabel="What happens next"
-              active={!!nextKind}
-              color={C.green}
-              label={NEXT_STEP_OPTIONS.find(([k]) => k === nextKind)?.[1] || "Choose the next step…"}
-              style={{ width: "100%", boxSizing: "border-box", fontSize: 13, padding: "10px 26px 10px 12px", borderRadius: 10, marginBottom: 6, background: nextKind ? "rgba(74,222,128,0.08)" : "transparent", border: `1px solid ${nextKind ? C.green : C.amber}` }}
-            >
-              <option value="">Choose the next step…</option>
-              {NEXT_STEP_OPTIONS.map(([k, lab]) => (
-                <option key={k} value={k} data-next-step={k}>
-                  {lab}
-                </option>
-              ))}
-            </ChipSelect>
-            {nextKind === "email" && (
-              <div style={{ display: "flex", gap: 5, alignItems: "center", marginBottom: 6 }}>
-                {[
-                  [0, "today"],
-                  [1, "tomorrow"],
-                  [2, "in 2 days"],
-                ].map(([d, lab]) => (
-                  <button key={d} onClick={() => setEmailDays(d)} style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "5px 10px", borderRadius: 14, cursor: "pointer", border: `1px solid ${emailDays === d ? C.amber : C.panelEdge}`, background: "transparent", color: emailDays === d ? C.amber : C.muted }}>
-                    {lab}
-                  </button>
-                ))}
-              </div>
-            )}
-            {nextKind === "meeting" && <input type="date" value={meetingDate} min={today()} onChange={(e) => setMeetingDate(e.target.value)} style={{ ...inputStyle, marginBottom: 6 }} />}
-            <div style={{ fontSize: 11, color: nextKind ? C.muted : C.amber, lineHeight: 1.5, marginBottom: 10 }}>
-              {!nextKind
-                ? "Pick one — every conversation ends with a next step."
-                : nextKind === "email"
-                ? `An email follow-up comes due ${emailDays === 0 ? "today" : addDays(today(), emailDays)} — the assistant can draft it from these notes.`
-                : nextKind === "meeting"
-                ? meetingDate
-                  ? `A confirmation email is due today, and the meeting shows up on ${meetingDate}.`
-                  : "Pick the meeting date."
-                : nextKind.startsWith("nurture:")
-                ? `They go on a ${nextKind.slice(8)}-day nurture plan.`
-                : nextKind === "close"
-                ? "Closes the lead — it leaves the queue and due lists."
-                : ""}
-            </div>
-          </>
-        )}
-        {/* bad data or blocked: no retry — what to do instead */}
-        {reach && (
-          <div data-log-reach={reach.key} style={{ background: reach.key === "bad" ? "rgba(248,113,113,0.07)" : "rgba(245,185,66,0.07)", border: `1px solid ${reach.key === "bad" ? C.red : C.amber}`, borderRadius: 10, padding: "9px 11px", marginBottom: 12 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 800, color: reach.key === "bad" ? C.red : C.amber }}>
-              {reach.icon} {reach.label}
-            </div>
-            {reach.key === "bad" && forApp ? (
-              /* an application carries on by email — a bad number doesn't end it */
-              <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
-                {contact.phone ? `${contact.phone} comes off the application (this call keeps it). ` : ""}The application carries on by email.
-              </div>
-            ) : reach.key === "bad" ? (
-              <>
-                <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, margin: "3px 0 8px" }}>
-                  {contact.phone ? `${contact.phone} comes off their record (this call keeps it). ` : ""}Research a new number, or close them?
+                  {tpMemo(t) && (
+                    <div style={{ display: "flex", gap: 5, alignItems: "flex-start", color: C.ink }}>
+                      <span style={{ paddingTop: 2, flexShrink: 0 }}>
+                        <TpNoteIcon on size={10} />
+                      </span>
+                      <span style={{ minWidth: 0, ...(desktop ? null : CLAMP2) }}>{tpMemo(t)}</span>
+                    </div>
+                  )}
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
+              ))}
+              {past.length >= moreAt && (
+                <button
+                  type="button"
+                  data-past-more
+                  onClick={() => setLogsOpen(true)}
+                  style={{ display: "block", width: "100%", marginTop: 6, background: "transparent", border: `1px solid ${C.panelEdge}`, borderRadius: 8, color: C.blue, fontSize: 12, fontWeight: 700, padding: "8px 10px", cursor: "pointer", textAlign: "center" }}
+                >
+                  See more · all {past.length} calls
+                </button>
+              )}
+            </div>
+          )}
+
+          <Label>Who called?</Label>
+          <div style={{ display: "flex", gap: 6, marginBottom: 4 }}>
+            {[
+              [false, "☎ I called them"],
+              [true, "↩ They called me back"],
+            ].map(([val, lab]) => {
+              const on = inbound === val;
+              return (
+                <button
+                  key={lab}
+                  data-who-called={val ? "them" : "me"}
+                  onClick={() => {
+                    setInbound(val);
+                    if (val && outcome && !callOutcome(outcome)?.connects) setOutcome("");
+                    setConnectedPick(null);
+                  }}
+                  style={{ flex: 1, background: on ? "rgba(74,222,128,0.1)" : "transparent", border: `1px solid ${on ? C.green : C.panelEdge}`, color: on ? C.green : C.muted, borderRadius: 10, padding: "8px 10px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}
+                >
+                  {lab}
+                </button>
+              );
+            })}
+          </div>
+          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 12 }}>
+            {inbound
+              ? missed
+                ? `Answers your ${missed.date} call (${callOutcome(missed.outcome)?.label?.toLowerCase() || "no answer"}) — that one gets marked as returned. Counts as a conversation, not as one of your attempts.`
+                : "Counts as a conversation, not as one of your attempts."
+              : missed
+              ? `Did they ring you back after your ${missed.date} call? Pick "They called me back" so it's linked to it.`
+              : ""}
+          </div>
+          <Label>How did it go?</Label>
+          <ChipSelect
+            value={outcome}
+            onChange={(e) => {
+              const k = e.target.value;
+              setOutcome(k);
+              /* a new outcome starts from its own default */
+              setConnectedPick(null);
+              /* "qualified" pre-picks its 60 days — still changeable below */
+              const o = callOutcome(k);
+              if (o?.autoCallback) setCallbackDays(o.autoCallback);
+              else if (callOutcome(outcome)?.autoCallback && callbackDays === callOutcome(outcome).autoCallback) setCallbackDays(0);
+            }}
+            ariaLabel="How did it go"
+            active={!!picked}
+            color={picked ? toneCol(picked.tone) : C.amber}
+            label={picked ? picked.label : "Choose how it went…"}
+            style={{ width: "100%", boxSizing: "border-box", fontSize: 13, padding: "10px 26px 10px 12px", borderRadius: 10, marginBottom: 12, background: picked ? `${toneCol(picked.tone)}14` : "transparent", border: `1px solid ${picked ? toneCol(picked.tone) : C.amber}` }}
+          >
+            <option value="">Choose how it went…</option>
+            {/* grouped by what it means, so the list reads at a glance */}
+            {CALL_OUTCOME_GROUPS.map((g) => {
+              const os = g.keys.map((k) => outcomesShown.find((o) => o.key === k)).filter(Boolean);
+              return os.length ? (
+                <optgroup key={g.label} label={g.label}>
+                  {os.map((o) => (
+                    <option key={o.key} value={o.key}>
+                      {o.label}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null;
+            })}
+          </ChipSelect>
+
+          {/* The line between an attempt and outreach. Only a connected call
+              stamps the contact date or counts anywhere as outreach, so it is
+              stated here rather than inferred silently. */}
+          {picked && !inbound && (
+            <button
+              onClick={() => !picked.fixed && setConnectedPick(!connected)}
+              disabled={picked.fixed}
+              style={{
+                width: "100%",
+                boxSizing: "border-box",
+                textAlign: "left",
+                background: connected ? "rgba(74,222,128,0.09)" : "transparent",
+                border: `1px solid ${connected ? C.green : C.panelEdge}`,
+                color: connected ? C.green : C.muted,
+                borderRadius: 10,
+                padding: "9px 12px",
+                fontSize: 13,
+                fontWeight: 700,
+                cursor: picked.fixed ? "default" : "pointer",
+                opacity: picked.fixed ? 0.75 : 1,
+                marginBottom: 4,
+              }}
+            >
+              {connected ? "☑ Connected on the phone" : "☐ Didn't connect on the phone"}
+            </button>
+          )}
+          {picked && !inbound && (
+            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 12 }}>
+              {connected
+                ? "Counts as outreach."
+                : "Logged as an attempt only — not counted as outreach."}
+              {picked.fixed ? "" : " Tap to change."}
+            </div>
+          )}
+
+          {/* only meaningful once you actually spoke — a voicemail or a
+              no-answer has no stages to have passed through */}
+          {picked && connected && (
+            <>
+              <Label>How far did the call get?</Label>
+              <ChipSelect
+                value={stage}
+                onChange={(e) => setStage(e.target.value)}
+                ariaLabel="How far did the call get"
+                active={!!stage}
+                color={C.blue}
+                label={callStage(stage)?.label || "Choose how far it got…"}
+                style={{ width: "100%", boxSizing: "border-box", fontSize: 13, padding: "10px 26px 10px 12px", borderRadius: 10, marginBottom: stage ? 4 : 12, background: stage ? "rgba(96,165,250,0.1)" : "transparent", border: `1px solid ${stage ? C.blue : C.panelEdge}` }}
+              >
+                <option value="">Choose how far it got…</option>
+                {CALL_STAGES.map((st) => (
+                  <option key={st.key} value={st.key}>
+                    {st.label} — {st.hint}
+                  </option>
+                ))}
+              </ChipSelect>
+              {stage && <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 12 }}>{callStage(stage)?.hint}</div>}
+            </>
+          )}
+
+          {/* Offered for every outcome that leaves the lead alive — a no-answer
+              or a gatekeeper block is precisely when you want to schedule the
+              retry, and gating this on a connection meant the outcomes that most
+              need a next attempt were the only ones that couldn't book one.
+              Only the closing outcomes are excluded. */}
+          {/* A conversation always ends with a next step — that's how someone
+              you spoke to stops slipping through. Required before saving. */}
+          {picked && connected && !closes.includes(picked.key) && (
+            <>
+              <Label>What happens next?</Label>
+              <ChipSelect
+                value={nextKind}
+                onChange={(e) => {
+                  const k = e.target.value;
+                  setNextKind(k);
+                  if (k === "callback" && !callbackDays) setCallbackDays(picked.autoCallback || 3);
+                  if (k !== "callback") setCallbackDays(0);
+                }}
+                ariaLabel="What happens next"
+                active={!!nextKind}
+                color={C.green}
+                label={NEXT_STEP_OPTIONS.find(([k]) => k === nextKind)?.[1] || "Choose the next step…"}
+                style={{ width: "100%", boxSizing: "border-box", fontSize: 13, padding: "10px 26px 10px 12px", borderRadius: 10, marginBottom: 6, background: nextKind ? "rgba(74,222,128,0.08)" : "transparent", border: `1px solid ${nextKind ? C.green : C.amber}` }}
+              >
+                <option value="">Choose the next step…</option>
+                {NEXT_STEP_OPTIONS.map(([k, lab]) => (
+                  <option key={k} value={k} data-next-step={k}>
+                    {lab}
+                  </option>
+                ))}
+              </ChipSelect>
+              {nextKind === "email" && (
+                <div style={{ display: "flex", gap: 5, alignItems: "center", marginBottom: 6 }}>
                   {[
-                    ["research", "🔎 Research a new number"],
-                    ["close", "✕ Close the lead"],
-                  ].map(([k, lab]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      data-bad-choice={k}
-                      aria-pressed={badChoice === k}
-                      onClick={() => setBadChoice(k)}
-                      style={{ flex: 1, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "8px 6px", borderRadius: 10, cursor: "pointer", border: `1px solid ${badChoice === k ? C.red : C.panelEdge}`, background: badChoice === k ? "rgba(248,113,113,0.12)" : "transparent", color: badChoice === k ? C.red : C.muted }}
-                    >
+                    [0, "today"],
+                    [1, "tomorrow"],
+                    [2, "in 2 days"],
+                  ].map(([d, lab]) => (
+                    <button key={d} onClick={() => setEmailDays(d)} style={{ fontFamily: sans, fontSize: 11, fontWeight: 700, padding: "5px 10px", borderRadius: 14, cursor: "pointer", border: `1px solid ${emailDays === d ? C.amber : C.panelEdge}`, background: "transparent", color: emailDays === d ? C.amber : C.muted }}>
                       {lab}
                     </button>
                   ))}
                 </div>
-                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 6 }}>
-                  {badChoice === "close" ? "Closes the lead — it leaves the queue and due lists." : "They wait in CRM → Can't reach → Bad data until you add a new number, then they're back in the queue."}
-                </div>
-              </>
-            ) : (
-              <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
-                📵 Calls are off for them — email or LinkedIn only. They leave the call queue and runs; a cadence skips its calls and carries on with the emails and LinkedIn. A different number later (their mobile, say) makes them callable again.
+              )}
+              {nextKind === "meeting" && <input type="date" value={meetingDate} min={today()} onChange={(e) => setMeetingDate(e.target.value)} style={{ ...inputStyle, marginBottom: 6 }} />}
+              <div style={{ fontSize: 11, color: nextKind ? C.muted : C.amber, lineHeight: 1.5, marginBottom: 10 }}>
+                {!nextKind
+                  ? "Pick one — every conversation ends with a next step."
+                  : nextKind === "email"
+                  ? `An email follow-up comes due ${emailDays === 0 ? "today" : addDays(today(), emailDays)} — the assistant can draft it from these notes.`
+                  : nextKind === "meeting"
+                  ? meetingDate
+                    ? `A confirmation email is due today, and the meeting shows up on ${meetingDate}.`
+                    : "Pick the meeting date."
+                  : nextKind.startsWith("nurture:")
+                  ? `They go on a ${nextKind.slice(8)}-day nurture plan.`
+                  : nextKind === "close"
+                  ? "Closes the lead — it leaves the queue and due lists."
+                  : ""}
               </div>
-            )}
-          </div>
-        )}
-        {picked && !reach && !closes.includes(picked.key) && (!connected || nextKind === "callback") && (
-          <>
-            <Label>{connected ? "Call back in…" : cad ? "Try again in… (your cadence decides if you don't)" : "Try again in…"}</Label>
-            <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginBottom: 4 }}>
-              {/* an unanswered call is often worth retrying tomorrow at a
-                  different time of day, which a 3-day minimum can't express */}
-              {[0, ...(connected ? CALLBACK_DAYS : [1, 2, ...CALLBACK_DAYS])].map((d) => {
-                const on = callbackDays === d;
-                return (
-                  <button
-                    key={d}
-                    onClick={() => setCallbackDays(d)}
-                    style={{
-                      fontFamily: sans,
-                      fontSize: 12,
-                      fontWeight: 700,
-                      padding: "6px 11px",
-                      borderRadius: 16,
-                      cursor: "pointer",
-                      border: `1px solid ${on ? C.amber : C.panelEdge}`,
-                      background: on ? "rgba(245,185,66,0.12)" : "transparent",
-                      color: on ? C.amber : C.muted,
-                    }}
-                  >
-                    {d === 0 ? "No date" : `${d}d`}
-                  </button>
-                );
-              })}
+            </>
+          )}
+          {/* bad data or blocked: no retry — what to do instead */}
+          {reach && (
+            <div data-log-reach={reach.key} style={{ background: reach.key === "bad" ? "rgba(248,113,113,0.07)" : "rgba(245,185,66,0.07)", border: `1px solid ${reach.key === "bad" ? C.red : C.amber}`, borderRadius: 10, padding: "9px 11px", marginBottom: 12 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 800, color: reach.key === "bad" ? C.red : C.amber }}>
+                {reach.icon} {reach.label}
+              </div>
+              {reach.key === "bad" && forApp ? (
+                /* an application carries on by email — a bad number doesn't end it */
+                <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
+                  {contact.phone ? `${contact.phone} comes off the application (this call keeps it). ` : ""}The application carries on by email.
+                </div>
+              ) : reach.key === "bad" ? (
+                <>
+                  <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, margin: "3px 0 8px" }}>
+                    {contact.phone ? `${contact.phone} comes off their record (this call keeps it). ` : ""}Research a new number, or close them?
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {[
+                      ["research", "🔎 Research a new number"],
+                      ["close", "✕ Close the lead"],
+                    ].map(([k, lab]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        data-bad-choice={k}
+                        aria-pressed={badChoice === k}
+                        onClick={() => setBadChoice(k)}
+                        style={{ flex: 1, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "8px 6px", borderRadius: 10, cursor: "pointer", border: `1px solid ${badChoice === k ? C.red : C.panelEdge}`, background: badChoice === k ? "rgba(248,113,113,0.12)" : "transparent", color: badChoice === k ? C.red : C.muted }}
+                      >
+                        {lab}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 6 }}>
+                    {badChoice === "close" ? "Closes the lead — it leaves the queue and due lists." : "They wait in CRM → Can't reach → Bad data until you add a new number, then they're back in the queue."}
+                  </div>
+                </>
+              ) : (
+                <div style={{ fontSize: 11.5, color: C.ink, lineHeight: 1.5, marginTop: 3 }}>
+                  📵 Calls are off for them — email or LinkedIn only. They leave the call queue and runs; a cadence skips its calls and carries on with the emails and LinkedIn. A different number later (their mobile, say) makes them callable again.
+                </div>
+              )}
             </div>
-            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 12 }}>
-              {!connected && cad
-                ? callbackDays
-                  ? `Moves the cadence's next step to ${addDays(today(), callbackDays)}.`
-                  : `🔁 Cadence: next is ${(() => {
-                      const def = cad.def;
-                      const ni = cad.ch === "call" ? cad.index + 1 : cad.index;
-                      const st2 = ni < def.steps.length ? def.steps[ni] : null;
-                      const when = cad.ch === "call" ? cadenceDueAfter(def, cad.index, today()) : cad.due;
-                      return st2 ? `${st2.label.toLowerCase()}, on ${when}` : `a last call on ${when}`;
-                    })()} — no need to pick a date.`
-                : callbackDays
-                ? `Adds a follow-up due ${addDays(today(), callbackDays)} so it comes back in your due queue.`
-                : connected
-                ? "No call-back scheduled — this call just gets logged."
-                : "No retry scheduled — without a date this attempt is easy to forget about."}
+          )}
+          {picked && !reach && !closes.includes(picked.key) && (!connected || nextKind === "callback") && (
+            <>
+              <Label>{connected ? "Call back in…" : cad ? "Try again in… (your cadence decides if you don't)" : "Try again in…"}</Label>
+              <div data-callback-days style={{ display: "flex", gap: 5, flexWrap: "wrap", marginBottom: 4 }}>
+                {/* an unanswered call is often worth retrying tomorrow at a
+                    different time of day, which a 3-day minimum can't express */}
+                {[0, ...(connected ? CALLBACK_DAYS : [1, 2, ...CALLBACK_DAYS])].map((d) => {
+                  const on = callbackDays === d;
+                  return (
+                    <button
+                      key={d}
+                      onClick={() => setCallbackDays(d)}
+                      style={{
+                        fontFamily: sans,
+                        fontSize: 12,
+                        fontWeight: 700,
+                        padding: "6px 11px",
+                        borderRadius: 16,
+                        cursor: "pointer",
+                        border: `1px solid ${on ? C.amber : C.panelEdge}`,
+                        background: on ? "rgba(245,185,66,0.12)" : "transparent",
+                        color: on ? C.amber : C.muted,
+                      }}
+                    >
+                      {d === 0 ? "No date" : `${d}d`}
+                    </button>
+                  );
+                })}
+              </div>
+              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 12 }}>
+                {!connected && cad
+                  ? callbackDays
+                    ? `Moves the cadence's next step to ${addDays(today(), callbackDays)}.`
+                    : `🔁 Cadence: next is ${(() => {
+                        const def = cad.def;
+                        const ni = cad.ch === "call" ? cad.index + 1 : cad.index;
+                        const st2 = ni < def.steps.length ? def.steps[ni] : null;
+                        const when = cad.ch === "call" ? cadenceDueAfter(def, cad.index, today()) : cad.due;
+                        return st2 ? `${st2.label.toLowerCase()}, on ${when}` : `a last call on ${when}`;
+                      })()} — no need to pick a date.`
+                  : callbackDays
+                  ? `Adds a follow-up due ${addDays(today(), callbackDays)} so it comes back in your due queue.`
+                  : connected
+                  ? "No call-back scheduled — this call just gets logged."
+                  : "No retry scheduled — without a date this attempt is easy to forget about."}
+              </div>
+            </>
+          )}
+
+          {/* how keen they sounded — the latest read replaces the last */}
+          {picked && (
+            <>
+              <Label>Lead temperature</Label>
+              <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+                {LEAD_TEMPS.map((t) => {
+                  const on = temperature === t.key;
+                  const col = toneCol(t.tone);
+                  return (
+                    <button
+                      key={t.key}
+                      onClick={() => setTemperature(on ? "" : t.key)}
+                      style={{
+                        flex: 1,
+                        fontFamily: sans,
+                        fontSize: 13,
+                        fontWeight: 700,
+                        padding: "8px 6px",
+                        borderRadius: 10,
+                        cursor: "pointer",
+                        border: `1px solid ${on ? col : C.panelEdge}`,
+                        background: on ? `${col}1f` : "transparent",
+                        color: on ? col : C.muted,
+                      }}
+                    >
+                      {t.icon} {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {/* a request you'll want to see again when you sit down to write */}
+          {picked && connected && (
+            <button
+              onClick={() => {
+                if (!wantsEmail && !nextKind) setNextKind("email");
+                setWantsEmail(!wantsEmail);
+              }}
+              style={{
+                width: "100%",
+                boxSizing: "border-box",
+                textAlign: "left",
+                background: wantsEmail ? "rgba(125,176,247,0.1)" : "transparent",
+                border: `1px solid ${wantsEmail ? C.blue : C.panelEdge}`,
+                color: wantsEmail ? C.blue : C.muted,
+                borderRadius: 10,
+                padding: "9px 12px",
+                fontSize: 13,
+                fontWeight: 700,
+                cursor: "pointer",
+                marginBottom: 12,
+              }}
+            >
+              {wantsEmail ? "☑" : "☐"} 📧 They asked me to email them
+            </button>
+          )}
+
+          <Label>Notes</Label>
+          <textarea
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="What was said, who to ask for, when to try again…"
+            style={{ ...inputStyle, minHeight: 84, resize: "vertical", fontSize: 13, marginBottom: 10 }}
+          />
+
+          {/* Any logged call can clear the pending phone follow-up, so a
+              no-answer doesn't sit in the due list forever — but one that
+              didn't connect is recorded as tried, not as outreach. Still a
+              toggle, for when you'd rather keep it due. */}
+          {picked && nextUnticked !== -1 && (
+            <button
+              onClick={() => setTickFollowUp((v) => !v)}
+              style={{
+                width: "100%",
+                boxSizing: "border-box",
+                textAlign: "left",
+                background: tickFollowUp ? "rgba(74,222,128,0.09)" : "transparent",
+                border: `1px solid ${tickFollowUp ? C.green : C.panelEdge}`,
+                color: tickFollowUp ? C.green : C.muted,
+                borderRadius: 10,
+                padding: "9px 12px",
+                fontSize: 13,
+                cursor: "pointer",
+                marginBottom: 10,
+              }}
+            >
+              {tickFollowUp ? "☑" : "☐"} Also tick phone follow-up {phonePos}
+            </button>
+          )}
+          {picked && !connected && tickFollowUp && nextUnticked !== -1 && (
+            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
+              You didn&apos;t reach them, so phone follow-up {phonePos} is marked as tried rather than done — it leaves your due list but isn&apos;t counted as outreach. Untick
+              above to keep it due. Your email follow-ups are untouched either way.
             </div>
-          </>
-        )}
-
-        {/* how keen they sounded — the latest read replaces the last */}
-        {picked && (
-          <>
-            <Label>Lead temperature</Label>
-            <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
-              {LEAD_TEMPS.map((t) => {
-                const on = temperature === t.key;
-                const col = toneCol(t.tone);
-                return (
-                  <button
-                    key={t.key}
-                    onClick={() => setTemperature(on ? "" : t.key)}
-                    style={{
-                      flex: 1,
-                      fontFamily: sans,
-                      fontSize: 13,
-                      fontWeight: 700,
-                      padding: "8px 6px",
-                      borderRadius: 10,
-                      cursor: "pointer",
-                      border: `1px solid ${on ? col : C.panelEdge}`,
-                      background: on ? `${col}1f` : "transparent",
-                      color: on ? col : C.muted,
-                    }}
-                  >
-                    {t.icon} {t.label}
-                  </button>
-                );
-              })}
+          )}
+          {picked && nextUnticked === -1 && (
+            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
+              No phone follow-up is pending, so this logs as a touch point only. Email follow-ups are a separate track and aren&apos;t affected.
             </div>
-          </>
-        )}
-
-        {/* a request you'll want to see again when you sit down to write */}
-        {picked && connected && (
-          <button
-            onClick={() => {
-              if (!wantsEmail && !nextKind) setNextKind("email");
-              setWantsEmail(!wantsEmail);
-            }}
-            style={{
-              width: "100%",
-              boxSizing: "border-box",
-              textAlign: "left",
-              background: wantsEmail ? "rgba(125,176,247,0.1)" : "transparent",
-              border: `1px solid ${wantsEmail ? C.blue : C.panelEdge}`,
-              color: wantsEmail ? C.blue : C.muted,
-              borderRadius: 10,
-              padding: "9px 12px",
-              fontSize: 13,
-              fontWeight: 700,
-              cursor: "pointer",
-              marginBottom: 12,
-            }}
-          >
-            {wantsEmail ? "☑" : "☐"} 📧 They asked me to email them
-          </button>
-        )}
-
-        <Label>Notes</Label>
-        <textarea
-          value={notes}
-          onChange={(e) => setNotes(e.target.value)}
-          placeholder="What was said, who to ask for, when to try again…"
-          style={{ ...inputStyle, minHeight: 84, resize: "vertical", fontSize: 13, marginBottom: 10 }}
-        />
-
-        {/* Any logged call can clear the pending phone follow-up, so a
-            no-answer doesn't sit in the due list forever — but one that
-            didn't connect is recorded as tried, not as outreach. Still a
-            toggle, for when you'd rather keep it due. */}
-        {picked && nextUnticked !== -1 && (
-          <button
-            onClick={() => setTickFollowUp((v) => !v)}
-            style={{
-              width: "100%",
-              boxSizing: "border-box",
-              textAlign: "left",
-              background: tickFollowUp ? "rgba(74,222,128,0.09)" : "transparent",
-              border: `1px solid ${tickFollowUp ? C.green : C.panelEdge}`,
-              color: tickFollowUp ? C.green : C.muted,
-              borderRadius: 10,
-              padding: "9px 12px",
-              fontSize: 13,
-              cursor: "pointer",
-              marginBottom: 10,
-            }}
-          >
-            {tickFollowUp ? "☑" : "☐"} Also tick phone follow-up {phonePos}
-          </button>
-        )}
-        {picked && !connected && tickFollowUp && nextUnticked !== -1 && (
-          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
-            You didn&apos;t reach them, so phone follow-up {phonePos} is marked as tried rather than done — it leaves your due list but isn&apos;t counted as outreach. Untick
-            above to keep it due. Your email follow-ups are untouched either way.
+          )}
+          {picked && closes.includes(picked.key) && (
+            <div style={{ fontSize: 11, color: C.amber, lineHeight: 1.5, marginBottom: 10 }}>
+              This closes the lead, so it stops appearing in due lists and the nurture clock.
+            </div>
+          )}
+        </div>
+        <div data-call-card-foot style={{ flex: "none", padding: "10px 18px 16px", borderTop: `1px solid ${C.panelEdge}`, background: C.panel }}>
+          {/* what's still missing, when Log call can't go yet — a tap takes you there */}
+          {blocker && (
+            <button
+              type="button"
+              data-call-card-why
+              onClick={() => bodyRef.current?.querySelector(blocker.at)?.scrollIntoView({ block: "center", behavior: "smooth" })}
+              style={{ display: "block", width: "100%", background: "none", border: "none", padding: "0 0 8px", textAlign: "left", fontFamily: sans, fontSize: 11.5, fontWeight: 700, color: C.amber, cursor: "pointer" }}
+            >
+              {blocker.text} ↑
+            </button>
+          )}
+          <div style={{ display: "flex", gap: 8 }}>
+            <Btn ghost onClick={onClose} style={{ flex: 1 }}>
+              Cancel
+            </Btn>
+            <Btn
+              disabled={!!blocker}
+              onClick={() =>
+                onSave({
+                  outcome,
+                  notes,
+                  tickFollowUp,
+                  followUpIndex: nextUnticked,
+                  stage: connected ? (nextKind === "meeting" && !stage ? "booked" : stage) : "",
+                  callbackDays: connected && nextKind !== "callback" ? 0 : callbackDays,
+                  connected,
+                  temperature,
+                  wantsEmail: connected && wantsEmail,
+                  inbound,
+                  nextStep: connected && nextKind ? { kind: nextKind, ...(nextKind === "email" ? { days: emailDays } : {}), ...(nextKind === "meeting" ? { date: meetingDate } : {}) } : null,
+                  closeLead: !forApp && reach?.key === "bad" && badChoice === "close",
+                })
+              }
+              style={{ flex: 2 }}
+            >
+              Log call
+            </Btn>
           </div>
-        )}
-        {picked && nextUnticked === -1 && (
-          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
-            No phone follow-up is pending, so this logs as a touch point only. Email follow-ups are a separate track and aren&apos;t affected.
-          </div>
-        )}
-        {picked && closes.includes(picked.key) && (
-          <div style={{ fontSize: 11, color: C.amber, lineHeight: 1.5, marginBottom: 10 }}>
-            This closes the lead, so it stops appearing in due lists and the nurture clock.
-          </div>
-        )}
-
-        <div style={{ display: "flex", gap: 8 }}>
-          <Btn ghost onClick={onClose} style={{ flex: 1 }}>
-            Cancel
-          </Btn>
-          <Btn
-            disabled={!outcome || (connected && picked && !closes.includes(picked.key) && (!nextKind || (nextKind === "meeting" && !meetingDate) || (nextKind === "callback" && !callbackDays)))}
-            onClick={() =>
-              onSave({
-                outcome,
-                notes,
-                tickFollowUp,
-                followUpIndex: nextUnticked,
-                stage: connected ? (nextKind === "meeting" && !stage ? "booked" : stage) : "",
-                callbackDays: connected && nextKind !== "callback" ? 0 : callbackDays,
-                connected,
-                temperature,
-                wantsEmail: connected && wantsEmail,
-                inbound,
-                nextStep: connected && nextKind ? { kind: nextKind, ...(nextKind === "email" ? { days: emailDays } : {}), ...(nextKind === "meeting" ? { date: meetingDate } : {}) } : null,
-                closeLead: !forApp && reach?.key === "bad" && badChoice === "close",
-              })
-            }
-            style={{ flex: 2 }}
-          >
-            Log call
-          </Btn>
         </div>
       </div>
     </div>
@@ -34509,14 +34537,18 @@ function ToastView({ sig, bottom }) {
    bigger lists freeze on a phone. */
 const LIST_STEP = 30;
 const ROWS_STEP = 20; /* heavier rows (the applications sheet) */
-function AutoMore({ shown, total, step = LIST_STEP, onMore }) {
+/* the rest of the call queue: 50 at a time, filtered or not, and the next 50
+   only when you tap for them — not as you scroll */
+const QUEUE_STEP = 50;
+function AutoMore({ shown, total, step = LIST_STEP, onMore, auto = true }) {
   const ref = useRef(null);
   const more = useRef(onMore);
   more.current = onMore;
   const left = total - shown;
   useEffect(() => {
     const el = ref.current;
-    if (!el || left <= 0 || typeof IntersectionObserver === "undefined") return;
+    /* (auto off: only a tap shows more) */
+    if (!auto || !el || left <= 0 || typeof IntersectionObserver === "undefined") return;
     let fired = false;
     const io = new IntersectionObserver(
       (es) => {
@@ -34529,7 +34561,7 @@ function AutoMore({ shown, total, step = LIST_STEP, onMore }) {
     );
     io.observe(el);
     return () => io.disconnect();
-  }, [shown, total, left]);
+  }, [shown, total, left, auto]);
   if (left <= 0) return null;
   return (
     <button
