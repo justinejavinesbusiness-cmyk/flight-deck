@@ -16723,7 +16723,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                       data-run-break-extend
                       onClick={() => extendBreak(1)}
                       title="A minute more of break"
-                      style={{ padding: isDesktop ? "10px 12px" : "13px 12px", fontSize: isDesktop ? 13 : 14, fontFamily: sans, fontWeight: 700, lineHeight: 1.1, borderRadius: 12, border: `1px solid ${C.amber}`, background: "transparent", color: C.amber, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }}
+                      style={{ padding: isDesktop ? "10px 12px" : "13px 12px", fontSize: isDesktop ? 13 : 14, fontFamily: sans, fontWeight: 700, lineHeight: 1.1, borderRadius: 12, border: `1px solid ${C.amber}`, background: "transparent", color: C.amber, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 , ...(isDesktop ? {} : { width: "100%" }) }}
                     >
                       +1 min
                     </button>
@@ -16733,7 +16733,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                       type="button"
                       data-run-stop
                       onClick={() => setConfirmStopRun(true)}
-                      style={{ padding: isDesktop ? "10px 16px" : "13px 15px", fontSize: isDesktop ? 13 : 14, fontFamily: sans, fontWeight: 700, letterSpacing: "0.05em", lineHeight: 1.1, borderRadius: 12, border: `1px solid ${C.red}`, background: "transparent", color: C.red, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 }}
+                      style={{ padding: isDesktop ? "10px 16px" : "13px 15px", fontSize: isDesktop ? 13 : 14, fontFamily: sans, fontWeight: 700, letterSpacing: "0.05em", lineHeight: 1.1, borderRadius: 12, border: `1px solid ${C.red}`, background: "transparent", color: C.red, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0 , ...(!isDesktop && runSession?.breakUntil ? { width: "100%" } : {}) }}
                     >
                       ■ Stop
                     </button>
@@ -16770,13 +16770,21 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                     </div>
                   ) : (
                     <>
-                      {(playBtn || stopBtn) && (
-                        <div data-run-play-row style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
-                          {playBtn}
-                          {moreBtn}
-                          {stopBtn}
-                        </div>
-                      )}
+                      {(playBtn || stopBtn) &&
+                        (moreBtn ? (
+                          /* on a break three buttons don't fit one phone row: ▶ across
+                             the top, +1 min and Stop side by side under it */
+                          <div data-run-play-row style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                            {playBtn && <div style={{ gridColumn: "1 / -1", display: "flex" }}>{playBtn}</div>}
+                            {moreBtn}
+                            {stopBtn}
+                          </div>
+                        ) : (
+                          <div data-run-play-row style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
+                            {playBtn}
+                            {stopBtn}
+                          </div>
+                        ))}
                       <div style={{ display: "flex", gap: 6, justifyContent: "flex-end", flexWrap: "wrap" }}>{tools}</div>
                     </>
                   );
@@ -17162,6 +17170,15 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         input[type="date"]::-webkit-datetime-edit { padding: 0; }
         html, body { margin: 0; padding: 0; background: ${C.bg}; overflow-x: hidden; }
         button { -webkit-tap-highlight-color: transparent; }
+        /* CRM chat on a phone: holding a message opens Copy / Select text, so
+           the phone's own word selection would fight it — it's off inside
+           messages. Typing boxes in a card still select, and a link keeps
+           its own press-and-hold menu. */
+        @media (hover: none) and (pointer: coarse) {
+          [data-chat-bubble] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+          [data-chat-bubble] input, [data-chat-bubble] textarea { -webkit-user-select: text; user-select: text; }
+          [data-chat-bubble] a { -webkit-touch-callout: default; }
+        }
         /* desktop spreadsheets (CRM applications/accounts, Content) show a real
            horizontal scrollbar — wide tables need a visible, draggable handle,
            unlike the rest of the app which stays scrollbar-free */
@@ -22917,6 +22934,21 @@ function nurtureBrief(c) {
    the criteria, and this code finds the people. What you approve is the
    resulting list of names, counted and shown before anything changes.
    ============================================================ */
+/* ---- decision makers, by job title ----
+   Owners, founders, CEOs and the other chiefs, managing directors and
+   directors, general managers, heads of, partners, presidents and VPs —
+   read from the title, since contacts keep no seniority of their own. Not
+   their assistants ("EA to the CEO"), not managers, not a "principal
+   consultant", "product owner" or "chief of staff". */
+const DM_TITLE_RE = /\b(?:owner|co-?owner|proprietor|founder|co-?founder|cofounder|ceo|cxo|c[a-z]o|chief|president|vice[- ]president|vp|svp|evp|managing (?:director|partner)|md|director|general manager|gm|head|principal|partner|chair(?:man|woman|person)?|country manager|shareholder)\b/i;
+const DM_NOT_RE = /\b(?:assistant|ea|pa|intern|trainee|student|graduate|apprentice|junior|jr|former|retired|chief of staff)\b|\bex-|\bto (?:the )?(?:ceo|md|managing director|founder|director|owner|president|chief)\b/i;
+/* role words that aren't one here, unless a real one stands beside them */
+const DM_SOFT_RE = /\b(?:principal (?:consultant|engineer|architect|designer|developer|analyst|scientist|specialist|advisor|adviser)|partner(?:ships?)? (?:manager|success|marketing|account|program|development|executive|lead)|(?:product|process|account|service|data|business process) owner)\b/gi;
+function isDecisionMakerTitle(title) {
+  const t = String(title || "").trim();
+  if (!t || DM_NOT_RE.test(t) || !DM_TITLE_RE.test(t)) return false;
+  return DM_TITLE_RE.test(t.replace(DM_SOFT_RE, " "));
+}
 const CALL_CRITERIA_DOC = `{"type":"add_to_run_where","criteria":{ ...any of these, all must match... }}
   temperature: ["hot","warm","cold","none"]
   attemptsMin / attemptsMax: numbers (logged calls, connected or not; 0 = never called)
@@ -22935,11 +22967,12 @@ const CALL_CRITERIA_DOC = `{"type":"add_to_run_where","criteria":{ ...any of the
   lists: ["list name or id"]  (account is in any of these)
   industry: "text"  (account industry contains this)
   search: "text"  (name, position or company contains this)
+  decisionMaker: true  (owners, founders, CEOs and other chiefs, MDs, directors, GMs, heads of, partners, presidents, VPs — read from their job title) — ALWAYS when the user says "decision makers"
   phonePrefix: "+1"  (number starts with this code)   text: "words" (also searches email, notes, tags)
   phoneType: ["mobile","office","unknown"]  (what kind of number — the PHONE NUMBERS line and the phone column say who has which)
   callWindow: "callable"|"business"|"after"|"closed"  (their local time right now)
   order: "queue" (default: due, never-called, hottest, longest since last call) | "hottest" | "fewest_attempts" | "most_attempts" | "longest_since_call" | "mobile_first" (mobiles, then office lines, then unknown)
-  limit: N  (cap how many are added)
+  limit: N  (how many are added — ALWAYS set it when the user gives a number: "add 30 …" → "limit":30. Never add more than asked; the app checks)
   plus any find criteria (liStatus, touched / notTouched, dueFollowUp…) — reusing a find's criteria adds exactly the people it showed who can be called (a number, not closed, not DNC)`;
 const TEMP_RANK = { hot: 0, warm: 1, cold: 2 };
 const arr = (v) => (Array.isArray(v) ? v : v == null || v === "" ? [] : [v]).map((x) => String(x).trim().toLowerCase()).filter(Boolean);
@@ -23009,7 +23042,8 @@ function matchCallCriteria(st, crit = {}, { anyone = false } = {}) {
     .filter((r) => !tags.length || tagsOf(r.c).some((t) => tags.includes(t)))
     .filter((r) => !wantLists || (r.acc.listIds || []).some((id) => lists.includes(id)))
     .filter((r) => !industry || (r.acc.industry || "").toLowerCase().includes(industry))
-    .filter((r) => !search || `${r.c.name || ""} ${r.c.position || ""} ${r.acc.company || ""}`.toLowerCase().includes(search));
+    .filter((r) => !search || `${r.c.name || ""} ${r.c.position || ""} ${r.acc.company || ""}`.toLowerCase().includes(search))
+    .filter((r) => k.decisionMaker == null || k.decisionMaker === "" || isDecisionMakerTitle(r.c.position) === (k.decisionMaker === true || k.decisionMaker === "true"));
   const tempRank = (r) => TEMP_RANK[r.temp] ?? 3;
   const order = String(k.order || "queue");
   rows.sort((a, b) =>
@@ -23034,18 +23068,119 @@ function matchCallCriteria(st, crit = {}, { anyone = false } = {}) {
    through the find. Reusing a find's criteria then adds exactly the people
    that find showed — before, the parts it didn't know were dropped, and
    "add them to the run" meant everyone callable. */
-const CALL_CRIT_KEYS = new Set(["temperature", "attemptsMin", "attemptsMax", "connected", "lastOutcome", "lastStage", "callDue", "notCalledForDays", "touchesMin", "touchesMax", "writtenTouchesMin", "writtenTouchesMax", "sent", "wantsEmail", "qualified", "status", "tags", "lists", "industry", "search", "phonePrefix", "phoneType", "text", "callWindow", "order", "limit"]);
+const CALL_CRIT_KEYS = new Set(["temperature", "attemptsMin", "attemptsMax", "connected", "lastOutcome", "lastStage", "callDue", "notCalledForDays", "touchesMin", "touchesMax", "writtenTouchesMin", "writtenTouchesMax", "sent", "wantsEmail", "qualified", "status", "tags", "lists", "industry", "search", "phonePrefix", "phoneType", "text", "callWindow", "order", "limit", "decisionMaker"]);
 const findOnlyKeys = (crit) => Object.keys(crit || {}).filter((x) => !CALL_CRIT_KEYS.has(x) && crit[x] !== undefined && crit[x] !== null && crit[x] !== "");
 function callRowsWhere(st, crit = {}) {
   const k = crit && typeof crit === "object" ? crit : {};
-  if (!findOnlyKeys(k).length) return matchCallCriteria(st, k);
   const { limit, order, text, search, ...rest } = k;
-  const ok = new Set(findPeople(st, rest).map((p) => p.id));
-  let rows = matchCallCriteria(st, { ...k, limit: undefined }).filter((r) => ok.has(r.c.id));
+  let rows = matchCallCriteria(st, { ...k, limit: undefined });
+  if (findOnlyKeys(k).length) {
+    const ok = new Set(findPeople(st, rest).map((p) => p.id));
+    rows = rows.filter((r) => ok.has(r.c.id));
+  }
+  /* the limit counts the people who'll be added: DNC never are, so they
+     don't use it up — "add 30" adds 30 */
   const lim = num(limit);
-  if (lim != null && lim >= 0) rows = rows.slice(0, Math.round(lim));
+  if (lim != null && lim >= 0) {
+    let n = 0;
+    rows = rows.filter((r) => isDnc(r.c, r.acc) || n++ < Math.round(lim));
+  }
   return rows;
 }
+/* ---- the call-run adds, checked against what she asked for ----
+   The assistant writes the criteria; before anything is shown, the people
+   they'd add are checked against her own words. "Add 30" adds 30, not 88;
+   "decision makers" adds only decision makers; "never been called" nobody
+   who's been called; "+61" only +61 numbers; "mobiles" only mobiles. What
+   didn't hold is tightened, and the change says so on the card — "the 30
+   you asked for", "decision makers only". */
+const RUN_ADD_TYPES = new Set(["add_to_run_where", "add_to_run", "move_in_run"]);
+function runAskOf(text) {
+  const t = String(text || "");
+  const ask = {};
+  /* how many: "add 30", "30 people", "top 15", "put 20 in" — never "+61", "30 min" or "10am" */
+  const people = "(?:more |new |fresh |other |uncalled |never[- ]called )?(?:people|persons|contacts|leads|names|prospects|decision[- ]?makers|owners|founders|ceos|calls|numbers|msps|of them)\\b";
+  const n =
+    t.match(/\b(?:add|put|queue|load|pick|grab|get|find|choose|select|give me|line up|book)\s+(?:me\s+)?(?:the\s+)?(?:top\s+|next\s+|first\s+|another\s+)?(\d{1,3})(?![\d:.]|\s*(?:%|am\b|pm\b|mins?\b|minutes?\b|hrs?\b|hours?\b|days?\b|weeks?\b|months?\b))/i)?.[1] ??
+    t.match(new RegExp(`(?:^|[^+\\d])(\\d{1,3})\\s+${people}`, "i"))?.[1] ??
+    t.match(/\b(?:top|first|next)\s+(\d{1,3})\b/i)?.[1];
+  if (n && +n >= 1 && +n <= 500) ask.count = +n;
+  if (/\bdecision[- ]?makers?\b|\bc[- ]?(?:level|suite)\b|\bexecutives?\b|\bexecs\b|\bleadership\b|\bsenior leaders?\b/i.test(t)) ask.decisionMaker = true;
+  if (/\bnever[- ](?:been )?(?:called|rung)\b|\buncalled\b|\bnot (?:been )?called (?:yet|before)\b|\bhaven'?t (?:been )?called\b|\bno calls? yet\b/i.test(t)) ask.neverCalled = true;
+  const pre = t.match(/(?:^|[^\w+])\+(\d{1,3})(?!\d)(?!\s*(?:more|others?|people|contacts|leads|mins?|minutes|%))/);
+  if (pre) ask.prefix = `+${pre[1]}`;
+  if (/\bmobiles\b|\bmobile (?:numbers?|only|phones?)\b|\bonly mobiles?\b|\bwith (?:a )?mobile\b/i.test(t)) ask.mobile = true;
+  return ask;
+}
+/* what she asked for this time — past a "continue" to the ask it continues */
+function runAskText(history) {
+  const h = Array.isArray(history) ? history : [];
+  for (let k = h.length - 1; k >= 0; k--) {
+    const m = h[k];
+    if (m?.role !== "user") continue;
+    if (!AGENT_CONTINUE_RE.test(String(m.text || ""))) return String(m.text || "");
+  }
+  return "";
+}
+function guardRunAdds(st, actions, text) {
+  const list = Array.isArray(actions) ? actions : [];
+  const ask = runAskOf(text);
+  if (!Object.keys(ask).length || !list.some((a) => RUN_ADD_TYPES.has(a?.type))) return list;
+  let budget = ask.count ?? Infinity;
+  const fits = (r, c, acc) =>
+    (!ask.decisionMaker || isDecisionMakerTitle(c.position)) &&
+    (!ask.neverCalled || (r ? r.attempts : callStanding(c).count) === 0) &&
+    (!ask.prefix || phoneMatches(c.phone, ask.prefix)) &&
+    (!ask.mobile || (r ? r.phoneType : phoneKindOf(c, acc)) === "mobile");
+  return list.map((a) => {
+    if (!RUN_ADD_TYPES.has(a?.type)) return a;
+    const checked = [];
+    if (a.type === "add_to_run_where") {
+      const crit = { ...(a.criteria || {}) };
+      const rows0 = callRowsWhere(st, { ...crit, limit: undefined });
+      if (ask.decisionMaker && crit.decisionMaker == null && rows0.some((r) => !isDecisionMakerTitle(r.c.position))) {
+        crit.decisionMaker = true;
+        checked.push("decision makers only");
+      }
+      if (ask.neverCalled && rows0.some((r) => r.attempts > 0)) {
+        crit.attemptsMax = 0;
+        checked.push("never called only");
+      }
+      if (ask.prefix && rows0.some((r) => !phoneMatches(r.c.phone, ask.prefix))) {
+        crit.phonePrefix = ask.prefix;
+        checked.push(`${ask.prefix} numbers only`);
+      }
+      if (ask.mobile && rows0.some((r) => r.phoneType !== "mobile")) {
+        crit.phoneType = ["mobile"];
+        checked.push("mobiles only");
+      }
+      if (ask.count != null) {
+        const n = callRowsWhere(st, { ...crit, limit: undefined }).filter((r) => !isDnc(r.c, r.acc)).length;
+        const lim = num(crit.limit);
+        if (n > budget && (lim == null || lim > budget)) {
+          crit.limit = Math.max(0, budget);
+          checked.push(`the ${ask.count} you asked for`);
+        } else if (n < budget && budget === ask.count) checked.push(`only ${n} of the ${ask.count} you asked for match`);
+        budget -= Math.min(n, lim ?? Infinity, budget);
+      }
+      return checked.length ? { ...a, criteria: crit, checked } : a;
+    }
+    /* named people: the ones that don't fit what she asked are left out */
+    const ids = Array.isArray(a.contactIds) ? a.contactIds : [];
+    let kept = ids.filter((id) => {
+      const r = locateRecord(st, id);
+      return r?.kind !== "contact" || fits(null, r.c, r.acc);
+    });
+    if (kept.length < ids.length) checked.push(`${ids.length - kept.length} left out — not ${[ask.decisionMaker && "a decision maker", ask.neverCalled && "never called", ask.prefix && `a ${ask.prefix} number`, ask.mobile && "a mobile"].filter(Boolean).join(" / ")}`);
+    if (ask.count != null && kept.length > budget) {
+      kept = kept.slice(0, Math.max(0, budget));
+      checked.push(`the ${ask.count} you asked for`);
+    }
+    if (ask.count != null) budget -= kept.length;
+    return checked.length ? { ...a, contactIds: kept, checked } : a;
+  });
+}
+const checkedNote = (a) => (Array.isArray(a?.checked) && a.checked.length ? ` · ✓ as you asked: ${a.checked.join(" · ")}` : "");
 /* the criteria read back in words, so you can check the model understood you */
 function criteriaSummary(st, crit = {}) {
   return criteriaParts(st, crit).join(", ") || "anyone callable";
@@ -23079,6 +23214,8 @@ function criteriaParts(st, crit = {}) {
   if (arr(k.lists).length) parts.push(`in ${arr(k.lists).map((ref) => (findList(st, ref) ? listName(findList(st, ref)) : `unknown list “${ref}”`)).join(" / ")}`);
   if (k.industry) parts.push(`industry “${k.industry}”`);
   if (k.search) parts.push(`matching “${k.search}”`);
+  if (k.decisionMaker === true || k.decisionMaker === "true") parts.push("decision makers");
+  if (k.decisionMaker === false || k.decisionMaker === "false") parts.push("not decision makers");
   if (num(k.limit) != null) parts.push(`top ${num(k.limit)}`);
   return parts;
 }
@@ -24400,7 +24537,7 @@ const peopleAt = (accs) => accs.flatMap((a) => liveContacts(a).filter((c) => c.s
    explain and act on. Every rate carries its counts, and the checks that
    need a real sample wait until there is one.
    ============================================================ */
-const DM_TITLE_RE = /\b(owner|co-?founder|founder|ceo|cto|coo|cfo|cmo|cio|cro|chief|president|director|head|vp|vice[- ]president|partner|principal|managing|gm|general manager|proprietor)\b/i;
+/* decision-maker titles: isDecisionMakerTitle, the same test the assistant's criteria use */
 /* a LinkedIn status that means a request or message actually went out */
 const LI_SENT = ["requested", "connected", "declined", "withdrawn", "na", "blocked"];
 /* anything at all done toward them: a status, a LinkedIn request, any logged
@@ -24428,7 +24565,7 @@ function sizeBandOf(acc) {
   const n = num(acc?.employees) ?? parseInt(String(acc?.headcount || "").replace(/,/g, ""), 10);
   return Number.isFinite(n) && n > 0 ? SIZE_BANDS.find(([max]) => n <= max)[1] : "unknown";
 }
-const titleKindOf = (c) => (DM_TITLE_RE.test(c?.position || "") ? "decision-maker titles" : (c?.position || "").trim() ? "other titles" : "no title");
+const titleKindOf = (c) => (isDecisionMakerTitle(c?.position) ? "decision-maker titles" : (c?.position || "").trim() ? "other titles" : "no title");
 /* one contact, read once for everything below */
 function contactFacts(acc, c) {
   const tps = (c.touchpoints || []).filter((x) => !isEngagementTouch(x));
@@ -24603,7 +24740,7 @@ function computeAnalytics(st, ids, label, criteria) {
     noContacts: accRows.filter((r) => !r.live.length).length,
     neverWorked: activeAccs.filter((r) => r.live.length && !r.live.some(contactWorked)).length,
     withContacts: activeAccs.filter((r) => r.live.length).length,
-    noDecisionMaker: accRows.filter((r) => r.live.length && !r.live.some((c) => DM_TITLE_RE.test(c.position || ""))).length,
+    noDecisionMaker: accRows.filter((r) => r.live.length && !r.live.some((c) => isDecisionMakerTitle(c.position))).length,
     noIndustry: accRows.filter((r) => !(r.acc.industry || "").trim()).length,
     noHeadcount: accRows.filter((r) => sizeBandOf(r.acc) === "unknown").length,
     noWebsite: accRows.filter((r) => !(r.acc.website || "").trim()).length,
@@ -25829,7 +25966,7 @@ EVERY tool round must show the user something — they see it straight away, not
 Don't repeat a query you've already run, and stop calling tools as soon as you can answer.
 - {"tool":"query","criteria":{ same as find },"limit":40}   → full detail (notes, every recent touch point with its note, calls and what was said, follow-ups, email requests) for everyone matching, plus the total count
 - {"tool":"get","ids":["<contact, lead or account id>"]}   → the same full detail for specific records (an account returns its notes and each contact)
-- {"tool":"stats","criteria":{ same as find },"by":"status"|"temperature"|"lastOutcome"|"lastStage"|"company"|"industry"|"list"|"timezone"|"callWindow"|"tag"|"nurturePlan"|"quietState"|"cadence"}   → counts per group
+- {"tool":"stats","criteria":{ same as find },"by":"status"|"temperature"|"lastOutcome"|"lastStage"|"company"|"industry"|"list"|"timezone"|"callWindow"|"tag"|"nurturePlan"|"quietState"|"cadence"|"role"}   → counts per group
 - {"tool":"projection","target":2,"by":"YYYY-MM-DD","pace":120,"per":"week","volume":{"stage":"dials","n":5000},"rates":{"<stage id or name>":12},"spans":[{"from":"dials","to":"meetings","rate":2}],"jobs":{"target":1,"by":"YYYY-MM-DD","pace":15,"rates":{"interviews":40}}}   → a WHAT-IF on top of the user's saved projection (any field optional; rates in %; pace = top-of-funnel units per "per" — day, week or month; volume = a one-off total at a stage; spans = a rate across stages), both ways — on their actuals and on their projection: what one win takes, the closing rate, a month at that pace, the target date. Nothing is saved. Use it for every "what if I…", "how many dials to get 2 clients by March", "if my connect rate were 15%" — never work projections out yourself.
 - {"tool":"nurture","criteria":{ same as find — leave it out for everyone going quiet, gone cold, in nurture or done with a cadence },"limit":40}   → each person's whole nurture and cadence picture: the plan, its cycle and start, every touch (date, channel, sent or still to send — numbered #1, #2… for edit_nurture), how long since you last reached out, earlier cycles, every cadence step done or skipped and the next one — plus their notes and recent touches. Read this before changing anyone's plan or cadence.
 - {"tool":"analytics","scope":{ same as find }}   → the full CRM ANALYTICS for just those people — a list, an industry, a country (phonePrefix), a tag, a status — to break one part down or compare parts side by side (one call per part). The whole-CRM analytics are already in the data; don't call this for them.`;
@@ -25868,6 +26005,10 @@ function groupValue(st, p, by) {
       return p.kind === "contact" ? callWindowOf(c, p.acc).window : "unknown";
     case "tag":
       return tagsOf(c).join(", ") || "untagged";
+    case "role": {
+      const title = String(c.position || c.title || c.role || "").trim();
+      return !title ? "no job title" : isDecisionMakerTitle(title) ? "decision maker" : "not a decision maker";
+    }
     case "nurturePlan":
       return p.kind !== "contact" ? "lead (no plans)" : c.status !== "nurture" ? "not in nurture" : nurtureTrack(c.nurtureTrack) ? `${nurtureTrack(c.nurtureTrack).label} — ${planStateOf(c)}` : "in nurture, no plan";
     case "quietState":
@@ -25992,6 +26133,7 @@ const FIND_DOC = `{"type":"find","title":"the question in a few words, in the us
   text: "words"  (anywhere: name, position, company, email, number, notes, tags, touch-point notes, industry)
   phonePrefix: "+1"  (number starts with this country/area code — "+1" US/Canada, "+44" UK, "+61" Australia, "+63" Philippines)
   phoneContains: "415"  (digits anywhere in the number)
+  decisionMaker: true|false  (true: owners, founders, CEOs and other chiefs, MDs, directors, GMs, heads of, partners, presidents, VPs — read from their job title; false: everyone else. "decision makers" → true)
   phoneType: ["mobile"|"office"|"unknown"|"none"]  (what kind of number they have — "unknown": a number, but nothing says which, as with most US/Canadian numbers; "none": no usable number)
   cantReach: ["bad"|"phone"|"reception"|"ai"|"blocked"|"any"]  (can't be reached by phone, from their last call: bad data — close or research a new number; blocked by a company phone, reception or an AI assistant — email or LinkedIn only. Closed ones count too; add "status" to narrow)
   emailDomain: "gmail.com"
@@ -26380,7 +26522,7 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
         if (plan.error) return bad(`Call run: ${plan.error}`);
         at = ` at #${plan.at + 1}${rows.length > 1 ? `–#${plan.at + rows.length}` : ""}${plan.anchor ? `, right ${plan.place.before ? "before" : "after"} ${plan.anchor.c.name || "Unnamed"}` : ""}`;
       }
-      return { ok: true, text: `☎ Add ${rows.length} to the call run${at} — ${what}: ${names.slice(0, 8).join(", ")}${names.length > 8 ? ` +${names.length - 8} more` : ""}${dncNote}` };
+      return { ok: true, text: `☎ Add ${rows.length} to the call run${at} — ${what}: ${names.slice(0, 8).join(", ")}${names.length > 8 ? ` +${names.length - 8} more` : ""}${dncNote}${checkedNote(a)}` };
     }
     case "add_to_run": {
       if (runPlaceOf(a)) return runMoveCheck(runMovePlan(st, a));
@@ -26396,7 +26538,7 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
         cant.length ? `📵 ${cant.length} left out, can't be reached by phone: ${cant.slice(0, 5).map((r) => `${recordLabel(r)} — ${cantReachOf(r.c).short}`).join(", ")}${cant.length > 5 ? ` +${cant.length - 5} more` : ""}` : "",
       ].filter(Boolean);
       if (!callable.length) return bad(dnc.length && !noNum ? `Call run: ${dnc.length === 1 ? "that contact is" : "those contacts are"} tagged DNC — not added (${notes.join("; ")})` : `Call run: none of those contacts can be added${notes.length ? ` (${notes.join("; ")})` : ""}`);
-      return { ok: true, text: `☎ Add ${callable.length} to the call run: ${callable.slice(0, 6).map(recordLabel).join(", ")}${callable.length > 6 ? ` +${callable.length - 6} more` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}` };
+      return { ok: true, text: `☎ Add ${callable.length} to the call run: ${callable.slice(0, 6).map(recordLabel).join(", ")}${callable.length > 6 ? ` +${callable.length - 6} more` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}${checkedNote(a)}` };
     }
     case "update_projection": {
       const u = projectionUpdate(st, a);
@@ -27102,8 +27244,10 @@ const LO_ENUMS = {
   employeeRange: ["1-10", "11-50", "51-200", "201-500", "501-1000", "1001-5000", "5001-10000", "10001+"],
   companyType: ["Educational", "Educational Institution", "Government Agency", "Nonprofit", "Partnership", "Privately Held", "Public Company", "Self-Employed", "Self-Owned", "Sole Proprietorship"],
   continent: ["Africa", "Antarctica", "Asia", "Europe", "North America", "Oceania", "South America"],
+  /* what LeadOcean detects on a company's website, by what it's for — "Ecommerce" is an online store */
+  techCategory: ["Web servers", "JavaScript libraries", "CMS", "Programming languages", "Security", "Miscellaneous", "Blogs", "CDN", "Databases", "WordPress plugins", "Tag managers", "Analytics", "Page builders", "Reverse proxies", "UI frameworks", "SEO", "JavaScript frameworks", "Caching", "Widgets", "Form builders", "Ecommerce", "PaaS", "Web frameworks", "Font scripts", "WordPress themes", "Hosting", "Video players", "Photo galleries", "Cookie compliance", "Operating systems", "JavaScript graphics", "Marketing automation", "Maps", "Performance", "Translation", "Static site generator", "IaaS", "Mobile frameworks", "Advertising", "RUM", "Hosting panels", "Issue trackers", "Email", "Live chat", "Editors", "A/B Testing", "Web server extensions", "Payment processors", "Reviews", "Load balancers", "Accessibility", "CRM", "Authentication", "Appointment scheduling", "Personalisation", "Development", "Search engines", "Rich text editors", "LMS", "Reservations & delivery", "Recruitment & staffing", "Fundraising & donations", "Documentation", "Buy now pay later", "Affiliate programs", "Shopify apps", "Content curation", "Artificial Intelligence", "Surveys", "Segmentation", "Customer data platform", "Retargeting", "Browser fingerprinting", "Digital asset management", "Cart abandonment", "Geolocation", "Ticket booking", "User onboarding", "Loyalty & rewards", "Ecommerce frontends", "Message boards", "Referral marketing", "Augmented reality", "Wikis", "DMS", "Webmail", "Cross border ecommerce", "Containers", "Fulfilment", "Accounting", "Returns", "Livestreaming", "Domain parking", "Feed readers", "Database managers", "Media servers", "Comment systems", "Network storage", "Control systems", "Shipping carriers", "Feature management", "Remote access", "Cryptominers", "SSL/TLS certificate authorities", "Network devices"],
 };
-const LO_ENUM_KEYS = { seniority: "seniority", excludeSeniority: "seniority", jobLevel: "jobLevel", excludeJobLevel: "jobLevel", jobFunction: "jobFunction", excludeJobFunction: "jobFunction", employeeRange: "employeeRange", companyType: "companyType", excludeCompanyType: "companyType", continent: "continent", hqContinent: "continent" };
+const LO_ENUM_KEYS = { seniority: "seniority", excludeSeniority: "seniority", jobLevel: "jobLevel", excludeJobLevel: "jobLevel", jobFunction: "jobFunction", excludeJobFunction: "jobFunction", employeeRange: "employeeRange", companyType: "companyType", excludeCompanyType: "companyType", continent: "continent", hqContinent: "continent", technologyCategories: "techCategory" };
 const LO_ALIASES = {
   seniority: { c_level: "c_suite", clevel: "c_suite", csuite: "c_suite", c: "c_suite", executive: "c_suite", exec: "c_suite", ceo: "c_suite", cxo: "c_suite", co_founder: "founder", cofounder: "founder", vice_president: "vp", head_of: "head", junior: "entry", entry_level: "entry" },
   jobFunction: { marketing: "Advertising & Marketing", advertising: "Advertising & Marketing", sales: "Sales & Business Development", "business development": "Sales & Business Development", it: "Information Technology", tech: "Information Technology", technology: "Information Technology", finance: "Finance & Accounting", accounting: "Finance & Accounting", hr: "Human Resources", "human resources": "Human Resources", management: "General Business & Management", operations: "Operations", ops: "Operations", engineering: "Engineering", legal: "Legal", support: "Customer/Client Service", "customer service": "Customer/Client Service", procurement: "Purchasing", logistics: "Supply Chain & Logistics" },
@@ -27112,7 +27256,7 @@ const LO_LIST_KEYS = ["title", "excludeTitle", "keywords", "excludeKeywords", "c
 const LO_COUNTRY_KEYS = ["country", "excludeCountry", "hqCountry", "excludeHqCountry"];
 const LO_INT_KEYS = { minEmployees: [1, 10000000], maxEmployees: [1, 10000000], minMonthsInRole: [0, 600], maxMonthsInRole: [0, 600], minFounded: [1800, 2100], maxFounded: [1800, 2100] };
 /* a search needs at least one of these, or it's the whole database */
-const LO_SUBSTANTIVE = ["title", "keywords", "companyKeywords", "industry", "seniority", "jobLevel", "jobFunction", "domain", "companyName", "q", "country", "hqCountry", "state", "hqState", "city", "hqCity", "employeeRange", "minEmployees", "maxEmployees", "skills", "technologies"];
+const LO_SUBSTANTIVE = ["title", "keywords", "companyKeywords", "industry", "seniority", "jobLevel", "jobFunction", "domain", "companyName", "q", "country", "hqCountry", "state", "hqState", "city", "hqCity", "employeeRange", "minEmployees", "maxEmployees", "skills", "technologies", "technologyCategories"];
 const LO_COUNTRY_NAMES = { australia: "AU", "united states": "US", "united states of america": "US", usa: "US", us: "US", america: "US", "united kingdom": "GB", uk: "GB", "great britain": "GB", britain: "GB", england: "GB", scotland: "GB", wales: "GB", "new zealand": "NZ", canada: "CA", philippines: "PH", singapore: "SG", ireland: "IE", india: "IN", "south africa": "ZA", germany: "DE", france: "FR", netherlands: "NL", holland: "NL", spain: "ES", italy: "IT", "united arab emirates": "AE", uae: "AE", dubai: "AE", "hong kong": "HK", japan: "JP", malaysia: "MY", indonesia: "ID", mexico: "MX", brazil: "BR", sweden: "SE", norway: "NO", denmark: "DK", finland: "FI", switzerland: "CH", austria: "AT", belgium: "BE", portugal: "PT", poland: "PL", israel: "IL", "saudi arabia": "SA", qatar: "QA", thailand: "TH", vietnam: "VN", "south korea": "KR", korea: "KR", china: "CN", taiwan: "TW" };
 const loCountry = (v) => {
   const t = String(v || "").trim();
@@ -27141,6 +27285,7 @@ const loCanon = (kind, v) => {
     const part = vals.filter((x) => x.toLowerCase().includes(lower));
     return part.length === 1 ? part[0] : "";
   }
+  if (kind === "techCategory") return /^(?:e-?commerce|ecom|online (?:store|shop)s?|web ?(?:store|shop)s?|shopping carts?)$/.test(lower) ? "Ecommerce" : "";
   return "";
 };
 /* The model's filters, cleaned: only the keys this app sends, values of the
@@ -27565,20 +27710,76 @@ function loHeadcountAsked(text) {
    past an earlier LeadOcean search */
 function loAskedFrom(msgs) {
   const list = Array.isArray(msgs) ? msgs : [];
+  const texts = [];
+  let headcount = null;
   let i = list.length - 1;
   for (let hops = 0; hops < 3; hops++) {
     while (i >= 0 && list[i]?.role !== "user") {
-      if (list[i]?.kind === "leadocean") return {};
+      if (list[i]?.kind === "leadocean") return loAskedOut(headcount, texts);
       i--;
     }
     if (i < 0) break;
-    const headcount = loHeadcountAsked(list[i].text);
-    if (headcount) return { headcount };
+    texts.push(list[i].text);
+    headcount = loHeadcountAsked(list[i].text);
+    if (headcount) break;
     const prev = list[i - 1];
     if (!prev || prev.role === "user" || prev.kind || !/\?\s*$/.test(String(prev.text || "").trim())) break;
     i -= 1;
   }
-  return {};
+  return loAskedOut(headcount, texts);
+}
+/* the size she gave, and what her words say about how they sell */
+const loAskedOut = (headcount, texts) => ({ ...(headcount ? { headcount } : {}), ...loWordsAsked(texts) });
+
+/* ---- "skincare ecommerce": what they sell, and how they sell it ----
+   Selling online is how a business sells, not what it is. LeadOcean files a
+   brand under what it makes — skincare under "Personal Care Product
+   Manufacturing" or "Cosmetics", almost never under Retail — so a product
+   named with "ecommerce" (or online store, D2C, Shopify…) is searched as
+   that product in what the companies say about themselves, plus an online
+   store found on their website, in any industry. "Retail" as an industry
+   only stays when she said retail herself, or named no product at all. */
+const LO_ONLINE_RE = /\b(?:e-?commerce|ecom|online (?:store|stores|shop|shops|retail|retailers?|brands?|business(?:es)?|sales|sellers?)|web ?(?:store|shop)s?|shopify|woocommerce|bigcommerce|d2c|dtc|direct[- ]to[- ](?:consumer|customer)s?|sells? online|selling online)\b/i;
+/* LeadOcean's retail labels: how a business sells, as an industry */
+const LO_SELLING_INDUSTRY_RE = /^(?:retail(?: .*)?|online and mail order retail|internet marketplace platforms)$/i;
+/* words that say how they sell, taken out of the product's own words */
+const LO_CHANNEL_WORDS_RE = /\b(?:e-?commerce|ecom|online|web ?stores?|web ?shops?|stores?|shops?|shopify|woocommerce|bigcommerce|d2c|dtc|direct[- ]to[- ](?:consumer|customer)s?|retail(?:ers?)?|brands?|compan(?:y|ies)|business(?:es)?|sellers?|selling|sells?)\b/gi;
+/* a business that does ecommerce for others — an agency, a platform — is that, not a shop */
+const LO_SERVICE_RE = /\b(?:agenc(?:y|ies)|consult\w*|developers?|development|marketing|advertising|software|saas|platforms?|apps?|services?|solutions?|logistics|fulfil+ment|3pl|warehous\w*|payments?|marketplaces?)\b/i;
+/* the product in a keyword phrase: "skincare ecommerce" → "skincare" */
+const loProductOf = (v) =>
+  String(v || "")
+    .replace(LO_CHANNEL_WORDS_RE, " ")
+    .replace(/(?:^|\s)(?:and|&|or|\+|,|-)(?=\s|$)/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+/* what her own words say about how they sell */
+function loWordsAsked(texts) {
+  const t = (Array.isArray(texts) ? texts : [texts]).map((x) => String(x || "")).join("\n");
+  return {
+    ...(LO_ONLINE_RE.test(t) ? { online: true } : {}),
+    /* "retail" said as an industry — not "online retail(ers)", which is how they sell */
+    ...(/\bretail(?:ers?)?\b/i.test(t.replace(/\b(?:e-?commerce|online)\s+retail(?:ers?)?\b/gi, "")) ? { retail: true } : {}),
+  };
+}
+function loOnlineGuard(f, asked = {}) {
+  const ind = Array.isArray(f.industry) ? f.industry : [];
+  if (!ind.length || !ind.every((x) => LO_SELLING_INDUSTRY_RE.test(String(x).trim()))) return "";
+  if (asked.retail) return "";
+  const kws = Array.isArray(f.companyKeywords) ? f.companyKeywords : [];
+  const online = !!asked.online || ind.some((x) => /^online and mail order retail$/i.test(String(x).trim())) || kws.some((v) => LO_ONLINE_RE.test(String(v)));
+  if (!online) return "";
+  const products = [];
+  for (const v of kws) {
+    const p = loProductOf(v);
+    if (p && !products.some((q) => q.toLowerCase() === p.toLowerCase())) products.push(p);
+  }
+  /* ecommerce in general, or a business that serves online shops */
+  if (!products.length || products.some((p) => LO_SERVICE_RE.test(p))) return "";
+  delete f.industry;
+  f.companyKeywords = products.slice(0, 25);
+  f.technologyCategories = Array.from(new Set([...(f.technologyCategories || []), "Ecommerce"]));
+  return "“ecommerce” searched as an online store on their website, in any industry — LeadOcean files brands under what they make, not under Retail";
 }
 
 /* A type of business named by a short word matches more than that business —
@@ -27708,6 +27909,7 @@ function loFilterText(f, { all = false } = {}) {
   if (f.keywords?.length) parts.push(`profiles mentioning ${few(f.keywords, 3)}`);
   if (f.skills?.length) parts.push(`skills: ${few(f.skills, 3)}`);
   if (f.technologies?.length) parts.push(`using ${few(f.technologies, 3)}`);
+  if (f.technologyCategories?.length) parts.push(f.technologyCategories.map((t) => (t === "Ecommerce" ? "with an online store" : `${t} on their website`)).join(", "));
   if (f.minMonthsInRole != null || f.maxMonthsInRole != null) parts.push(`${f.minMonthsInRole ?? 0}–${f.maxMonthsInRole ?? "any"} months in the role`);
   if (f.minFounded != null || f.maxFounded != null) parts.push(`founded ${f.minFounded ?? "…"}–${f.maxFounded ?? "now"}`);
   if (f.q) parts.push(`“${f.q}”`);
@@ -27770,6 +27972,10 @@ async function loPrepare(spec, st, { call = loCall, signal } = {}) {
       if (!f[k].length) delete f[k];
     }
   }
+  /* "skincare ecommerce": the product, sold online — not the Retail industry */
+  const asSent = { industry: f.industry, companyKeywords: f.companyKeywords, technologyCategories: f.technologyCategories };
+  const sold = loOnlineGuard(f, s.asked || {});
+  if (sold) notes.push(sold);
   /* "MSP", "cybersecurity" and the like: kept to the companies that are that */
   const typed = loTypeGuard(f);
   if (typed) notes.push(typed);
@@ -27790,7 +27996,22 @@ async function loPrepare(spec, st, { call = loCall, signal } = {}) {
   if (!req.verifiedEmail && !req.email) f.reachable = "any";
   const mpc = Math.round(+s.maxPerCompany);
   if (mpc >= 1 && mpc <= 10) f.maxPerCompany = mpc;
-  return { filters: f, notes, dropped, req };
+  /* kept in case the product in every industry is too broad for LeadOcean
+     (see loSize): the search as it was sent — or, when it came as the
+     product plus an online store, the online retailers LeadOcean files
+     under Retail */
+  let unguarded = null;
+  if (sold) {
+    unguarded = { ...f, industry: asSent.industry, companyKeywords: asSent.companyKeywords };
+    if (asSent.technologyCategories) unguarded.technologyCategories = asSent.technologyCategories;
+    else delete unguarded.technologyCategories;
+  } else if (!f.industry?.length && (f.technologyCategories || []).includes("Ecommerce") && (f.companyKeywords || []).some((v) => loProductOf(v))) {
+    unguarded = { ...f, industry: ["Retail", "Online and Mail Order Retail"] };
+    const rest = f.technologyCategories.filter((x) => x !== "Ecommerce");
+    if (rest.length) unguarded.technologyCategories = rest;
+    else delete unguarded.technologyCategories;
+  }
+  return { filters: f, notes, dropped, req, ...(unguarded ? { unguarded } : {}) };
 }
 /* how many LeadOcean has (free). A mobile filter is tried and dropped if
    LeadOcean can't apply it yet — the reveal checks the line type anyway. */
@@ -27806,6 +28027,14 @@ async function loSize(job, { call = loCall, signal } = {}) {
     if (c.unsupported.includes("hasMobile")) c = await ask(job.filters);
     else job.filters = { ...job.filters, hasMobile: true };
   } else c = await ask(job.filters);
+  /* an online store LeadOcean can't check here: searched without it, and said so */
+  if (c.unsupported.includes("technologyCategories")) {
+    const { technologyCategories, ...rest } = job.filters;
+    void technologyCategories;
+    job.filters = rest;
+    job.notes = [...(job.notes || []), "LeadOcean couldn't check for an online store this time, so any company that fits"];
+    c = await ask(job.filters);
+  }
   /* company keywords that match too many companies to apply: narrowed to
      companies based where the people are, when that's all that was given */
   let g = job.filters;
@@ -27820,6 +28049,19 @@ async function loSize(job, { call = loCall, signal } = {}) {
     based.push(...g[to]);
     c = await ask(g);
   }
+  /* a product in every industry can be more companies than LeadOcean filters
+     by words (50,000) when no place or size narrows it: then the online
+     retailers it files under Retail, as the search was first sent */
+  if (c.unsupported.includes("companyKeywords") && job.unguarded) {
+    const u = { ...job.unguarded, ...(job.filters.hasMobile ? { hasMobile: true } : {}) };
+    const cu = await ask(u);
+    if (!cu.unsupported.includes("companyKeywords")) {
+      job.filters = u;
+      c = cu;
+      based.length = 0;
+      job.notes = [...(job.notes || []).filter((n) => !/^“ecommerce” searched as/.test(n)), "online retailers only — add a country or a company size to search every industry"];
+    }
+  }
   if (based.length && !c.unsupported.includes("companyKeywords")) {
     job.filters = g;
     job.notes = [...(job.notes || []), `companies based in ${based.join(", ")}`];
@@ -27828,6 +28070,83 @@ async function loSize(job, { call = loCall, signal } = {}) {
   if (bad.length) throw loErr(0, `LeadOcean couldn't apply ${bad.join(", ")} — ${c.withheld?.message || "narrow the search (add a country, an industry or a company size) and ask again"}`, "unsupported");
   job.total = c.total;
 }
+
+/* ---- fewer than asked, and LeadOcean has no more: what one change finds ----
+   Free counts, each loosening one thing — any industry, the headcount
+   bracket around the numbers given, with or without an online store,
+   catch-all emails too, the whole country instead of a state or city, any
+   job title. The ones that find more people are offered on the results
+   card, biggest first; one tap carries the search on with that change. */
+const LO_WIDEN_MAX = 3;
+const LO_RANGE_SPANS = [
+  ["1-10", 1, 10],
+  ["11-50", 11, 50],
+  ["51-200", 51, 200],
+  ["201-500", 201, 500],
+  ["501-1000", 501, 1000],
+  ["1001-5000", 1001, 5000],
+  ["5001-10000", 5001, 10000],
+  ["10001+", 10001, Infinity],
+];
+/* the brackets around exact numbers: 15–20 → 11-50, 40–60 → 11-50 + 51-200 */
+function loRangesAround(min, max) {
+  const lo = min ?? 1;
+  const hi = max ?? Infinity;
+  const hits = LO_RANGE_SPANS.filter(([, a, b]) => a <= hi && b >= lo);
+  if (!hits.length) return null;
+  const a = hits[0][1];
+  const b = hits[hits.length - 1][2];
+  return { ranges: hits.map((x) => x[0]), label: b === Infinity ? `${a.toLocaleString()}+ staff` : `${a.toLocaleString()}–${b.toLocaleString()} staff` };
+}
+const loPlaceName = (cc) => {
+  try {
+    return new Intl.DisplayNames(["en"], { type: "region" }).of(cc) || cc;
+  } catch (e) {
+    return cc;
+  }
+};
+function loWidenCandidates(job) {
+  const f = job?.filters || {};
+  const req = job?.require || {};
+  const out = [];
+  const without = (...keys) => {
+    const g = { ...f };
+    keys.forEach((k) => delete g[k]);
+    return g;
+  };
+  if (f.industry?.length) out.push({ key: "industry", label: "Any industry", filters: without("industry") });
+  if (f.minEmployees != null || f.maxEmployees != null) {
+    const r = loRangesAround(f.minEmployees, f.maxEmployees);
+    if (r) out.push({ key: "size", label: r.label, filters: { ...without("minEmployees", "maxEmployees"), employeeRange: r.ranges } });
+  }
+  if (f.technologyCategories?.length) out.push({ key: "online", label: "With or without an online store", filters: without("technologyCategories") });
+  if (req.verifiedEmail) out.push({ key: "email", label: "Catch-all emails too", filters: { ...f, emailStatus: ["verified", "catch_all_valid", "catch_all"] }, require: { ...req, verifiedEmail: false, email: true } });
+  if ((f.hqCity?.length || f.hqState?.length) && f.hqCountry?.length) out.push({ key: "hqArea", label: `Anywhere in ${f.hqCountry.map(loPlaceName).join(", ")}`, filters: without("hqCity", "hqState") });
+  if ((f.city?.length || f.state?.length) && f.country?.length) out.push({ key: "area", label: `People anywhere in ${f.country.map(loPlaceName).join(", ")}`, filters: without("city", "state") });
+  if (f.title?.length && (f.seniority?.length || f.decisionMaker || f.jobLevel?.length || f.jobFunction?.length)) out.push({ key: "title", label: "Any job title", filters: without("title") });
+  if (f.minMonthsInRole != null || f.maxMonthsInRole != null) out.push({ key: "tenure", label: "Any time in the role", filters: without("minMonthsInRole", "maxMonthsInRole") });
+  if (f.minFounded != null || f.maxFounded != null) out.push({ key: "founded", label: "Founded any year", filters: without("minFounded", "maxFounded") });
+  return out;
+}
+async function loWidenOptions(job, { call = loCall, signal } = {}) {
+  const base = Number.isFinite(+job?.total) ? +job.total : 0;
+  const found = [];
+  /* one at a time: a few free counts, never a burst */
+  for (const c of loWidenCandidates(job).slice(0, 6)) {
+    if (signal?.aborted) break;
+    try {
+      const j = await call("/v1/people/search", { ...c.filters, count: true, limit: 1, facets: false }, { signal });
+      const m = loMetaOf(j);
+      const total = m.total != null && Number.isFinite(+m.total) ? +m.total : null;
+      const uns = Array.isArray(m.unsupportedFilters) ? m.unsupportedFilters.filter((k) => k !== "hasMobile") : [];
+      if (total != null && total > base && !uns.length) found.push({ ...c, total });
+    } catch (e) {
+      if (isAbort(e)) throw e;
+    }
+  }
+  return found.sort((a, b) => b.total - a.total).slice(0, LO_WIDEN_MAX);
+}
+const loWidenText = (w) => (w || []).map((x) => `${x.label.charAt(0).toLowerCase()}${x.label.slice(1)} (${x.total.toLocaleString()})`).join(", ");
 
 /* ---- one search, filled to exactly the number asked for ---- */
 const LO_SKIP_WORDS = { crm: "already in Flight Deck", company: "at companies you've ruled out", size: "outside the headcount searched", industry: "in other industries", perCompany: "over the per-company limit", dupe: "duplicates", email: "without a verified email", anyEmail: "without an email", mobile: "without a mobile", dnc: "whose mobile is flagged do-not-call", phone: "without a phone number", error: "that couldn't be revealed" };
@@ -27954,7 +28273,7 @@ function loNewJob(spec) {
     count,
     list: String(s.list || s.lookalike?.list || "").trim().slice(0, 80),
     file: loFileSpec(s),
-    spec: { filters: s.filters || {}, require: s.require || null, lookalike: s.lookalike || null, maxPerCompany: s.maxPerCompany ?? null, asked: s.asked?.headcount ? { headcount: s.asked.headcount } : null },
+    spec: { filters: s.filters || {}, require: s.require || null, lookalike: s.lookalike || null, maxPerCompany: s.maxPerCompany ?? null, asked: s.asked && (s.asked.headcount || s.asked.online || s.asked.retail) ? { ...(s.asked.headcount ? { headcount: s.asked.headcount } : {}), ...(s.asked.online ? { online: true } : {}), ...(s.asked.retail ? { retail: true } : {}) } : null },
     require: loRequire(s.require),
     maxPerCompany: mpc >= 1 && mpc <= 10 ? mpc : 0,
     filters: null,
@@ -28026,6 +28345,7 @@ async function loRunJob(job, { state, call = loCall, signal, onProgress = () => 
       job.require = prep.req;
       job.notes = [...(job.notes || []), ...prep.notes];
       job.dropped = prep.dropped;
+      job.unguarded = prep.unguarded || null;
       tell();
     }
     if (job.total === undefined) {
@@ -28125,6 +28445,8 @@ async function loRunJob(job, { state, call = loCall, signal, onProgress = () => 
       if (fatal) throw fatal;
     }
     job.status = need() <= 0 ? "done" : aborted() ? "stopped" : job.exhausted && !job.buffer.length ? "exhausted" : "short";
+    /* fewer than asked and LeadOcean has no more: what one change would find (free counts) */
+    job.widen = job.status === "exhausted" ? await loWidenOptions(job, { call, signal }) : null;
   } catch (e) {
     if (isAbort(e) || aborted()) job.status = "stopped";
     else {
@@ -28182,10 +28504,12 @@ function loJobText(job) {
       return `🌊 ${n} of ${job.count} — ${what}${need ? `, each with ${need}` : ""}.${skip ? ` Left out ${skip}.` : ""}`;
     case "short":
       return `🌊 Only ${n} of the ${job.count} you asked for so far — ${what}${need ? ` with ${need}` : ""}. I checked ${job.checked} ${job.checked === 1 ? "person" : "people"}, the most one run looks at${skip ? ` (left out ${skip})` : ""}. Load more to keep looking for the other ${job.count - n}.`;
-    case "exhausted":
+    case "exhausted": {
+      const wid = loWidenText(job.widen);
       return job.total === 0
-        ? `🌊 LeadOcean has nobody matching ${what}${need ? ` with ${need}` : ""}. Loosen the criteria — a wider area, more job titles, or fewer must-haves — and ask again.`
-        : `🌊 Only ${n} of the ${job.count} you asked for — LeadOcean has no more ${what}${need ? ` with ${need}` : ""}${skip ? ` (left out ${skip})` : ""}. Loosen the criteria to find more.`;
+        ? `🌊 LeadOcean has nobody matching ${what}${need ? ` with ${need}` : ""}.${wid ? ` Widening one thing finds people — ${wid} — tap one below.` : " Loosen the criteria — a wider area, more job titles, or fewer must-haves — and ask again."}`
+        : `🌊 Only ${n} of the ${job.count} you asked for — LeadOcean has no more ${what}${need ? ` with ${need}` : ""}${skip ? ` (left out ${skip})` : ""}.${wid ? ` Widening one thing finds more — ${wid} — tap one below.` : " Loosen the criteria to find more."}`;
+    }
     case "stopped":
       return `■ Stopped — ${n} of ${job.count} found so far. Load more picks up where it stopped.`;
     case "off":
@@ -28540,11 +28864,12 @@ const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CR
   jobFunction: "Advertising & Marketing", "Sales & Business Development", "Information Technology", "Finance & Accounting", "Operations", "Human Resources", "Engineering", "General Business & Management", "Customer/Client Service"
   HEADCOUNT — minEmployees / maxEmployees, the user's exact numbers: "10-15 staff" or "the headcount should be 10-15" → "minEmployees":10,"maxEmployees":15 · "under 20 employees" → "maxEmployees":19 · "50+" → "minEmployees":50. employeeRange ("1-10","11-50","51-200","201-500","501-1000","1001-5000","5001-10000","10001+") only when the user names one of those brackets or gives no number ("small businesses" → ["1-10","11-50"]). Never both.
   A TYPE OF COMPANY (MSP, cybersecurity firm, marketing agency, SaaS, law firm, dental clinic…) — set BOTH:
-    industry: the closest of LeadOcean's own industry names — MSP / IT support / cybersecurity → "IT Services and IT Consulting", "Information Technology and Services", "Computer and Network Security"; marketing agency → "Marketing Services", "Advertising Services"; SaaS → "Software Development"; online stores → "Retail", "Online and Mail Order Retail"; others: "Business Consulting and Services", "Professional Training and Coaching", "Wellness and Fitness Services", "Real Estate", "Construction", "Accounting", "Law Practice", "Financial Services", "Hospitals and Health Care", "Dentists", "Restaurants", "Staffing and Recruiting", "Retail Apparel and Fashion"
+    industry: the closest of LeadOcean's own industry names — MSP / IT support / cybersecurity → "IT Services and IT Consulting", "Information Technology and Services", "Computer and Network Security"; marketing agency → "Marketing Services", "Advertising Services"; SaaS → "Software Development"; online retailers with no product named → "Retail", "Online and Mail Order Retail"; others: "Business Consulting and Services", "Professional Training and Coaching", "Wellness and Fitness Services", "Real Estate", "Construction", "Accounting", "Law Practice", "Financial Services", "Hospitals and Health Care", "Dentists", "Restaurants", "Staffing and Recruiting", "Retail Apparel and Fashion"
     companyKeywords: the type in the words those companies use about themselves, spelled out — ["managed service provider","managed IT services","cybersecurity"], ["ecommerce","shopify","online store"]. Several values OR together.
     Together they stop a short word matching an unrelated company — "MSP" alone also matches "826 MSP", a Minneapolis youth-writing charity. Never put a company type in keywords: keywords is the PERSON's own profile text.
+  A PRODUCT SOLD ONLINE ("skincare ecommerce", "online pet stores", "D2C supplement brands", "Shopify fashion brands") — selling online is HOW they sell, not what they are, and LeadOcean files a brand under what it makes (skincare → "Personal Care Product Manufacturing" or "Cosmetics"), almost never under Retail. So: companyKeywords = the product in their own words (["skincare","skin care"]) · technologyCategories ["Ecommerce"] = an online store on their website · NO industry. "Shopify" named → technologies ["Shopify"] instead of the category. "Retail" only when the user says retail.
   PLACE — a company "based in" / "from" somewhere → hqState / hqCountry / hqCity (its headquarters); people who live or work somewhere → state / country / city. When it's unclear, use the company's (hq…). Countries are ISO codes ["AU","US","GB","NZ","CA","PH","SG"]; states by name or code ["California","VIC","NSW"] — with a state add its country.
-  keywords (words in the person's own profile) · companyName · domain / excludeDomain ["acme.com"] · minMonthsInRole / maxMonthsInRole
+  keywords (words in the person's own profile) · companyName · domain / excludeDomain ["acme.com"] · minMonthsInRole / maxMonthsInRole · technologies ["Shopify"] / technologyCategories ["Ecommerce"] (found on the company's website)
 - A PARTICULAR PERSON — a LinkedIn profile link (linkedin.com/in/…, with or without ?utm_… on the end) or a work email the user gives: look them up directly with {"type":"leadocean_search","people":["https://www.linkedin.com/in/…","jane@acme.com"],"list":"<list>"} — no filters and no count; one record each, up to ${LO_LOOKUP_MAX}. Never filter-search for someone you have a link or email for: filters can't name a person. A name with no link: filters {"q":"<their name>","companyName":["<their company>"]} with count 1 (q is free text over name, headline, job title and company).
 - lookalike — more companies like ones in the CRM: {"list":"<list name>"} | {"accountIds":["<account id>"]} | {"tag":"<tag>"} | {"industry":"<CRM industry>"}. The app reads their industries, countries, sizes and the roles of their contacts, searches for similar companies and leaves the originals out. Filters you give override what it reads.
 - list: where the leads go when the user adds them (created if it doesn't exist) — the list the user named; for a look-alike of a list, that same list; otherwise leave it out.
@@ -28554,16 +28879,123 @@ const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CR
 - {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". The app files each one like the CRM's own records — the industry label the list's (or the CRM's) companies of that kind carry, the tags its people under that label carry, the place tag for where they are, and the time zone on the company — so don't spell those out. Add "tags":[…] or "industry":"…" (on leadocean_add or leadocean_search) only when the user says how to tag or file them ("tag them texas-msp"). When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.`;
 const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. If the user asks for NEW leads from outside the CRM (LeadOcean), or to look someone up there (a LinkedIn link, an email, a name), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
 
-/* Pulls the JSON object out of a reply. Models wrap it in prose or fences
-   now and then; anything unparseable comes back as plain text with no
-   actions, so a malformed answer degrades to a chat reply, not an error. */
+/* ---- the JSON object in a model's reply ----
+   Models wrap it in prose or code fences, follow it with a second object,
+   leave a raw line break or a trailing comma in it, or put the whole answer
+   inside "reply" as a string. All of those still come out as the object;
+   anything unreadable is null. */
+function agentObjects(text) {
+  const t = String(text || "");
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      if (depth > 0) inStr = true;
+    } else if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}" && depth > 0) {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        out.push(t.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return out;
+}
+/* raw line breaks and tabs inside strings escaped, trailing commas dropped */
+function agentRepairJson(s) {
+  const t = String(s || "");
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      else if (ch === "\n") {
+        out += "\\n";
+        continue;
+      } else if (ch === "\r") {
+        out += "\\r";
+        continue;
+      } else if (ch === "\t") {
+        out += "\\t";
+        continue;
+      } else if (ch < " ") continue;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === ",") {
+      let k = i + 1;
+      while (k < t.length && /\s/.test(t[k])) k++;
+      if (t[k] === "}" || t[k] === "]") continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+const AGENT_JSONISH_RE = /"(?:reply|tool_calls|actions|progress)"\s*:/;
+function agentJsonOf(text, depth = 0) {
+  const t = String(text || "").trim();
+  const read = (s) => {
+    for (const x of [s, agentRepairJson(s)]) {
+      try {
+        const j = JSON.parse(x);
+        if (j && typeof j === "object" && !Array.isArray(j)) return j;
+      } catch (e) {
+        /* the next way */
+      }
+    }
+    return null;
+  };
+  const a = t.indexOf("{");
+  const b = t.lastIndexOf("}");
+  if (a === -1 || b <= a) return null;
+  let j = read(t.slice(a, b + 1));
+  if (!j) {
+    /* more than one object: the one that does something — lookups, changes or an answer */
+    const objs = agentObjects(t).map(read).filter(Boolean);
+    j = objs.find((o) => Array.isArray(o.tool_calls) && o.tool_calls.length) || objs.find((o) => o.actions || o.reply != null) || objs[0] || null;
+  }
+  /* the whole answer sent again as a string inside "reply" */
+  if (j && depth < 2 && typeof j.reply === "string" && /^\s*(?:```(?:json)?\s*)?\{/.test(j.reply) && AGENT_JSONISH_RE.test(j.reply)) {
+    const inner = agentJsonOf(j.reply, depth + 1);
+    if (inner) {
+      const { reply: _wrapped, ...rest } = j;
+      void _wrapped;
+      j = { ...rest, ...inner, ...(inner.reply === undefined ? { reply: "" } : {}) };
+    }
+  }
+  return j;
+}
+/* a reply that does something beyond talking: changes, a card, a search */
+const agentDoesSomething = (o) =>
+  !!(o && ((o.actions || []).length || (o.finds || []).length || o.review || o.research || o.segment || o.drafts || o.leadocean || o.loAdd || o.report || o.nurtureReport || o.rejReport || o.projReport || o.nextSteps || o.notesSearch || o.dealCheck || o.gamePlan || o.objections || o.whatIf));
+
+/* Pulls the JSON object out of a reply (agentJsonOf). Anything unreadable
+   comes back as plain text with no actions — and marked unreadable when it
+   was plainly meant as JSON, so the chat asks again instead of showing it. */
 function parseAgentReply(raw) {
   const text = String(raw || "").trim();
-  const a = text.indexOf("{");
-  const b = text.lastIndexOf("}");
-  if (a !== -1 && b > a) {
+  const j0 = agentJsonOf(text);
+  if (j0) {
     try {
-      const j = JSON.parse(text.slice(a, b + 1));
+      const j = j0;
       if (j && typeof j === "object") {
         const all = Array.isArray(j.actions) ? j.actions : [];
         const review = all.find((x) => x?.type === "start_review") || null;
@@ -28600,13 +29032,77 @@ function parseAgentReply(raw) {
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        return { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : rejReport ? "Here's the tally:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : objections ? "Reading your calls for the objections:" : whatIf ? "Here's how that works out:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(rejReport ? { rejReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}), ...(objections ? { objections } : {}), ...(whatIf ? { whatIf, whatIfs } : {}) };
+        const res = { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : rejReport ? "Here's the tally:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : objections ? "Reading your calls for the objections:" : whatIf ? "Here's how that works out:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(rejReport ? { rejReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}), ...(objections ? { objections } : {}), ...(whatIf ? { whatIf, whatIfs } : {}) };
+        /* it said what it found and what it'll check next, and asked for nothing: still working */
+        if (!res.reply && !tools.length && (progress || next) && !agentDoesSomething(res)) res.working = true;
+        return res;
       }
     } catch (e) {
       /* fall through to plain text */
     }
   }
-  return { reply: text, actions: [], review: null, research: null, finds: [], tools: [], segment: null, progress: "", next: "", matches: [] };
+  return { reply: text, actions: [], review: null, research: null, finds: [], tools: [], segment: null, progress: "", next: "", matches: [], ...(AGENT_JSONISH_RE.test(text) ? { unreadable: true } : {}) };
+}
+
+/* ---- the assistant keeps going on its own ----
+   A task that needs many lookups runs to its answer without "continue":
+   up to AGENT_MAX_ROUNDS rounds of read-only lookups in one go. A reply that
+   only says what it'll check next is nudged on (twice at most), the same
+   lookup asked for twice is refused instead of run again, and older rounds
+   shrink to who was found so a long task still fits the prompt. Changes are
+   still only proposed — nothing applies until you approve it. A run that
+   reaches the limit says so and offers ▶ Keep going, which carries on from
+   the same results instead of starting over. */
+const AGENT_MAX_ROUNDS = 18;
+const AGENT_NUDGES = 2;
+/* the newest rounds stay word for word; older ones shrink */
+const AGENT_SCRATCH_FULL = 4;
+const AGENT_SCRATCH_MAX = 60000;
+const AGENT_RESUME_MAX = 20000;
+/* "continue", "keep going"… on its own, after a run that stopped at the limit */
+const AGENT_CONTINUE_RE = /^\s*(?:ok(?:ay)?[,!.\s]+)?(?:please\s+)?(?:continue|keep going|carry on|go on|go ahead|proceed|resume|finish(?: it| up)?|yes)(?:\s+please)?[\s.!]*$/i;
+/* the same lookup, however its keys were ordered */
+const agentCallKey = (tc) => {
+  const norm = (v) => (Array.isArray(v) ? v.map(norm) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, norm(v[k])])) : v);
+  return JSON.stringify(norm(tc));
+};
+/* a round, shortened: what was asked, how many matched, and each record's
+   first line (its id and name) */
+const AGENT_KEEP_LINE = /^(?:TOOL ROUND|NOTE|query|get|stats|analytics|nurture|projection)\b|^### /;
+const agentShortRound = (r) => (r.calls ? r.text.split("\n").filter((l) => AGENT_KEEP_LINE.test(l)).join("\n") : r.text);
+function agentScratch(rounds) {
+  const list = Array.isArray(rounds) ? rounds : [];
+  for (let keep = AGENT_SCRATCH_FULL; keep >= 0; keep--) {
+    const parts = list.map((r, k) => (k >= list.length - keep ? r.text : agentShortRound(r)));
+    const s = parts.length ? `\n\n${parts.join("\n\n")}` : "";
+    if (s.length <= AGENT_SCRATCH_MAX) return s;
+    if (keep === 0) return `\n\n(earlier rounds cut to fit)\n${s.slice(-AGENT_SCRATCH_MAX)}`;
+  }
+  return "";
+}
+/* what a stopped run keeps, so Keep going picks up from it */
+function agentResumeData(rounds, seen) {
+  const short = (Array.isArray(rounds) ? rounds : []).map((r) => ({ ...(r.calls ? { calls: true } : {}), text: agentShortRound(r) }));
+  let total = 0;
+  const kept = [];
+  for (let k = short.length - 1; k >= 0; k--) {
+    total += short[k].text.length;
+    if (total > AGENT_RESUME_MAX) break;
+    kept.unshift(short[k]);
+  }
+  return { rounds: kept, seen: [...(seen || [])].slice(-200) };
+}
+/* her "continue" right after a run that stopped at the limit: that run's results */
+function agentResumeOf(history) {
+  const h = Array.isArray(history) ? history : [];
+  const last = h[h.length - 1];
+  if (last?.role !== "user" || !AGENT_CONTINUE_RE.test(String(last.text || ""))) return null;
+  for (let k = h.length - 2; k >= 0; k--) {
+    const m = h[k];
+    if (m?.role === "user") return null;
+    if (m?.role === "assistant" && Array.isArray(m.resume?.rounds) && m.resume.rounds.length) return m.resume;
+  }
+  return null;
 }
 
 const AGENT_SYSTEM = `You are the CRM assistant inside Flight Deck, a job-search and outreach CRM. You help organise accounts, contacts and leads: tagging, lead temperature, account lists by industry or segment, industries, notes, and building call runs. You answer questions about the data too.
@@ -28628,6 +29124,7 @@ Rules:
 - Tags are short lower-case labels. Reuse existing tags where they fit.
 - "temp" is lead temperature (how keen); it is separate from outreach status.
 - DO NOT CALL: before putting anyone in the call run, check their tags and their company's tags. Anyone tagged DNC (or "do not call") is never added — leave them out of add_to_run ids, and tell the user who you left out and why. The app enforces this too and will drop them, so don't try to work around it; if the user wants someone back in, they remove the DNC tag first.
+- WHAT THEY ASKED FOR, EXACTLY — every part of the ask goes into the add: "add 30 …" → "limit":30 (never more than the number asked); "decision makers" → "decisionMaker":true; "never called" → "attemptsMax":0; "+61" → "phonePrefix":"+61"; "mobiles" → "phoneType":["mobile"]. The app checks the people against those words before showing the change, and your reply must say the number actually being added.
 - CAN'T BE REACHED BY PHONE (the CAN'T REACH line and the phone column): blocked by a company phone, reception or an AI assistant → email or LinkedIn only: never put them in a call run (the app drops them), and offer an email or LinkedIn message instead (draft_emails works for them). Bad data (wrong number, not in service, never connects) → recommend closing them or researching a new number; once a new number is on the contact (update_contact phone) they're callable again.
 - Conditions inside one add_to_run_where must ALL match. For "X, plus Y" or "hot first, then warm", use one add_to_run_where per group, in the order the user wants them called. Someone already added isn't added twice.
 - WHERE SOMEONE GOES IN THE RUN — "add Andreas to the 1st place", "call him first / next", "put her at #3", "move Tom after Ana", "the last five to the top", "these three first, in this order" — is ONE move_in_run: it adds anyone who isn't in the run yet, at that place, so never also add_to_run them, and it's fine that they aren't in the run now. Positions are the CALL RUN's numbering in the data. To rearrange the run the way the user describes: a quality ("hot ones first", "who I can call now, then hottest") → order_run with "by" in their order; specific people or an order they spell out → move_in_run with the ids in that order. Your reply says what WILL happen once they apply it — never that it already has.
@@ -29569,6 +30066,8 @@ function findPeople(st, crit = {}) {
       if (num(k.notTouchedForDays) != null && ago < num(k.notTouchedForDays)) return false;
     }
     if (k.phonePrefix && !phoneMatches(p.phone, String(k.phonePrefix).startsWith("+") ? k.phonePrefix : `+${k.phonePrefix}`)) return false;
+    if (yes(k.decisionMaker) && !isDecisionMakerTitle(p.rec.position || p.rec.title || p.rec.role)) return false;
+    if (no(k.decisionMaker) && isDecisionMakerTitle(p.rec.position || p.rec.title || p.rec.role)) return false;
     if (k.phoneContains && !phoneMatches(p.phone, String(k.phoneContains).replace(/^\+/, ""))) return false;
     if (ptypes.length && !ptypes.includes(phoneKindOf(p.kind === "contact" ? p.rec : { phone: p.phone, timezone: p.rec.timezone }, p.acc))) return false;
     if (reachWant.length) {
@@ -32314,6 +32813,214 @@ const askNotifyPermission = () => {
     /* unsupported (some mobile browsers) — the in-app badge still works */
   }
 };
+/* ---- 📋 press and hold a message to copy it (phones) ----
+   A finger held still on a message for about half a second opens a small
+   menu: 📋 Copy, or Select text, which opens the message on its own where
+   the phone's selection handles work. The phone's own word selection is off
+   inside messages so the two don't fight (the rule is in the app's style
+   block). Only where touch is the main input — on a computer the mouse
+   already selects text, and nothing changes there. */
+const HOLD_MS = 450;
+const HOLD_SLOP = 10; /* px a finger can drift and still count as holding */
+const HOLD_MENU_W = 220;
+const HOLD_MENU_H = 46;
+const touchFirst = () => {
+  try {
+    return typeof window !== "undefined" && !!window.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches;
+  } catch (e) {
+    return false;
+  }
+};
+/* a press that starts on something you tap — a button, a link, a box you
+   type in, a picker — belongs to that thing, not the message. A person's
+   name is a button too, but it's words in the message, so it can be held. */
+const HOLD_SKIP = "button:not([data-record-link]), a, input, select, textarea, [role='button'], [role='switch'], [role='checkbox'], [role='menuitem'], [contenteditable='true']";
+/* copied text, tidied: each of the layout's line breaks (\u0001, from
+   copyTextOf) becomes one break, taking any spaces or newlines either side
+   with it; no trailing spaces, no run of blank lines */
+const tidyCopy = (t) =>
+  String(t || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\s*\u0001[\s\u0001]*/g, "\n")
+    .replace(/[ \t\u00a0]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+/* what a card or a list says, as text: a line break wherever the layout
+   starts a new line, the names you can tap, and what's in its typing boxes
+   (a draft's subject and body). Buttons, pickers, hidden bits and anything
+   marked data-no-copy (a "chars" counter, an "Open in mail" link) stay out. */
+const copyTextOf = (root) => {
+  if (!root) return "";
+  const out = [];
+  const walk = (n) => {
+    if (n.nodeType === 3) return void out.push(n.nodeValue);
+    if (n.nodeType !== 1) return;
+    const tag = String(n.tagName).toUpperCase();
+    if (tag === "SELECT" || tag === "OPTION" || tag === "SCRIPT" || tag === "STYLE" || tag === "SVG" || n.hasAttribute("data-no-copy")) return;
+    if (tag === "BUTTON" && !n.hasAttribute("data-record-link")) return;
+    if (tag === "BR") return void out.push("\n");
+    let cs = null;
+    try {
+      cs = getComputedStyle(n);
+    } catch (e) {
+      /* not in a document: go by the tag */
+    }
+    if (cs && (cs.display === "none" || cs.visibility === "hidden")) return;
+    if (tag === "INPUT" || tag === "TEXTAREA") {
+      const typed = tag === "TEXTAREA" || /^(text|search|email|url|tel|number)$/i.test(n.type || "text") ? String(n.value || "").trim() : "";
+      if (typed) out.push("\u0001", typed, "\u0001");
+      return;
+    }
+    const block = cs ? !/^(inline|contents)/.test(cs.display) : /^(DIV|P|LI|UL|OL|TR|TABLE|H[1-6]|PRE|SECTION|LABEL)$/.test(tag);
+    if (block) out.push("\u0001");
+    for (const c of n.childNodes) walk(c);
+    if (block) out.push("\u0001");
+  };
+  walk(root);
+  return tidyCopy(out.join(""));
+};
+/* what a press copies: the part of the message under the finger. On the
+   message itself, its words exactly as written (or, for a card, what the card
+   says); on a draft, that draft; on a list under the message (the proposed
+   changes, the drafts), that list. */
+const pressedCopy = (bubble, target, plain) => {
+  if (!bubble) return "";
+  const whole = () => (plain != null ? String(plain).trim() : copyTextOf(bubble.querySelector(":scope > [data-bubble-main]") || bubble));
+  const unit = target?.closest?.("[data-copy-unit], [data-draft-card]");
+  if (unit && unit !== bubble && bubble.contains(unit)) return copyTextOf(unit) || whole();
+  let part = target;
+  while (part && part !== bubble && part.parentElement !== bubble) part = part.parentElement;
+  if (!part || part === bubble || part.hasAttribute("data-bubble-main")) return whole();
+  return copyTextOf(part) || whole();
+};
+/* where the menu sits: just above the finger, or under it when there's no
+   room above; always wholly on screen */
+const holdMenuPos = (x, y, vw, vh, w = HOLD_MENU_W, hh = HOLD_MENU_H) => {
+  const up = y - hh - 28;
+  const top = up >= 56 ? up : y + 32;
+  return {
+    top: Math.round(Math.max(8, Math.min(vh - hh - 8, top))),
+    left: Math.round(Math.max(8, Math.min(vw - w - 8, x - w / 2))),
+  };
+};
+/* the clipboard — and the old copy route for a browser that has no
+   navigator.clipboard or turns it down */
+const copyToClipboard = async (text) => {
+  const t = String(text || "");
+  if (!t) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(t);
+      return true;
+    }
+  } catch (e) {
+    /* refused: try the old way */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = t;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px;";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, t.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return !!ok;
+  } catch (e) {
+    return false;
+  }
+};
+/* the menu a held message opens */
+function HoldMenu({ menu, onClose, onSelectText }) {
+  const [done, setDone] = useState(""); /* "ok" once copied */
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const key = (e) => e.key === "Escape" && closeRef.current();
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  /* "✓ Copied" for a moment, then out of the way */
+  useEffect(() => {
+    if (done !== "ok") return undefined;
+    const t = setTimeout(() => closeRef.current(), 700);
+    return () => clearTimeout(t);
+  }, [done]);
+  const { top, left } = holdMenuPos(menu.x, menu.y, window.innerWidth, window.innerHeight);
+  const item = { flex: 1, minHeight: HOLD_MENU_H - 2, display: "flex", alignItems: "center", justifyContent: "center", gap: 6, background: "transparent", border: "none", color: C.ink, fontFamily: sans, fontSize: 14, fontWeight: 600, padding: "0 12px", cursor: "pointer", WebkitTapHighlightColor: "transparent" };
+  return (
+    <>
+      <div data-hold-backdrop onClick={onClose} onContextMenu={(e) => e.preventDefault()} style={{ position: "fixed", inset: 0, zIndex: 69, cursor: "pointer", WebkitTapHighlightColor: "transparent" }} />
+      <div
+        data-hold-menu
+        role="menu"
+        aria-label="This message"
+        onContextMenu={(e) => e.preventDefault()}
+        style={{ position: "fixed", top: `max(calc(env(safe-area-inset-top, 0px) + 8px), ${top}px)`, left, width: HOLD_MENU_W, height: HOLD_MENU_H, boxSizing: "border-box", zIndex: 70, display: "flex", alignItems: "stretch", background: "#223047", border: "1px solid #33445F", borderRadius: 12, boxShadow: "0 10px 30px rgba(0,0,0,0.5)", overflow: "hidden", WebkitUserSelect: "none", userSelect: "none" }}
+      >
+        <button
+          type="button"
+          role="menuitem"
+          data-hold-copy
+          onClick={async () => {
+            if (await copyToClipboard(menu.text)) return setDone("ok");
+            /* the clipboard said no: the text on its own, to copy by hand */
+            onSelectText(menu.text, "Your browser didn't allow copying — select the text and use your phone's Copy.");
+          }}
+          style={{ ...item, color: done === "ok" ? C.green : C.ink }}
+        >
+          {done === "ok" ? "✓ Copied" : "📋 Copy"}
+        </button>
+        <span aria-hidden="true" style={{ width: 1, background: "#33445F", margin: "8px 0", flexShrink: 0 }} />
+        <button type="button" role="menuitem" data-hold-select onClick={() => onSelectText(menu.text)} style={item}>
+          Select text
+        </button>
+      </div>
+    </>
+  );
+}
+/* a message on its own, where the phone's selection handles work: hold a
+   word, drag the handles, then the phone's Copy — or copy the lot */
+function SelectTextSheet({ sheet, onClose }) {
+  const [done, setDone] = useState("");
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const key = (e) => e.key === "Escape" && closeRef.current();
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  useEffect(() => {
+    if (!done) return undefined;
+    const t = setTimeout(() => setDone(""), 1500);
+    return () => clearTimeout(t);
+  }, [done]);
+  const btn = { flex: 1, minHeight: 44, borderRadius: 10, fontFamily: sans, fontSize: 14, fontWeight: 700, cursor: "pointer" };
+  return (
+    <div data-select-sheet-backdrop onClick={(e) => e.target === e.currentTarget && onClose()} style={{ position: "fixed", inset: 0, zIndex: 70, background: "rgba(5,8,14,0.6)", display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+      <div data-select-sheet role="dialog" aria-modal="true" aria-label="Select text" style={{ width: "100%", maxWidth: 560, maxHeight: "80vh", display: "flex", flexDirection: "column", background: C.panel, border: `1px solid ${C.panelEdge}`, borderBottom: "none", borderRadius: "16px 16px 0 0", boxShadow: "0 -12px 32px rgba(0,0,0,0.45)", boxSizing: "border-box" }}>
+        <div style={{ padding: "12px 16px 9px", borderBottom: `1px solid ${C.panelEdge}`, flexShrink: 0 }}>
+          <div style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>Select text</div>
+          <div data-select-hint style={{ fontSize: 12, color: sheet.note ? C.amber : C.muted, marginTop: 2, lineHeight: 1.4 }}>
+            {sheet.note || "Press and hold a word, then drag the handles to choose what to copy."}
+          </div>
+        </div>
+        <div data-select-text style={{ flex: 1, minHeight: 0, overflowY: "auto", WebkitOverflowScrolling: "touch", padding: "12px 16px", fontSize: 15, lineHeight: 1.55, color: C.ink, whiteSpace: "pre-wrap", wordBreak: "break-word", userSelect: "text", WebkitUserSelect: "text", WebkitTouchCallout: "default", cursor: "text" }}>
+          {sheet.text}
+        </div>
+        <div style={{ display: "flex", gap: 8, padding: "10px 16px", paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 10px)", borderTop: `1px solid ${C.panelEdge}`, flexShrink: 0 }}>
+          <button type="button" data-select-copy-all onClick={async () => setDone((await copyToClipboard(sheet.text)) ? "ok" : "fail")} style={{ ...btn, background: "rgba(125,176,247,0.14)", border: `1px solid ${C.blue}`, color: done === "ok" ? C.green : done === "fail" ? C.amber : C.blue }}>
+            {done === "ok" ? "✓ Copied" : done === "fail" ? "Couldn't copy — select it" : "📋 Copy all"}
+          </button>
+          <button type="button" data-select-done onClick={onClose} style={{ ...btn, background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.ink }}>
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 /* The conversation. Drawn only when something it shows changes, so clicks
    elsewhere in the app no longer redraw every message while the panel is
    open. Handlers arrive through `h` — one object the panel refreshes on every
@@ -32321,7 +33028,7 @@ const askNotifyPermission = () => {
    current version. */
 const AGENT_SMALL_BTN = { background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 8, fontSize: 11, padding: "4px 9px", cursor: "pointer" };
 const AGENT_RECENT = 12; /* messages drawn when the panel opens; earlier ones on request */
-const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, busy, lastReviewIdx, canUndo, h, loOn = false, start = 0 }) {
+const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, busy, lastReviewIdx, canUndo, h, loOn = false, start = 0, pressed = -1 }) {
   const smallBtn = AGENT_SMALL_BTN;
   const fn = (k) => (...args) => h[k](...args);
   const retry = fn("retry");
@@ -32336,6 +33043,74 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
   const onUndo = fn("onUndo");
   const setPicks = fn("setPicks");
   const msgsRef = h.msgsRef;
+  /* 📋 press and hold a message (phones) — see HoldMenu. A press is a hold
+     once the finger has stayed put for HOLD_MS; moving, scrolling, a second
+     finger or lifting early make it an ordinary touch again. */
+  const hold = useRef(null);
+  const endHold = () => {
+    const p = hold.current;
+    if (!p) return null;
+    clearTimeout(p.timer);
+    document.removeEventListener("scroll", p.onScroll, true);
+    hold.current = null;
+    return p;
+  };
+  /* a hold under way when the conversation goes (the panel closed) ends with it */
+  useEffect(
+    () => () => {
+      const p = hold.current;
+      if (!p) return;
+      clearTimeout(p.timer);
+      document.removeEventListener("scroll", p.onScroll, true);
+    },
+    []
+  );
+  const holdOn = (i, plain) => ({
+    onTouchStart: (e) => {
+      endHold();
+      if (e.touches.length !== 1 || !touchFirst()) return;
+      const target = e.target;
+      if (target?.closest?.(HOLD_SKIP)) return;
+      const bubble = e.currentTarget;
+      const t = e.touches[0];
+      const p = { x: t.clientX, y: t.clientY, fired: false };
+      /* a scroll that starts under the finger is a scroll, not a hold */
+      p.onScroll = () => hold.current === p && endHold();
+      document.addEventListener("scroll", p.onScroll, true);
+      p.timer = setTimeout(() => {
+        if (hold.current !== p) return;
+        document.removeEventListener("scroll", p.onScroll, true);
+        /* the message went while the finger was down (cleared, say) */
+        if (!bubble.isConnected) return void (hold.current = null);
+        const text = pressedCopy(bubble, target, plain);
+        if (!text) return void (hold.current = null);
+        p.fired = true;
+        try {
+          if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(12);
+        } catch (err) {
+          /* no buzz on this phone */
+        }
+        h.holdMenu?.({ i, text, x: p.x, y: p.y, at: Date.now() });
+      }, HOLD_MS);
+      hold.current = p;
+    },
+    onTouchMove: (e) => {
+      const p = hold.current;
+      if (!p || p.fired) return;
+      const t = e.touches[0];
+      if (!t || Math.abs(t.clientX - p.x) > HOLD_SLOP || Math.abs(t.clientY - p.y) > HOLD_SLOP) endHold();
+    },
+    /* the finger lifting once the menu is open isn't a tap on whatever is
+       under it now */
+    onTouchEnd: (e) => {
+      const p = endHold();
+      if (p?.fired && e.cancelable) e.preventDefault();
+    },
+    onTouchCancel: () => void endHold(),
+    onContextMenu: (e) => {
+      if (touchFirst()) e.preventDefault();
+    },
+  });
   /* the newest next-steps card, and the newest deal check, each keep their buttons */
   const lastNsIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode !== "deals" && x.ns?.mode !== "plan").lastIndexOf(true);
   const lastDcIdx = msgs.map((x) => x.kind === "nextsteps" && x.ns?.mode === "deals").lastIndexOf(true);
@@ -32375,6 +33150,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
       /* older review cards (one per batch of 50) still read as they did */
       const remaining = rv && !rv.v ? rv.poolIds.length - (rv.offset + (rv.size || 50)) : 0;
       const quietBatch = rv?.only && !rv.v && !m.verdicts?.length && !m.missing?.length && !m.actions?.length && i !== lastReviewIdx;
+      /* the message's main part when it's a card; otherwise its words are */
+      const card = rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "rejections" && m.rej ? <RejectionCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "whatif" && m.wi ? <WhatIfCard m={m} h={h} busy={busy} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : m.ns?.mode === "plan" ? lastGpIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "objections" && m.ob ? <ObjectionsCard m={m} state={state} busy={busy} h={h} latest={i === lastObIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "found" ? <PeopleCard m={m} state={state} h={h} live={liveFinds.has(i)} canUndo={canUndo && i === msgs.length - 1} /> : null;
       return (
         m.kind === "tool" || quietBatch ? (
           <div key={i} style={{ fontSize: 11, color: C.muted, margin: "-4px 0 8px 4px", whiteSpace: "pre-wrap", lineHeight: 1.5 }}>
@@ -32383,6 +33160,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
         ) : (
         <div key={i} style={{ display: "flex", justifyContent: mine ? "flex-end" : "flex-start", marginBottom: 10 }}>
           <div
+            data-chat-bubble={mine ? "user" : "assistant"}
+            {...holdOn(i, card ? null : m.text ?? "")}
             style={{
               maxWidth: m.kind === "review" || m.kind === "leadocean" || m.kind === "pipeline" || m.kind === "nurture" || m.kind === "rejections" || m.kind === "projection" || m.kind === "whatif" || m.kind === "nextsteps" || m.kind === "notesearch" || m.kind === "objections" || m.kind === "found" ? "100%" : "88%",
               ...(m.kind === "nextsteps" || m.kind === "notesearch" || m.kind === "whatif" || m.kind === "objections" || m.kind === "found" ? { width: "100%", boxSizing: "border-box" } : {}),
@@ -32395,6 +33174,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
               lineHeight: 1.5,
               whiteSpace: "pre-wrap",
               wordBreak: "break-word",
+              /* held: this is the message the menu is about */
+              ...(pressed === i ? { boxShadow: `0 0 0 2px ${C.blue}` } : {}),
             }}
           >
             {rv && !rv.v && (
@@ -32402,11 +33183,19 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                 REVIEWED {rv.offset + 1}–{rv.offset + (rv.size || 0)} OF {rv.poolIds.length}
               </div>
             )}
-            {rv?.v === 2 ? <ReviewLiveCard m={m} state={state} busy={busy} h={h} latest={i === lastReviewIdx} /> : m.kind === "pipeline" && m.report ? <PipelineCard m={m} h={h} /> : m.kind === "nurture" && m.nurture ? <NurtureCard m={m} state={state} h={h} /> : m.kind === "rejections" && m.rej ? <RejectionCard m={m} state={state} h={h} /> : m.kind === "projection" && m.projection ? <ProjectionReport m={m} /> : m.kind === "whatif" && m.wi ? <WhatIfCard m={m} h={h} busy={busy} /> : m.kind === "nextsteps" && m.ns ? <NextStepsCard m={m} state={state} busy={busy} h={h} latest={i === (m.ns?.mode === "deals" ? lastDcIdx : m.ns?.mode === "plan" ? lastGpIdx : lastNsIdx)} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "notesearch" && m.nq ? <NotesSearchCard m={m} state={state} busy={busy} h={h} latest={i === lastNqIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "objections" && m.ob ? <ObjectionsCard m={m} state={state} busy={busy} h={h} latest={i === lastObIdx} canUndo={canUndo && i === msgs.length - 1} /> : m.kind === "found" ? <PeopleCard m={m} state={state} h={h} live={liveFinds.has(i)} canUndo={canUndo && i === msgs.length - 1} /> : !mine && !m.kind && !m.error && msgs[i + 1]?.kind === "found" ? <LongReply text={m.text} /> : m.text}
+            <div data-bubble-main>{card || (!mine && !m.kind && !m.error && msgs[i + 1]?.kind === "found" ? <LongReply text={m.text} /> : m.text)}</div>
             {(m.error || m.stopped) && m.retry && i === msgs.length - 1 && (
               <div style={{ marginTop: 6 }}>
                 <button onClick={() => retry(i)} disabled={!!busy} style={{ ...smallBtn, color: C.amber, borderColor: C.amber }}>
                   {m.stopped ? "▶ Resume from here" : "↻ Retry"}
+                </button>
+              </div>
+            )}
+            {/* a run that stopped at the round limit: carries on from its results */}
+            {m.resume && !msgs.slice(i + 1).some((x) => x.role === "user") && (
+              <div style={{ marginTop: 6 }}>
+                <button data-agent-keepgoing onClick={() => h.keepGoing?.()} disabled={!!busy} style={{ ...smallBtn, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+                  ▶ Keep going
                 </button>
               </div>
             )}
@@ -32716,6 +33505,21 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
   const [picks, setPicks] = useState({});
   const endRef = useRef(null);
   const handlersRef = useRef({}); /* see AgentMessageList */
+  /* 📋 a held message's menu, and the Select text sheet it opens (phones) */
+  const [holdMenu, setHoldMenu] = useState(null); /* { i, text, x, y, at } */
+  const [selectSheet, setSelectSheet] = useState(null); /* { text, note } */
+  const closeHoldMenu = useCallback(() => setHoldMenu(null), []);
+  const closeSelectSheet = useCallback(() => setSelectSheet(null), []);
+  const openSelectSheet = useCallback((text, note) => {
+    setHoldMenu(null);
+    setSelectSheet({ text, note });
+  }, []);
+  /* closing the panel puts them away */
+  useEffect(() => {
+    if (open) return;
+    setHoldMenu(null);
+    setSelectSheet(null);
+  }, [open]);
   const [olderShown, setOlderShown] = useState(0);
   /* 🛡 Objections: which list — each with how many people you've spoken to */
   const [obPick, setObPick] = useState(false);
@@ -32876,6 +33680,30 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     if (!readLoKey()) return loKeyMissing();
     setLoOn(true);
     loMore(jobId, extra);
+  };
+  /* "widen one thing" on a results card: the same search with that one
+     change, carrying on from the people already found (switching LeadOcean
+     on if it's off — the button is the ask) */
+  const loWiden = (jobId, key) => {
+    if (!loOnRef.current) {
+      if (!readLoKey()) return loKeyMissing();
+      setLoOn(true);
+    }
+    return guard(async () => {
+      const m = msgsRef.current.find((x) => x.kind === "leadocean" && x.lo?.id === jobId);
+      const w = (m?.lo?.widen || []).find((x) => x.key === key);
+      if (!w) return;
+      const job = loSnapshot(m.lo);
+      job.filters = { ...w.filters };
+      if (w.require) job.require = { ...w.require };
+      job.notes = [...(job.notes || []), `widened: ${w.label.charAt(0).toLowerCase()}${w.label.slice(1)}`];
+      job.widen = null;
+      job.total = undefined;
+      job.exhausted = false;
+      job.walk = null;
+      job.buffer = [];
+      await runLeadOcean(job);
+    });
   };
   /* a search or review that was running when the app closed can't still be running */
   useEffect(() => {
@@ -33800,14 +34628,46 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
     try {
       /* Each round: ask the model; if it wants to look something up, run the
          read tools against the live CRM, hand the results back and ask again.
-         Up to five rounds, then it must answer with what it has. */
-      let scratch = "";
+         It carries on by itself until it answers — up to AGENT_MAX_ROUNDS
+         rounds, then it must answer with what it has (see agentScratch). A
+         "continue" after a run that stopped picks up from its results. */
+      const resumeFrom = agentResumeOf(history);
+      const rounds = resumeFrom ? resumeFrom.rounds.map((r) => ({ ...r })) : [];
+      const seenCalls = new Set(resumeFrom?.seen || []);
       let out = null;
       /* everyone shown so far, so each round only adds new people */
       const shownIds = new Set();
       let interimLists = 0;
-      for (let round = 0; round <= 5; round++) {
-        const lastRound = round === 5;
+      let nudges = 0;
+      let repeats = 0;
+      let capped = false;
+      let used = 0;
+      /* every round shows something: who's confirmed so far, or what it's
+         checking next — never just silence until the end */
+      const showRound = (o, round) => {
+        const fresh = o.matches.filter((id) => !shownIds.has(id) && locateRecord(stateRef.current, id));
+        fresh.forEach((id) => shownIds.add(id));
+        const progress = o.progress || (!o.tools.length ? o.reply : "");
+        if (fresh.length) {
+          interimLists++;
+          push(null, {
+            role: "assistant",
+            kind: "found",
+            criteria: {},
+            ids: fresh,
+            text: `${interimLists === 1 ? "Found so far" : `+${fresh.length} more`}: ${fresh.length} ${fresh.length === 1 ? "match" : "matches"}${progress ? ` — ${progress}` : ""}${o.next ? ` · Next: ${o.next.replace(/^next:\s*/i, "")}` : ""}`,
+          });
+        } else
+          push(null, {
+            role: "assistant",
+            text: `${progress || (round === 0 ? "Nothing confirmed yet." : "No new matches this round.")} ${o.next ? `Next: ${o.next.replace(/^next:\s*/i, "")}` : "Checking the records — results in the next round."}`.trim(),
+            interim: true,
+          });
+      };
+      for (let round = 0; round < AGENT_MAX_ROUNDS; round++) {
+        used = round + 1;
+        const lastRound = round === AGENT_MAX_ROUNDS - 1 || repeats >= 2;
+        const scratch = agentScratch(rounds);
         out = await withRetry(
         async () => {
           const convo = history
@@ -33819,43 +34679,59 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             signal: abortRef.current?.signal,
             system: AGENT_SYSTEM,
             /* the analytics go ahead of the table: they're the part to quote */
-            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
+            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : resumeFrom && round === 0 ? "Last time you stopped at the round limit; the rounds above are what you'd found. Carry on from there — tool_calls for what's still to check, or the final answer." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
-          if (!parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.rejReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan && !parsed.objections && !parsed.whatIf) throw new Error("Empty reply.");
+          /* meant as JSON but unreadable: asked again, never shown raw */
+          if (parsed.unreadable) throw new Error("The AI's reply wasn't readable JSON");
+          if (!parsed.working && !parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.rejReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan && !parsed.objections && !parsed.whatIf) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
       );
-        if (!out.tools.length || lastRound) break;
-        /* every round shows something: who's confirmed so far, or what it's
-           checking next — never just silence until the end */
-        const fresh = out.matches.filter((id) => !shownIds.has(id) && locateRecord(stateRef.current, id));
-        fresh.forEach((id) => shownIds.add(id));
-        if (fresh.length) {
-          interimLists++;
-          push(null, {
-            role: "assistant",
-            kind: "found",
-            criteria: {},
-            ids: fresh,
-            text: `${round === 0 ? "Found so far" : `+${fresh.length} more`}: ${fresh.length} ${fresh.length === 1 ? "match" : "matches"}${out.progress ? ` — ${out.progress}` : ""}${out.next ? ` · Next: ${out.next.replace(/^next:\s*/i, "")}` : ""}`,
-          });
-        } else
-          push(null, {
-            role: "assistant",
-            text: `${out.progress || (round === 0 ? "Nothing confirmed yet." : "No new matches this round.")} ${out.next ? `Next: ${out.next.replace(/^next:\s*/i, "")}` : "Checking the records — results in the next round."}`.trim(),
-            interim: true,
-          });
-        const results = out.tools.slice(0, 4).map((tc) => runReadTool(stateRef.current, tc));
+        /* it said what it'll check next, then stopped: carried on, no "continue" needed */
+        const stillWorking = !out.tools.length && !agentDoesSomething(out) && (out.working || !!out.next);
+        if (stillWorking && !lastRound && nudges < AGENT_NUDGES) {
+          nudges++;
+          showRound(out, round);
+          rounds.push({ text: `NOTE (round ${round + 1}) — you said what you'd check next${out.next ? ` ("${out.next}")` : ""} but asked for nothing. Do it now with tool_calls, or give the final answer.` });
+          continue;
+        }
+        if (!out.tools.length) {
+          capped = stillWorking;
+          break;
+        }
+        if (lastRound) {
+          capped = true;
+          break;
+        }
+        showRound(out, round);
+        const calls = out.tools.slice(0, 4);
+        /* the same lookup again is refused — its results are already above */
+        const freshCalls = calls.filter((tc) => !seenCalls.has(agentCallKey(tc)));
+        if (!freshCalls.length) {
+          repeats++;
+          rounds.push({ text: `NOTE (round ${round + 1}) — you asked again for ${JSON.stringify(calls)}; that already ran and its results are above. Use them: look up something new, or give the final answer.` });
+          continue;
+        }
+        repeats = 0;
+        const results = freshCalls.map((tc) => runReadTool(stateRef.current, tc));
+        freshCalls.forEach((tc) => seenCalls.add(agentCallKey(tc)));
         /* what it looked at, shown small, so you can see how it got its answer */
         push(null, { role: "assistant", kind: "tool", text: results.map((r) => r.label).join("\n") });
-        scratch += `\n\nTOOL ROUND ${round + 1} — you called ${JSON.stringify(out.tools.slice(0, 4))}\nRESULTS:\n${results.map((r) => r.text).join("\n\n")}`;
+        rounds.push({ calls: true, text: `TOOL ROUND ${rounds.filter((r) => r.calls).length + 1} — you called ${JSON.stringify(freshCalls)}\nRESULTS:\n${results.map((r) => r.text).join("\n\n")}` });
       }
       /* the final answer can name matches too */
       const lastFresh = (out.matches || []).filter((id) => !shownIds.has(id) && locateRecord(stateRef.current, id));
       lastFresh.forEach((id) => shownIds.add(id));
-      if (out.tools.length && !out.reply && !out.actions.length) out = { ...out, reply: shownIds.size ? `That's what I could confirm — ${shownIds.size} so far.` : "I looked through the records but couldn't settle on an answer — try asking more specifically." };
+      /* stopped at the limit (or still saying what's next): said plainly, with Keep going */
+      if (capped && !out.actions.length) {
+        const said = out.reply || out.progress || "";
+        const sofar = shownIds.size ? `That's what I could confirm so far — ${shownIds.size}.` : "";
+        const why = used >= AGENT_MAX_ROUNDS ? `That's ${AGENT_MAX_ROUNDS} rounds of lookups, the most one go does` : "I stopped before finishing";
+        out = { ...out, reply: `${[said, sofar].filter(Boolean).join(" ") || "I haven't finished checking."} ${why} — tap ▶ Keep going and I'll carry on from here.` };
+      }
+      else if (out.tools.length && !out.reply && !out.actions.length) out = { ...out, reply: shownIds.size ? `That's what I could confirm — ${shownIds.size} so far.` : "I looked through the records but couldn't settle on an answer — try asking more specifically." };
       /* "add them": the people from the latest LeadOcean results, as one change
          to approve. Asked for in the same message as a search, it's for the
          people that search finds — offered once it has run. */
@@ -33870,7 +34746,10 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         const up = out.finds.map((fd) => nqFromFind(fd)).find(Boolean);
         if (up) out = { ...out, finds: out.finds.filter((fd) => fd !== up.find), notesSearch: up.spec, reply: out.actions.length && out.reply ? `${out.reply}\n\n${up.reply}` : up.reply };
       }
-      const next = push(history, { role: "assistant", text: out.reply || "(no reply)", actions: out.actions, at: Date.now() });
+      /* the call-run adds checked against what she asked for — the number,
+         decision makers, never called, the country code, mobiles */
+      if (out.actions.length) out = { ...out, actions: guardRunAdds(stateRef.current, out.actions, runAskText(history)) };
+      const next = push(history, { role: "assistant", text: out.reply || "(no reply)", actions: out.actions, at: Date.now(), ...(capped ? { resume: agentResumeData(rounds, seenCalls) } : {}) });
       /* the numbers it's talking about, as a card under the reply */
       if (out.report && !reportShown) {
         const scope = out.report.scope && typeof out.report.scope === "object" && Object.keys(out.report.scope).length ? out.report.scope : null;
@@ -34037,7 +34916,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
     });
 
   const showOlder = () => setOlderShown((n) => n + AGENT_RECENT);
-  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, showFind, refreshFound, draftFor, nsCarryOn, nsRedo, nsAgain, nqCarryOn, nqReadRest, nqShowList, obCarryOn, obRerun });
+  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, loWiden, keepGoing: () => send("Keep going"), showFind, refreshFound, draftFor, nsCarryOn, nsRedo, nsAgain, nqCarryOn, nqReadRest, nqShowList, obCarryOn, obRerun, holdMenu: setHoldMenu });
   /* Closing only hides the panel: it stays mounted, so a review or research
      run keeps going in the background and reports back when it's done. */
   if (!open) return null;
@@ -34147,7 +35026,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             ))}
           </div>
         )}
-        <AgentMessageList msgs={msgs} state={state} picks={picks} busy={busy} lastReviewIdx={lastReviewIdx} canUndo={canUndo} h={h} loOn={loOn} start={Math.max(0, msgs.length - AGENT_RECENT - olderShown)} />
+        <AgentMessageList msgs={msgs} state={state} picks={picks} busy={busy} lastReviewIdx={lastReviewIdx} canUndo={canUndo} h={h} loOn={loOn} start={Math.max(0, msgs.length - AGENT_RECENT - olderShown)} pressed={holdMenu ? holdMenu.i : -1} />
         {busy && (
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: C.muted, padding: "4px 2px" }}>
             <span>{busy}</span>
@@ -34182,6 +35061,8 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
           </div>
         }
       />
+      {holdMenu && <HoldMenu key={holdMenu.at} menu={holdMenu} onClose={closeHoldMenu} onSelectText={openSelectSheet} />}
+      {selectSheet && <SelectTextSheet sheet={selectSheet} onClose={closeSelectSheet} />}
     </div>
   );
 }
@@ -34417,7 +35298,7 @@ function DraftCard({ d, state, onApply, onOpen, style, channel = "email" }) {
         <textarea data-draft-body value={body} onChange={(e) => setBody(e.target.value)} rows={Math.min(9, Math.max(4, Math.ceil(body.length / 52) + 1))} style={{ ...inputStyle, fontSize: 12, lineHeight: 1.5, padding: "6px 8px", resize: "vertical", fontFamily: sans }} />
         <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 10, color: C.muted, marginTop: 3 }}>
           <span>{d.basedOn ? `From: ${d.basedOn}` : ""}</span>
-          <span data-draft-chars style={{ flexShrink: 0, fontFamily: mono }}>{body.length} chars</span>
+          <span data-draft-chars data-no-copy style={{ flexShrink: 0, fontFamily: mono }}>{body.length} chars</span>
         </div>
         <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
           <Btn
@@ -34434,7 +35315,7 @@ function DraftCard({ d, state, onApply, onOpen, style, channel = "email" }) {
             {copied ? "✓ Copied" : "⧉ Copy"}
           </Btn>
           {profile && (
-            <a data-draft-li href={profile} target="_blank" rel="noopener noreferrer" style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
+            <a data-draft-li data-no-copy href={profile} target="_blank" rel="noopener noreferrer" style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
               in Open their LinkedIn ↗
             </a>
           )}
@@ -34476,7 +35357,7 @@ function DraftCard({ d, state, onApply, onOpen, style, channel = "email" }) {
         >
           {copied ? "✓ Copied" : "⧉ Copy"}
         </Btn>
-        <a href={mailto} style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
+        <a href={mailto} data-no-copy style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
           ✉ Open in mail
         </a>
         <Btn
@@ -34576,7 +35457,7 @@ function AutoMore({ shown, total, step = LIST_STEP, onMore, auto = true }) {
 }
 function ChipSelect({ value, onChange, label, color, active, children, ariaLabel, style }) {
   return (
-    <div style={{ position: "relative", display: "flex", alignItems: "center", minWidth: 0, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "8px 24px 8px 11px", borderRadius: 18, border: `1px solid ${active ? color : C.panelEdge}`, background: active ? "rgba(125,176,247,0.08)" : "transparent", color: active ? color : C.muted, ...style }}>
+    <div data-no-copy style={{ position: "relative", display: "flex", alignItems: "center", minWidth: 0, fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "8px 24px 8px 11px", borderRadius: 18, border: `1px solid ${active ? color : C.panelEdge}`, background: active ? "rgba(125,176,247,0.08)" : "transparent", color: active ? color : C.muted, ...style }}>
       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</span>
       <span style={{ position: "absolute", right: 9, fontSize: 9, opacity: 0.8 }}>▾</span>
       <select aria-label={ariaLabel} value={value} onChange={onChange} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", opacity: 0, cursor: "pointer" }}>
@@ -35023,7 +35904,7 @@ function PeopleCard({ m, state, h, live: liveOn = true, canUndo = false }) {
       {m.live && !rows.length && <div style={{ fontSize: 12, color: C.muted, marginTop: 8 }}>Nobody fits this right now.</div>}
       {rows.length > 1 && (
         <div data-people-tools style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", margin: "10px 0 2px" }}>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: C.muted, cursor: "pointer" }}>
+          <label data-no-copy style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: C.muted, cursor: "pointer" }}>
             <input
               type="checkbox"
               data-people-all
@@ -37485,6 +38366,20 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
         <button onClick={() => setAll(!all)} style={{ ...small, marginTop: 4 }}>
           {all ? "Show fewer" : `Show all ${rows.length}`}
         </button>
+      )}
+      {/* LeadOcean has no more: what one change would find */}
+      {!lookup && !running && job.status === "exhausted" && (job.widen || []).length > 0 && (
+        <div data-lo-widen style={{ marginTop: 8, fontSize: 11.5, lineHeight: 1.45 }}>
+          <div style={{ color: C.ink }}>{leads.length ? `LeadOcean has no more. To find the other ${short}, widen one thing:` : "Nobody matches all of that. Widen one thing:"}</div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+            {job.widen.map((w) => (
+              <button key={w.key} data-lo-widen-opt={w.key} onClick={() => h.loWiden(job.id, w.key)} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+                {w.label} → {w.total.toLocaleString()} {w.total === 1 ? "person" : "people"}
+              </button>
+            ))}
+          </div>
+          <div style={{ color: C.muted, fontSize: 10.5, marginTop: 4 }}>How many LeadOcean has with that one change. Anyone already in Flight Deck is still left out.</div>
+        </div>
       )}
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
         {job.status === "off" && (
