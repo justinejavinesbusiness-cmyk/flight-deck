@@ -4476,6 +4476,8 @@ const DEFAULT_STATE = {
   emailSessionAdded: {},
   emailSkips: {},
   emailDrafts: {},
+  /* smart flows: the situation each was last planned for, by contact id ({off} when stopped) */
+  flows: {},
   /* ---- call-run sessions ----
      The run is WHO to call; a session is WHEN you called them: started,
      paused, stopped. Only one is live at a time; ended ones keep their
@@ -4561,6 +4563,7 @@ function migrate(saved) {
   if (!s.emailSessionAdded || typeof s.emailSessionAdded !== "object" || Array.isArray(s.emailSessionAdded)) s.emailSessionAdded = {};
   if (!s.emailSkips || typeof s.emailSkips !== "object" || Array.isArray(s.emailSkips)) s.emailSkips = {};
   if (!s.emailDrafts || typeof s.emailDrafts !== "object" || Array.isArray(s.emailDrafts)) s.emailDrafts = {};
+  if (!s.flows || typeof s.flows !== "object" || Array.isArray(s.flows)) s.flows = {};
   /* email-run removals, like the call run's, only need to outlive a sync or two */
   s.deletedIds = s.deletedIds.filter((d) => !(typeof d.id === "string" && d.id.startsWith(EMAIL_RUN_TOMB)) || !d.at || d.at > addDays(today(), -30));
   {
@@ -4894,7 +4897,7 @@ function emailDueReasons(rec, kind, t = today()) {
   const fus = normFollowUps(rec);
   datedFollowUps(rec).forEach(({ f, i, date }) => {
     if (f.done || !date || date > t || laneOf(fuChannelOf(rec, f)) !== "email") return;
-    out.push({ key: f.fromNurture ? "nurture" : "followup", date, index: i, n: trackPos(fus, i), of: fus.filter((x) => trackOf(x) === trackOf(f)).length, plan: f.fromNurture || "" });
+    out.push({ key: f.fromNurture ? "nurture" : f.fromFlow ? "flow" : "followup", date, index: i, n: trackPos(fus, i), of: fus.filter((x) => trackOf(x) === trackOf(f)).length, plan: f.fromNurture || "", label: f.fromFlow ? flowStepLabel(f) : "" });
   });
   if (kind === "contact") {
     const n = cadenceNext(rec);
@@ -4914,12 +4917,14 @@ function emailReasonWords(x, t = today()) {
       return `${nurtureTrack(x.plan)?.short ? `${nurtureTrack(x.plan).short} ` : ""}nurture touch ${x.n} of ${x.of} · ${emailDueWhen(x.date, t)}`;
     case "cadence":
       return `cadence: ${x.label}${x.breakup ? " (closing the loop)" : ""} · ${emailDueWhen(x.date, t)}`;
+    case "flow":
+      return `flow: ${x.label} · ${emailDueWhen(x.date, t)}`;
     default:
       return `email follow-up ${x.n} of ${x.of} · ${emailDueWhen(x.date, t)}`;
   }
 }
-const EMAIL_REASON_TONE = { asked: "amber", followup: "blue", nurture: "green", cadence: "blue" };
-const EMAIL_REASON_ICON = { asked: "✉", followup: "⚑", nurture: "🌱", cadence: "🔁" };
+const EMAIL_REASON_TONE = { asked: "amber", followup: "blue", nurture: "green", cadence: "blue", flow: "blue" };
+const EMAIL_REASON_ICON = { asked: "✉", followup: "⚑", nurture: "🌱", cadence: "🔁", flow: "⇢" };
 /* a saved draft that's still live — one sent or dropped leaves a marker
    ({removedAt}) so another device's copy doesn't bring it back */
 const liveEmailDraft = (d) => (d && typeof d === "object" && typeof d.body === "string" && !(d.removedAt && String(d.removedAt) >= String(d.at || "")) ? d : null);
@@ -5142,7 +5147,554 @@ function emailRunWhyLine(row) {
   if (k === "nurture") return `WHY THIS EMAIL NOW: a nurture touch (${row.top.n} of ${row.top.of}) — a light, friendly re-engage on the old thread, not a hard pitch.`;
   if (k === "cadence") return `WHY THIS EMAIL NOW: the email step of a call cadence — "${row.top.label}"${row.top.breakup ? ": calls went unanswered, so close the loop politely and leave the door open" : ""}.`;
   if (k === "followup") return `WHY THIS EMAIL NOW: email follow-up ${row.top.n} of ${row.top.of} — they haven't replied yet.`;
+  if (k === "flow") return `WHY THIS EMAIL NOW: the next step of their outreach flow — "${row.top.label}".`;
   return emailPurposeOf(row) === "outreach" ? "WHY THIS EMAIL NOW: a first email — they haven't been contacted yet. Open with their hook if there is one." : "WHY THIS EMAIL NOW: the user added them to email today.";
+}
+
+/* ============================================================
+   FLOWS
+
+   Each lead's outreach as one chain: what's been done (green), what's due
+   (red), what's coming (amber). A flow IS the follow-up schedule: its steps
+   are follow-ups on their channels, so a due call is in Calls and a due
+   email in Emails.
+
+   The deal stages after the outreach are read from what's been logged,
+   never assumed (flowStage): 🤝 Book a meeting shows once they've shown
+   interest (a reply, real interest on a call, a warm or hot read, an email
+   they asked for, talk of a meeting); 📅 the discovery call once a meeting
+   is booked; 📄 a proposal once the discovery call's been held; and won ✓ /
+   lost ✗ only after a discovery call or a proposal.
+
+   "Smart" flows are planned from what's happened. The last call's outcome,
+   a run of unanswered calls, a reply, a meeting, an email they asked for and
+   words in the latest note pick one of the seed templates below, and the
+   template is cut to the channels they can actually be reached on: no
+   working number (or one blocked by reception) means no calls; no LinkedIn
+   step unless you're connected; a text only to a mobile.
+
+   A smart flow's steps are marked fromFlow ("<template>:<step>"), and the
+   situation it was planned for is kept in state.flows (by contact id, with
+   {off} for one you stopped). When the situation changes — a call is
+   logged, they reply, the number goes bad, a meeting's booked — the marked
+   steps that haven't happened are replaced by the next plan. Anything else
+   on the schedule (a nurture touch, a step you added, one the assistant or
+   the call log booked) is kept, and the plan doesn't double it.
+   ============================================================ */
+/* leads contacted from this day on are given a smart flow by themselves */
+const FLOWS_START = "2026-12-09";
+const FLOW_CH = {
+  call: { icon: "☎", label: "Call", channel: "Phone call" },
+  email: { icon: "✉", label: "Email", channel: "Cold email" },
+  linkedin: { icon: "in", label: "LinkedIn", channel: "LinkedIn" },
+  text: { icon: "💬", label: "Text", channel: "Text/SMS" },
+};
+const FLOW_LANES = ["call", "email", "linkedin", "text"];
+/* what they can be reached on, for a flow */
+function flowChannels(c, acc) {
+  const rb = runBlock(c, acc);
+  const call = !!c && !["gone", "dnc", "closed", "nonumber", "baddata", "blocked"].includes(rb);
+  return {
+    call,
+    text: call && phoneKindOf(c, acc) === "mobile",
+    email: emailAddrOk(c?.email) && !isDne(c, acc),
+    linkedin: (c?.liStatus || "") === "connected",
+  };
+}
+/* the outreach so far, oldest first — calls (each dial), emails, LinkedIn
+   messages, texts; likes and comments aren't steps */
+const flowTouchKey = (x) => String(x?.at || `${x?.date || ""}T12:00:00`);
+function flowTouches(c) {
+  return (c?.touchpoints || [])
+    .filter((x) => x && !x.engage && FLOW_LANES.includes(laneOf(x.channel)))
+    .slice()
+    .sort((a, b) => flowTouchKey(a).localeCompare(flowTouchKey(b)));
+}
+/* what the latest note says to do — read as the person wrote it */
+const FLOW_KEYWORDS = [
+  { key: "notinterested", re: /\b(?:not interested|no interest|no thanks|not for us|not a fit|don'?t call|do not call|stop calling|remove (?:me|us|them)|take (?:me|us|them) off|unsubscribe)\b/i },
+  { key: "meeting", re: /\b(?:book(?:ed)? (?:a |the )?(?:call|meeting|demo)|calendar invite|set up a (?:call|meeting)|discovery call|zoom|teams call|google meet|meet(?:ing)? (?:next|on|this))\b/i },
+  { key: "asked", re: /\b(?:send (?:me |us |them |him |her )?(?:an |the |some |a )?(?:email|e-mail|info|information|details|deck|proposal|pricing|prices|quote|portfolio|examples|samples|case stud(?:y|ies))|e-?mail (?:me|us|them|him|her)|shoot (?:me|us) an? e-?mail|put it in (?:an e-?mail|writing))\b/i },
+  { key: "later", re: /\b(?:next (?:quarter|year|financial year|fy|month)|q[1-4]|budget|new year|later (?:this|in the) year|revisit|not (?:right )?now|maybe later|circle back|reach out (?:again )?later)\b/i },
+  { key: "away", re: /\b(?:on (?:annual |parental |maternity |paternity |sick |long )?leave|travell?ing|overseas|on holiday|on vacation|out of (?:the )?office|away (?:until|till|for))\b/i },
+  { key: "callback", re: /\b(?:call (?:me |us |them |him |her )?back|ring (?:me |us )?back|try (?:again|me|them) (?:later|tomorrow|next week|this afternoon)|call (?:later|tomorrow|next week|this afternoon|in the (?:afternoon|morning))|busy (?:right )?now|in a meeting|driving)\b/i },
+  { key: "textme", re: /\b(?:text me|sms me|send (?:me )?a text|whats ?app)\b/i },
+  { key: "linkedin", re: /\b(?:message (?:me )?on linked ?in|connect on linked ?in|dm (?:me )?on linked ?in)\b/i },
+];
+function flowKeyword(text) {
+  const s = String(text || "");
+  if (!s.trim()) return null;
+  const hit = FLOW_KEYWORDS.find((k) => k.re.test(s));
+  if (!hit) return null;
+  /* when to try again, if it says */
+  const days = /\b(?:tomorrow)\b/i.test(s) ? 1 : /\b(?:this afternoon|later today|in an hour|this evening)\b/i.test(s) ? 0 : /\b(?:next week|in a week)\b/i.test(s) ? 7 : /\b(?:fortnight|two weeks|2 weeks)\b/i.test(s) ? 14 : /\b(?:next month|a month)\b/i.test(s) ? 30 : null;
+  return { key: hit.key, days };
+}
+/* what's happened, as a situation a template is picked for */
+function flowSituation(c, acc, t = today()) {
+  if (!c) return { key: "fresh" };
+  if (tagsOf(c).includes(CLIENT_TAG)) return { key: "won" };
+  if (c.status === "closed" || acc?.status === "closed" || acc?.status === "bad fit") return { key: "closed" };
+  if (c.status === "nurture") return { key: "nurture" };
+  const tps = flowTouches(c);
+  const calls = tps.filter((x) => laneOf(x.channel) === "call" && x.direction !== "in");
+  const lastCall = calls[calls.length - 1] || null;
+  const last = tps[tps.length - 1] || null;
+  const sg = flowStage(c, acc, t);
+  if (sg.proposal) return { key: "proposal" };
+  if (sg.held) return { key: "ongoing" };
+  if (c.meetingAt && (c.status === "discovery call" || c.meetingAt >= t)) return { key: c.meetingAt < t ? "meetingdone" : "meeting", date: c.meetingAt };
+  if (c.status === "discovery call") return { key: "meeting", date: c.meetingAt || "" };
+  const kw = flowKeyword(last?.note || (!tps.length ? c.notes : ""));
+  if (kw?.key === "notinterested") return { key: "notinterested", kw };
+  if (c.status === "replied") return { key: "replied" };
+  if (emailRequestOpen(c)) return { key: "asked", date: c.emailRequested || "" };
+  if (kw) return { key: kw.key, kw };
+  if (lastCall) {
+    const o = lastCall.outcome || "";
+    if (lastCall.connected || ["spoke", "callback", "notinterested", "qualified"].includes(o)) {
+      if (o === "callback") return { key: "callback" };
+      if (o === "notinterested") return { key: "notinterested" };
+      if (o === "qualified") return { key: "later" };
+      /* real interest on the call, or a warm or hot read: book the meeting */
+      const keen = callStageIdx(callInfo(lastCall).stage || "") >= callStageIdx("interest") || ["hot", "warm"].includes(c.temperature);
+      return { key: keen ? "interested" : "spoke" };
+    }
+    if (["wrongnumber", "notinservice", "cannotcontact"].includes(o)) return { key: "badnumber" };
+    if (["phonesystem", "gatekeeper", "aiassistant"].includes(o)) return { key: "blocked" };
+    let streak = 0;
+    for (let k = calls.length - 1; k >= 0 && !calls[k].connected; k--) streak++;
+    return { key: streak >= 3 ? "noanswer3" : o === "voicemail" ? "voicemail" : "noanswer", streak };
+  }
+  if (!tps.length) return { key: c.status ? "start" : "fresh" };
+  return { key: "nocall" };
+}
+/* how far toward a deal, from what's been logged — nothing assumed.
+   engaged   they've shown interest: a reply, real interest on a call, a warm
+             or hot read, an email they asked for, talk of a meeting
+   booked    a meeting's booked: a meeting day, the "discovery call" status, a
+             call that booked it, an in-person meeting, or the history says so
+   held      the discovery call happened: in talks (status ongoing, now or
+             before), a proposal out, an in-person meeting, or a call that
+             connected on or after the meeting day
+   Won and lost only come into it once there's been a discovery call or a
+   proposal. */
+function flowStage(c, acc, t = today()) {
+  const tags = tagsOf(c).map(normTag);
+  const won = tags.includes(CLIENT_TAG);
+  const proposal = tags.includes(PROPOSAL_TAG);
+  const closed = c?.status === "closed" || acc?.status === "closed" || acc?.status === "bad fit";
+  const day = String(c?.meetingAt || "").slice(0, 10);
+  const meetingAt = isIsoDay(day) ? day : "";
+  const tps = Array.isArray(c?.touchpoints) ? c.touchpoints.filter(Boolean) : [];
+  const hist = Array.isArray(c?.history) ? c.history : [];
+  const was = (re) => hist.find((e) => e && typeof e === "object" && e.kind === "status" && re.test(String(e.text || "")));
+  const met = tps.filter((x) => isMeetingTouch(x) && (!meetingAt || String(x.date || "") >= meetingAt));
+  const onDay = meetingAt && meetingAt <= t ? tps.filter((x) => isCallTouch(x) && callConnected(x) && String(x.date || "") >= meetingAt) : [];
+  /* the history: moved to a status, or out of it ("Status: ongoing → closed")
+     — only a move into one says when */
+  const intoTalks = was(/→ ongoing\b/i);
+  const toTalks = intoTalks || was(/\bongoing →/i);
+  const held = proposal || c?.status === "ongoing" || !!toTalks || met.length > 0 || onDay.length > 0;
+  const bookedCall = tps.find((x) => isCallTouch(x) && callConnected(x) && callInfo(x).stage === "booked");
+  const intoDisc = was(/→ discovery call\b/i);
+  const toDisc = intoDisc || was(/\bdiscovery call →/i);
+  const booked = held || !!meetingAt || c?.status === "discovery call" || c?.callStage === "booked" || !!bookedCall || !!toDisc;
+  const kw = flowKeyword((flowTouches(c).slice(-1)[0] || {}).note || "");
+  const engaged = booked || c?.status === "replied" || !!c?.emailRequested || ["hot", "warm"].includes(c?.temperature) || callStageIdx(c?.callStage || "") >= callStageIdx("interest") || kw?.key === "meeting";
+  return {
+    won,
+    proposal,
+    closed,
+    engaged,
+    booked,
+    held,
+    meetingAt,
+    bookedOn: String(bookedCall?.date || intoDisc?.at || "").slice(0, 10),
+    heldOn: String(met[0]?.date || onDay[0]?.date || intoTalks?.at || (meetingAt && meetingAt <= t ? meetingAt : "")).slice(0, 10),
+  };
+}
+/* the seed flows: what comes next, by what's happened — [channel, days from
+   now, what to do]. A step on a channel they can't be reached on is dropped. */
+const FLOW_TEMPLATES = {
+  fresh: { label: "New lead", why: "Not contacted yet — open with a call", steps: [["call", 0, "First call"], ["email", 1, "Intro email"], ["linkedin", 3, "LinkedIn message"], ["email", 6, "Follow-up email"], ["call", 9, "Call again"]] },
+  start: { label: "Started", why: "Contacted, nothing logged yet — call, then write", steps: [["call", 0, "Call"], ["email", 1, "Intro email"], ["linkedin", 3, "LinkedIn message"], ["email", 6, "Follow-up email"], ["call", 9, "Call again"]] },
+  noanswer: { label: "No answer", why: "The call wasn't answered — call again, no email yet", steps: [["call", 1, "Call again, another time of day"], ["linkedin", 1, "LinkedIn message"], ["call", 3, "Call again"], ["email", 4, "Short email: tried calling"], ["call", 7, "Last call"]] },
+  voicemail: { label: "Voicemail", why: "Left a voicemail — call again, no email yet", steps: [["call", 2, "Call again"], ["linkedin", 2, "LinkedIn message"], ["call", 4, "Call again"], ["email", 5, "Short email: left you a voicemail"]] },
+  noanswer3: { label: "No answer ×3", why: "Three calls unanswered — now write", steps: [["email", 0, "Email: tried to reach you by phone"], ["linkedin", 1, "LinkedIn message"], ["call", 3, "Call again"], ["email", 7, "Follow-up email"], ["call", 10, "Last call"]] },
+  blocked: { label: "Blocked by phone", why: "Reception or the phone system stops calls — email and LinkedIn only", steps: [["email", 0, "Email them directly"], ["linkedin", 1, "LinkedIn message"], ["email", 4, "Follow-up email"], ["email", 9, "Last email"]] },
+  badnumber: { label: "No working number", why: "The number's bad — no calls; email and LinkedIn instead", steps: [["email", 0, "Intro email"], ["linkedin", 2, "LinkedIn message"], ["email", 5, "Follow-up email"], ["email", 10, "Last email"]] },
+  spoke: { label: "Spoke", why: "You talked — recap it, then follow up", steps: [["email", 0, "Recap email"], ["call", 4, "Follow-up call"], ["email", 8, "Check-in email"]] },
+  interested: { label: "Interested", why: "They showed real interest — book the meeting", steps: [["email", 0, "Recap + times to meet"], ["call", 2, "Call to book the meeting"], ["linkedin", 3, "LinkedIn message"], ["email", 5, "Follow-up: a time to meet?"]] },
+  asked: { label: "Asked for an email", why: "They asked for an email — send it, then check they got it", steps: [["email", 0, "Send what they asked for"], ["call", 3, "Call: did it land?"], ["linkedin", 4, "LinkedIn message"], ["email", 7, "Follow-up email"]] },
+  callback: { label: "Call back", why: "They asked to be called back", steps: [["call", 2, "Call back as asked"], ["email", 4, "Follow-up email"]] },
+  replied: { label: "Replied", why: "They replied — answer and book the meeting", steps: [["email", 0, "Reply and offer times"], ["call", 2, "Call to book the meeting"]] },
+  meeting: { label: "Meeting booked", why: "A meeting's booked — confirm it; the discovery call is on its day", steps: [["email", 0, "Confirm the meeting"]] },
+  meetingdone: { label: "Discovery call — how did it go?", why: "The meeting day has passed — log how it went", steps: [] },
+  ongoing: { label: "In talks", why: "The discovery call's done — on to a proposal", steps: [["email", 1, "Recap + next steps"], ["call", 4, "Check in"], ["email", 8, "Send the proposal"]] },
+  proposal: { label: "Proposal sent", why: "The proposal's out — follow it up to a yes or no", steps: [["call", 3, "Call: any questions?"], ["email", 6, "Proposal follow-up"], ["call", 10, "Decision call"]] },
+  textme: { label: "Asked for a text", why: "They'd rather text", steps: [["text", 0, "Text them"], ["call", 3, "Call"]] },
+  linkedin: { label: "LinkedIn", why: "They'd rather talk on LinkedIn", steps: [["linkedin", 0, "LinkedIn message"], ["email", 3, "Email"]] },
+  away: { label: "Away", why: "They're away — try again when they're back", steps: [["call", 14, "Call when they're back"], ["email", 15, "Email"]] },
+  nocall: { label: "Written, not called", why: "Written to but never called — ring them", steps: [["call", 1, "Call"], ["linkedin", 2, "LinkedIn message"], ["email", 5, "Follow-up email"], ["call", 8, "Call again"]] },
+  later: { label: "Later", why: "Not now — put them on a nurture plan", steps: [], suggest: "nurture" },
+  notinterested: { label: "Not interested", why: "Not interested — close them, or nurture if they fit", steps: [], suggest: "close" },
+  nurture: { label: "Nurture", why: "On a nurture plan — its touches are the flow", steps: [] },
+  won: { label: "Won", why: "A client", steps: [] },
+  closed: { label: "Closed", why: "Closed", steps: [] },
+};
+/* when they can only be reached one way, a plain run on that channel */
+const FLOW_FALLBACK = {
+  call: [["call", 1, "Call"], ["call", 4, "Call again"], ["call", 8, "Last call"]],
+  email: [["email", 0, "Email"], ["email", 4, "Follow-up email"], ["email", 9, "Last email"]],
+  linkedin: [["linkedin", 0, "LinkedIn message"], ["linkedin", 5, "Follow-up message"]],
+  text: [["text", 0, "Text"], ["text", 4, "Follow-up text"]],
+};
+const flowHash = (s) => {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+};
+/* the situation in one word — when it changes, a smart flow is re-planned */
+function flowSig(c, acc, t = today()) {
+  const s = flowSituation(c, acc, t);
+  const ch = flowChannels(c, acc);
+  const calls = flowTouches(c).filter((x) => laneOf(x.channel) === "call");
+  return flowHash([s.key, s.kw?.key || "", s.kw?.days ?? "", calls[calls.length - 1]?.id || "", c?.status || "", +ch.call, +ch.email, +ch.linkedin, +ch.text, c?.meetingAt || ""].join("|"));
+}
+/* the steps a smart flow wants from here, dated — before anything's written */
+function flowPlanFor(c, acc, t = today()) {
+  const sit = flowSituation(c, acc, t);
+  const tpl = FLOW_TEMPLATES[sit.key] || FLOW_TEMPLATES.start;
+  const ch = flowChannels(c, acc);
+  let raw = tpl.steps;
+  /* an explicit day in the note moves the first step to it */
+  if (sit.kw?.days != null && raw.length) raw = raw.map((s, i) => (i === 0 ? [s[0], sit.kw.days, s[2]] : [s[0], s[1] - raw[0][1] + sit.kw.days, s[2]]));
+  let steps = raw.filter(([lane]) => ch[lane]);
+  let fell = false;
+  if (!steps.length && raw.length) {
+    const lane = ["call", "email", "linkedin", "text"].find((l) => ch[l]);
+    if (lane) {
+      steps = FLOW_FALLBACK[lane];
+      fell = true;
+    }
+  }
+  /* a call the call log booked (a call-back, a retry) sets the first call's
+     day — one you or the assistant added is kept, but doesn't move the plan */
+  const lastAt = flowTouches(c).slice(-1)[0];
+  const since = lastAt ? String(lastAt.date || flowTouchKey(lastAt).slice(0, 10)) : "";
+  const booked = datedFollowUps(c).filter(({ f, date }) => !f.done && date && date >= (since || t) && !f.fromFlow && !f.fromAssistant && !f.fromNurture);
+  const firstCall = booked.find((x) => laneOf(fuChannelOf(c, x.f)) === "call");
+  /* a written step needs a contact date to count from */
+  const written = !!anchorFor(c, "Cold email");
+  const dated = steps.map(([lane, days, label], i) => ({ lane, label, i, date: addDays(t, Math.max(0, days)) })).filter((s) => s.lane === "call" || written);
+  if (firstCall && sit.key !== "meeting") {
+    const k = dated.findIndex((s) => s.lane === "call");
+    if (k >= 0 && dated[k].date !== firstCall.date) {
+      const shift = Math.round((new Date(firstCall.date) - new Date(dated[k].date)) / 86400000);
+      for (let j = k; j < dated.length; j++) dated[j] = { ...dated[j], date: addDays(dated[j].date, Math.max(0, shift)) };
+    }
+  }
+  /* the discovery call itself, on its day */
+  if (sit.key === "meeting" && sit.date && ch.call) dated.push({ lane: "call", label: "Discovery call", i: dated.length, date: sit.date, discovery: true });
+  return { key: sit.key, label: tpl.label, why: tpl.why, sit, steps: dated.sort((a, b) => a.date.localeCompare(b.date) || a.i - b.i), suggest: tpl.suggest || "", fell, channels: ch };
+}
+const isFlowStep = (f) => !!f?.fromFlow && f.fromFlow !== "manual";
+/* on a smart flow: planned at least once, and not stopped */
+const onSmartFlow = (st, id) => !!(st?.flows || {})[id] && !(st.flows[id].off);
+/* the label a step was planned with */
+function flowStepLabel(f) {
+  const m = String(f?.fromFlow || "").match(/^([a-z0-9]+):(\d+)(d?)$/i);
+  if (m) {
+    if (m[3] === "d") return "Discovery call";
+    const tpl = FLOW_TEMPLATES[m[1]];
+    const s = tpl?.steps?.[+m[2]] || FLOW_FALLBACK[laneOf(f.channel)]?.[+m[2]];
+    if (s) return s[2];
+  }
+  if (f?.fromNurture) return "Nurture touch";
+  return FLOW_CH[laneOf(fuChannelOf({}, f))]?.label || f?.channel || "Follow-up";
+}
+/* write a plan into the schedule. First time (enrol): every pending step
+   that isn't a nurture touch, one you added or one the assistant booked is
+   replaced. After that (re-plan): only the smart flow's own pending steps.
+   A planned step within a day of one that's kept on the same channel isn't
+   added twice. */
+function withSmartFlow(c, acc, { t = today(), enrol = false } = {}) {
+  if (!c) return c;
+  const plan = flowPlanFor(c, acc, t);
+  const keep = (f) => f.done || f.fromNurture || f.fromFlow === "manual" || f.fromAssistant || (!enrol && !isFlowStep(f));
+  let base = c;
+  const dated = datedFollowUps(base);
+  const kept = dated.filter(({ f }) => keep(f));
+  const near = (lane, date) => kept.some(({ f, date: d }) => !f.done && d && laneOf(fuChannelOf(base, f)) === lane && Math.abs((new Date(d) - new Date(date)) / 86400000) <= 1);
+  const add = plan.steps.filter((s) => !near(s.lane, s.date)).map((s) => ({ f: { days: 0, done: false, doneAt: "", channel: FLOW_CH[s.lane].channel, fromFlow: `${plan.key}:${s.i}${s.discovery ? "d" : ""}` }, i: -1, date: s.date }));
+  if (kept.length === dated.length && !add.length) return c;
+  if (!anchorFor(base, PHONE_TRACK) && add.some((a) => a.f.channel === "Phone call")) base = { ...base, callAnchor: t };
+  const list = [...kept, ...add].sort((a, b) => String(a.date || "9999").localeCompare(String(b.date || "9999")) || (a.i < 0) - (b.i < 0) || a.i - b.i);
+  return { ...base, followUps: regapFollowUps(base, list) };
+}
+/* stop a smart flow: its pending steps become ordinary follow-ups */
+function withoutSmartFlow(c) {
+  return { ...c, followUps: (c.followUps || []).map((f) => (isFlowStep(f) && !f.done ? { ...f, fromFlow: "manual" } : f)) };
+}
+/* on every change: new leads (contacted from FLOWS_START on) get a smart
+   flow; a smart flow whose situation moved is re-planned. Returns the same
+   state when nothing changed. settings.flowsAuto false: no one's put on a
+   smart flow by themselves (the ones on one still re-plan). */
+function flowSweep(st, t = today(), start = FLOWS_START) {
+  if (!st?.accounts?.length) return st;
+  const flows = st.flows || {};
+  const auto = st.settings?.flowsAuto !== false;
+  let nextFlows = null;
+  let changed = false;
+  const at = new Date().toISOString();
+  const accounts = st.accounts.map((acc) => {
+    if (!acc?.contacts?.length || acc.archivedAt) return acc;
+    let hit = false;
+    const contacts = acc.contacts.map((c) => {
+      if (!c || c.archivedAt || c.tombstoned || !c.status) return c;
+      const rec = flows[c.id];
+      if (rec?.off) return c;
+      if (!rec && (!auto || c.status === "nurture" || c.status === "closed" || !(String(c.contacted || "") >= start))) return c;
+      const sig = flowSig(c, acc, t);
+      if (rec && rec.sig === sig) return c;
+      const nc = withSmartFlow(c, acc, { t, enrol: !rec });
+      (nextFlows = nextFlows || { ...flows })[c.id] = { sig, at, key: flowSituation(c, acc, t).key };
+      if (nc === c) return c;
+      hit = true;
+      return nc;
+    });
+    if (!hit) return acc;
+    changed = true;
+    return { ...acc, contacts };
+  });
+  if (!changed && !nextFlows) return st;
+  return { ...st, ...(changed ? { accounts } : {}), ...(nextFlows ? { flows: nextFlows } : {}) };
+}
+/* put someone on a smart flow now (or re-plan it): the plan written, the situation noted */
+function smartFlowState(st, ids, reconcile = null, t = today()) {
+  const want = new Set(ids || []);
+  const flows = { ...(st.flows || {}) };
+  const at = new Date().toISOString();
+  let next = st;
+  (st.accounts || []).forEach((acc) => {
+    const hits = (acc.contacts || []).filter((c) => c && want.has(c.id) && c.status && !c.archivedAt && !c.tombstoned);
+    if (!hits.length) return;
+    const old = acc.contacts;
+    next = { ...next, accounts: next.accounts.map((a) => (a.id !== acc.id ? a : { ...a, contacts: a.contacts.map((c) => (hits.includes(c) ? withSmartFlow(c, acc, { t, enrol: !flows[c.id] || !!flows[c.id].off }) : c)) })) };
+    hits.forEach((c) => (flows[c.id] = { sig: flowSig(c, acc, t), at, key: flowSituation(c, acc, t).key }));
+    if (reconcile) next = reconcile(next, acc.id, old);
+  });
+  return { ...next, flows };
+}
+/* stop it: their steps stay, as ordinary follow-ups, and nothing re-plans them */
+function stopSmartFlowState(st, id, reconcile = null) {
+  const r = locateRecord(st, id);
+  if (!r || r.kind !== "contact") return st;
+  const old = r.acc.contacts;
+  let next = { ...st, accounts: st.accounts.map((a) => (a.id !== r.acc.id ? a : { ...a, contacts: a.contacts.map((c) => (c.id === id ? withoutSmartFlow(c) : c)) })), flows: { ...(st.flows || {}), [id]: { off: new Date().toISOString() } } };
+  if (reconcile) next = reconcile(next, r.acc.id, old);
+  return next;
+}
+/* the call on the schedule that IS the discovery call: one planned for it,
+   or a call on the meeting day */
+function discoveryStepOf(c, meetingAt = "") {
+  return (
+    datedFollowUps(c)
+      .filter(({ f }) => !f.done)
+      .sort((a, b) => String(a.date || "9999").localeCompare(String(b.date || "9999")))
+      .find(({ f, date }) => /^[a-z0-9]+:\d+d$/i.test(String(f.fromFlow || "")) || (meetingAt && date === meetingAt && laneOf(fuChannelOf(c, f)) === "call")) || null
+  );
+}
+/* ---- the chart ----
+   Nodes, in order: what's been done (same-channel runs grouped, the last
+   few shown), every pending step by date, a call cadence's next steps,
+   suggestions, then the deal as far as it's got (flowStage): a meeting to
+   book or booked, the discovery call, a proposal, and won or lost — each
+   only once what's been logged gets it there. */
+const FLOW_TONE = { done: "green", due: "red", next: "amber", plan: "muted", end: "muted" };
+function flowNodes(c, acc, t = today(), { maxDone = 4 } = {}) {
+  const nodes = [];
+  if (!c) return { nodes, plan: null };
+  const tps = flowTouches(c);
+  /* done: runs of the same channel and outcome grouped */
+  const groups = [];
+  tps.forEach((x) => {
+    const lane = laneOf(x.channel);
+    const word = lane === "call" ? (x.direction === "in" ? "They called" : x.connected ? (x.outcome === "callback" ? "Call back" : "Spoke") : callOutcome(x.outcome)?.label?.replace(/^Left a /, "") || "No answer") : FLOW_CH[lane].label;
+    const g = groups[groups.length - 1];
+    if (g && g.lane === lane && g.word === word) {
+      g.n++;
+      g.date = x.date || g.date;
+      g.note = x.note || g.note;
+    } else groups.push({ lane, word, n: 1, date: x.date || "", note: x.note || "" });
+  });
+  const hidden = Math.max(0, groups.length - maxDone);
+  if (hidden) nodes.push({ kind: "more", tone: "done", icon: "…", label: `${hidden} earlier`, n: hidden });
+  groups.slice(hidden).forEach((g) => nodes.push({ kind: "done", tone: "done", lane: g.lane, icon: FLOW_CH[g.lane].icon, label: g.n > 1 ? `${g.word} ×${g.n}` : g.word, date: g.date, note: g.note }));
+  const sg = flowStage(c, acc, t);
+  const over = sg.won || sg.closed;
+  /* on a nurture plan, a booked call that was never logged isn't chased */
+  const discPending = sg.booked && !sg.held && !over && c.status !== "nurture";
+  /* pending steps — the discovery call itself (planned for it, or a call on
+     the meeting day) is its own node, further on */
+  const discStep = discPending ? discoveryStepOf(c, sg.meetingAt) : null;
+  datedFollowUps(c)
+    .filter(({ f, i }) => !over && !f.done && i !== discStep?.i)
+    .sort((a, b) => String(a.date || "9999").localeCompare(String(b.date || "9999")))
+    .forEach(({ f, i, date }) => {
+      const lane = laneOf(fuChannelOf(c, f));
+      nodes.push({ kind: "step", tone: date && date <= t ? "due" : "next", lane, icon: FLOW_CH[lane]?.icon || "•", label: flowStepLabel(f), date: date || "", index: i, smart: isFlowStep(f), manual: f.fromFlow === "manual", nurture: !!f.fromNurture });
+    });
+  /* a call cadence: its next step */
+  const cad = over ? null : cadenceNext(c);
+  if (cad) nodes.push({ kind: "cadence", tone: cad.due <= t ? "due" : "next", lane: cad.ch === "email" ? "email" : cad.ch === "linkedin" ? "linkedin" : "call", icon: FLOW_CH[cad.ch === "email" ? "email" : cad.ch === "linkedin" ? "linkedin" : "call"].icon, label: cad.label || "Cadence step", date: cad.due || "" });
+  /* never contacted: the plan a first call would start, not written yet */
+  const plan = flowPlanFor(c, acc, t);
+  const s = plan.key;
+  if (!c.status && !cad && !nodes.some((n) => n.kind === "step")) plan.steps.forEach((p) => nodes.push({ kind: "plan", tone: "plan", lane: p.lane, icon: FLOW_CH[p.lane].icon, label: p.label, date: p.date }));
+  if (plan.suggest === "nurture") nodes.push({ kind: "suggest", tone: "next", icon: "🌱", label: "Nurture?", act: "nurture" });
+  if (plan.suggest === "close") nodes.push({ kind: "suggest", tone: "next", icon: "✗", label: "Close?", act: "close" });
+  if (!nodes.some((n) => n.kind === "step" || n.kind === "cadence" || n.kind === "plan" || n.kind === "suggest") && !discPending && !["won", "closed"].includes(s)) {
+    nodes.push({ kind: "gap", tone: "due", icon: "!", label: Object.values(plan.channels).some(Boolean) ? "No next step" : "No way to reach them" });
+  }
+  /* the deal, as far as it's got — nothing assumed */
+  const live = !sg.won && !sg.closed && c.status !== "nurture";
+  if (sg.booked) nodes.push({ kind: "meeting", tone: "done", icon: "🤝", label: "Meeting booked", date: sg.bookedOn });
+  else if (sg.engaged && live && c.status) nodes.push({ kind: "meeting", tone: "next", icon: "🤝", label: "Book a meeting", date: "" });
+  if (sg.booked) {
+    const md = discStep?.date || sg.meetingAt;
+    const tone = sg.held ? "done" : !discPending ? "end" : md ? (md <= t ? "due" : "next") : "next";
+    const label = sg.held || !discPending ? "Discovery call" : !md ? "Discovery call — set the day" : md < t ? "Discovery call — how did it go?" : "Discovery call";
+    nodes.push({ kind: "discovery", tone, icon: "📅", label, date: sg.held ? sg.heldOn || sg.meetingAt : md || "", ...(discStep ? { index: discStep.i } : {}) });
+  }
+  if (sg.held && (sg.proposal || live)) nodes.push({ kind: "proposal", tone: sg.proposal ? "done" : "next", icon: "📄", label: sg.proposal ? "Proposal sent" : "Proposal" });
+  /* won or lost: only once there's been a discovery call or a proposal —
+     or when it's what happened */
+  if (sg.won) nodes.push({ kind: "won", tone: "done", icon: "✓", label: "Won" });
+  else if (sg.closed) nodes.push({ kind: "close", tone: "closed", icon: "✗", label: sg.held ? "Lost" : "Closed" });
+  else if (sg.held) {
+    nodes.push({ kind: "won", tone: "end", icon: "✓", label: "Won" });
+    nodes.push({ kind: "close", tone: "end", icon: "✗", label: "Lost" });
+  }
+  return { nodes, plan };
+}
+/* steps still to do, by channel — "2 calls · 1 email" */
+function flowCounts(c) {
+  const n = { call: 0, email: 0, linkedin: 0, text: 0 };
+  datedFollowUps(c).forEach(({ f }) => {
+    if (f.done) return;
+    const lane = laneOf(fuChannelOf(c, f));
+    if (n[lane] != null) n[lane]++;
+  });
+  return n;
+}
+const flowCountWords = (n) =>
+  [n.call && `${n.call} call${n.call === 1 ? "" : "s"}`, n.email && `${n.email} email${n.email === 1 ? "" : "s"}`, n.linkedin && `${n.linkedin} LinkedIn`, n.text && `${n.text} text${n.text === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
+/* who's in Flows: anyone contacted, or being dialled */
+function flowLeads(st, t = today()) {
+  const out = [];
+  (st?.accounts || []).forEach((acc) => {
+    if (!acc || acc.archivedAt || acc.tombstoned) return;
+    (acc.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned) return;
+      const touched = flowTouches(c).length > 0;
+      if (!c.status && !touched && !cadenceActive(c)) return;
+      const sg = flowStage(c, acc, t);
+      /* won or closed, the flow's over: what's left on the schedule isn't due */
+      const over = sg.won || sg.closed;
+      const pend = over ? [] : datedFollowUps(c).filter(({ f, date }) => !f.done && date);
+      const due = pend.filter(({ date }) => date <= t);
+      const cad = over ? null : cadenceNext(c);
+      /* a discovery call on (or past) its day, not logged yet, is due — once,
+         if it isn't already a call on the schedule */
+      const md = sg.booked && !sg.held && !over && c.status !== "nurture" ? sg.meetingAt : "";
+      if (md && md <= t && !pend.some(({ f, date }) => date === md && laneOf(fuChannelOf(c, f)) === "call")) due.push({ date: md });
+      const next = [...pend.map((x) => x.date), ...(md ? [md] : [])].sort()[0] || (cad ? cad.due : "");
+      const group = sg.won ? "won" : sg.closed ? "closed" : c.status === "nurture" ? "nurture" : "active";
+      const fl = (st.flows || {})[c.id];
+      out.push({ id: c.id, c, acc, name: c.name || "Unnamed", company: acc.company || "", group, due: due.length + (cad && cad.due <= t ? 1 : 0), firstDue: due.map((x) => x.date).sort()[0] || (cad && cad.due <= t ? cad.due : ""), next, smart: !!fl && !fl.off, off: !!fl?.off });
+    });
+  });
+  return out.sort((a, b) => (b.due > 0) - (a.due > 0) || String(a.firstDue || "9").localeCompare(String(b.firstDue || "9")) || String(a.next || "9").localeCompare(String(b.next || "9")) || a.name.localeCompare(b.name));
+}
+/* ---- editing a flow by hand ---- */
+/* change one contact, wherever it is, its pipeline row kept in step */
+function patchContactState(st, id, fn, reconcile = null) {
+  const r = locateRecord(st, id);
+  if (!r || r.kind !== "contact") return st;
+  const old = r.acc.contacts;
+  const next = { ...st, accounts: st.accounts.map((a) => (a.id !== r.acc.id ? a : { ...a, contacts: a.contacts.map((c) => (c.id === id ? fn(c, a) : c)) })) };
+  return reconcile ? reconcile(next, r.acc.id, old) : next;
+}
+/* a step of your own, on a day: kept when a smart flow re-plans */
+function addFlowStep(c, date, channel) {
+  const fu = { days: 0, done: false, doneAt: "", channel, fromFlow: "manual" };
+  let base = c;
+  if (!anchorFor(base, trackOf(fu))) {
+    if (trackOf(fu) !== PHONE_TRACK) return c;
+    base = { ...base, callAnchor: today() };
+  }
+  const dated = datedFollowUps(base);
+  const list = [...dated, { f: fu, i: -1, date }].sort((a, b) => String(a.date || "9999").localeCompare(String(b.date || "9999")) || (a.i < 0) - (b.i < 0) || a.i - b.i);
+  return { ...base, followUps: regapFollowUps(base, list) };
+}
+/* move a pending step to another day, the rest of the schedule where it was */
+function moveFlowStep(c, index, date) {
+  const dated = datedFollowUps(c);
+  const hit = dated.find((x) => x.i === index);
+  if (!hit || hit.f.done || !date) return c;
+  const list = dated.map((x) => (x.i === index ? { ...x, date } : x)).sort((a, b) => String(a.date || "9999").localeCompare(String(b.date || "9999")) || a.i - b.i);
+  return { ...c, followUps: regapFollowUps(c, list) };
+}
+function removeFlowStep(c, index) {
+  const dated = datedFollowUps(c);
+  const hit = dated.find((x) => x.i === index);
+  if (!hit || hit.f.done) return c;
+  return { ...c, followUps: regapFollowUps(c, dated.filter((x) => x.i !== index)) };
+}
+/* a LinkedIn message, a text or an email sent for a step: logged, and ticked */
+function flowStepDonePure(c, index, t = today(), at = new Date().toISOString()) {
+  const fus = normFollowUps(c);
+  const f = fus[index];
+  if (!f || f.done) return c;
+  const lane = laneOf(fuChannelOf(c, f));
+  const label = flowStepLabel(f);
+  return {
+    ...c,
+    followUps: fus.map((x, k) => (k === index ? { ...x, done: true, doneAt: t } : x)),
+    touchpoints: [...(c.touchpoints || []), { id: uid(), date: t, at, channel: FLOW_CH[lane]?.channel || f.channel || "Cold email", note: lane === "email" ? `Emailed: ${label}` : label }],
+  };
+}
+
+/* 🤝 a meeting booked, from the chart: its day, and the status says so */
+function withMeetingBooked(c, date) {
+  if (!c || !isIsoDay(date)) return c;
+  const was = c.status || "";
+  if (["discovery call", "ongoing"].includes(was)) return { ...c, meetingAt: date };
+  return { ...c, meetingAt: date, status: "discovery call", history: withLog(c, [logEntry("status", `Status: ${was || "—"} → discovery call (meeting booked, from Flows)`)]).history };
+}
+/* 📅 the discovery call on another day — the call for it moves with it */
+function withDiscoveryMoved(c, acc, date, t = today()) {
+  if (!c || !isIsoDay(date)) return c;
+  const ds = discoveryStepOf(c, flowStage(c, acc, t).meetingAt);
+  const next = ds ? moveFlowStep(c, ds.i, date) : c;
+  return { ...next, meetingAt: date };
+}
+/* ✓ the discovery call happened: in talks now, the call for it ticked */
+function withDiscoveryHeld(c, acc, t = today()) {
+  if (!c) return c;
+  const sg = flowStage(c, acc, t);
+  const ds = discoveryStepOf(c, sg.meetingAt);
+  const was = c.status || "";
+  const next = { ...c };
+  if (ds) next.followUps = normFollowUps(c).map((x, k) => (k === ds.i ? { ...x, done: true, doneAt: t } : x));
+  if (!sg.meetingAt || sg.meetingAt > t) next.meetingAt = t;
+  if (was !== "ongoing") {
+    next.status = "ongoing";
+    next.history = withLog(c, [logEntry("status", `Status: ${was || "—"} → ongoing (discovery call held, from Flows)`)]).history;
+  }
+  return next;
 }
 
 /* module-level tombstone helper for deletes outside the App component */
@@ -7430,7 +7982,9 @@ function SkelCrm({ crmView, onCrmView }) {
   const tabs = [
     ["applications", "📋 Applications"],
     ["accounts", "🏢 Accounts"],
+    ["emails", "✉ Emails"],
     ["calls", "☎ Calls"],
+    ["flows", "⇢ Flows"],
   ];
   return (
     <div data-skel-page="crm">
@@ -7536,7 +8090,7 @@ function BootScreen({ isDesktop, mode, onMode, crmView, onCrmView, agentOpen, on
         flexDirection: "column",
       }}
     >
-      <style>{`html, body { margin: 0; padding: 0; background: ${C.bg}; overflow-x: hidden; } button { -webkit-tap-highlight-color: transparent; }
+      <style>{`html, body { margin: 0; padding: 0; background: ${C.bg}; overflow-x: hidden; } body { overflow-x: clip; } button { -webkit-tap-highlight-color: transparent; }
 ${SKEL_CSS}`}</style>
       <div style={{ width: "100%", maxWidth: isDesktop ? (["PIPELINE", "CONTENT", "DASHBOARD"].includes(page) ? 1800 : 900) : 560, margin: "0 auto", flex: 1, paddingBottom: isDesktop ? 0 : 74 }}>
         <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
@@ -8088,7 +8642,7 @@ export default function FlightDeck() {
   const setToast = toastSig.set;
   const syncStatusSig = useMemo(() => createSignal("local"), []); /* see createSignal */
   const setSyncStatus = syncStatusSig.set;
-  const [crmView, setCrmView] = useState("applications"); /* toggle inside the CRM tab: applications / accounts / emails / calls */
+  const [crmView, setCrmView] = useState("applications"); /* toggle inside the CRM tab: applications / accounts / emails / calls / flows */
   const [pipeFilter, setPipeFilter] = useState("active");
   const [pipeSearch, setPipeSearch] = useState("");
   const [accSearch, setAccSearch] = useState("");
@@ -9138,8 +9692,9 @@ export default function FlightDeck() {
          a phone */
       undoStack.current = [prev, ...undoStack.current].slice(0, 3);
       setUndoCount(undoStack.current.length);
-      /* every change moves cadences along — whichever screen logged the touch */
-      return cadenceSweep(fn(prev));
+      /* every change moves cadences along — whichever screen logged the touch —
+         and a smart flow whose lead's situation changed is re-planned */
+      return flowSweep(cadenceSweep(fn(prev)));
     });
     if (msg) flash(msg);
   }, []);
@@ -11856,24 +12411,22 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           </div>
         )}
 
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
-          <div style={{ display: "flex", gap: 6 }}>
-            {[
-              ["applications", `📋 Applications (${realApplicationsCount})`],
-              ["accounts", `🏢 Accounts (${(state.accounts || []).length})`],
-              /* who to email today — it fills itself with who's due */
-              ["emails", `✉ Emails (${emailRun.rows.length})`],
-              ["calls", `☎ Calls (${callQueue.length})`],
-            ].map(([k, l]) => (
-              <button
-                key={k}
-                onClick={() => setCrmView(k)}
-                style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "7px 14px", borderRadius: 20, border: `1px solid ${crmView === k ? C.amber : C.panelEdge}`, background: crmView === k ? "rgba(245,185,66,0.12)" : "transparent", color: crmView === k ? C.amber : C.muted, cursor: "pointer" }}
-              >
-                {l}
-              </button>
-            ))}
-          </div>
+        {/* the CRM's sections, along the top — sticky, and a compact grid on a phone */}
+        <CrmNav
+          isDesktop={isDesktop}
+          active={crmView}
+          onPick={setCrmView}
+          items={[
+            { key: "applications", icon: "📋", label: "Applications", short: "Apps", count: realApplicationsCount },
+            { key: "accounts", icon: "🏢", label: "Accounts", short: "Accounts", count: (state.accounts || []).length },
+            /* who to email today — it fills itself with who's due */
+            { key: "emails", icon: "✉", label: "Emails", short: "Emails", count: emailRun.rows.length },
+            { key: "calls", icon: "☎", label: "Calls", short: "Calls", count: callQueue.length },
+            /* leads with a step due today or late */
+            { key: "flows", icon: "⇢", label: "Flows", short: "Flows", count: flowDueCount, alert: true },
+          ]}
+        />
+        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
           {/* on mobile this claims its own full-width line so the inline search
               has room to stretch beside the icons */}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", ...(isDesktop ? {} : { flex: "1 1 100%" }) }}>
@@ -11995,6 +12548,8 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           renderCalls()
         ) : crmView === "emails" ? (
           renderEmails()
+        ) : crmView === "flows" ? (
+          renderFlows()
         ) : crmView === "accounts" ? (
           renderAccounts()
         ) : (
@@ -15460,6 +16015,33 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     />
   );
 
+  /* ---- flows ---- */
+  const flowList = useMemo(() => flowLeads(state), [state.accounts, state.flows]);
+  const flowDueCount = useMemo(() => flowList.filter((l) => l.due > 0 && l.group !== "closed" && l.group !== "won").length, [flowList]);
+  const renderFlows = () => (
+    <FlowsPanel
+      st={state}
+      leads={flowList}
+      isDesktop={isDesktop}
+      onOpenCard={(l) => setContactCard({ contact: l.c, company: l.company, accountId: l.acc.id })}
+      onLogCall={(l) => setCallQueueContact({ contact: l.c, accountId: l.acc.id, company: l.company })}
+      onUseSmart={(ids) => mutate((st) => smartFlowState(st, ids, reconcileAccountApplications), ids.length === 1 ? "✨ Smart flow planned from what's happened" : `✨ Smart flows planned for ${ids.length} leads`)}
+      onStopSmart={(id) => mutate((st) => stopSmartFlowState(st, id, reconcileAccountApplications), "Smart flow stopped — its steps stay as follow-ups")}
+      onAddStep={(id, lane, date) => mutate((st) => patchContactState(st, id, (c) => addFlowStep(c, date, FLOW_CH[lane].channel), reconcileAccountApplications), `＋ ${FLOW_CH[lane].label} added for ${date === today() ? "today" : date}`)}
+      onMoveStep={(id, i, date) => mutate((st) => patchContactState(st, id, (c) => moveFlowStep(c, i, date), reconcileAccountApplications), `📅 Moved to ${date}`)}
+      onRemoveStep={(id, i) => mutate((st) => patchContactState(st, id, (c) => removeFlowStep(c, i), reconcileAccountApplications), "Step removed")}
+      onDoneStep={(id, i) => mutate((st) => patchContactState(st, id, (c) => flowStepDonePure(c, i), reconcileAccountApplications), "✓ Logged — the flow moves on")}
+      onWon={(l) => markDeal(l.acc.id, l.id, CLIENT_TAG)}
+      onCloseLead={(l) => mutate((st) => patchContactState(st, l.id, (c) => ({ ...c, status: "closed", history: withLog(c, [logEntry("status", `Status: ${c.status || "—"} → closed (from Flows)`)]).history }), reconcileAccountApplications), `✗ ${l.name} closed`)}
+      onNurture={(l, k) => setNurturePlan(l.acc.id, l.id, k)}
+      onGoEmails={() => setCrmView("emails")}
+      onBooked={(l, date) => mutate((st) => patchContactState(st, l.id, (c) => withMeetingBooked(c, date), reconcileAccountApplications), `🤝 Meeting booked — the discovery call is ${date === today() ? "today" : date}`)}
+      onHeld={(l) => mutate((st) => patchContactState(st, l.id, (c, a) => withDiscoveryHeld(c, a), reconcileAccountApplications), "✓ Discovery call held — now in talks")}
+      onMoveMeeting={(l, date) => mutate((st) => patchContactState(st, l.id, (c, a) => withDiscoveryMoved(c, a, date), reconcileAccountApplications), `📅 Discovery call moved to ${date === today() ? "today" : date}`)}
+      onProposal={(l) => markDeal(l.acc.id, l.id, PROPOSAL_TAG)}
+    />
+  );
+
   const renderCalls = () => {
     const uncalled = callQueue.filter((r) => r.calls === 0 && r.dialable).length;
     const callOnly = callQueue.filter((r) => countedByCallOnly(r.contact));
@@ -16609,6 +17191,10 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         input[type="date"]::-webkit-calendar-picker-indicator { padding: 3px; margin-left: 4px; }
         input[type="date"]::-webkit-datetime-edit { padding: 0; }
         html, body { margin: 0; padding: 0; background: ${C.bg}; overflow-x: hidden; }
+        /* clip, where it's supported: the same no-sideways-scroll, without making
+           the body a scroll box of its own — which would stop sticky bars (the
+           CRM's nav) from sticking to the page */
+        body { overflow-x: clip; }
         button { -webkit-tap-highlight-color: transparent; }
         /* CRM chat on a phone: holding a message opens Copy / Select text, so
            the phone's own word selection would fight it — it's off inside
@@ -34925,7 +35511,7 @@ function SyncBadge({ sig }) {
 function ToastView({ sig, bottom }) {
   const toast = useSignal(sig);
   if (!toast) return null;
-  return <div style={{ position: "fixed", bottom, left: "50%", transform: "translateX(-50%)", background: C.panelEdge, color: C.ink, fontSize: 13, fontWeight: 600, padding: "8px 18px", borderRadius: 20, zIndex: 60 }}>{toast}</div>;
+  return <div style={{ position: "fixed", bottom, left: "50%", transform: "translateX(-50%)", background: C.panelEdge, color: C.ink, fontSize: 13, fontWeight: 600, padding: "8px 18px", borderRadius: 20, zIndex: 60, pointerEvents: "none" }}>{toast}</div>;
 }
 
 /* Long lists draw their first rows straight away and the rest as you scroll
@@ -38671,6 +39257,597 @@ function EmailRunPanel({ st, run, isDesktop, work, onDraft, onDraftAll, onStop, 
         </div>
       )}
     </div>
+  );
+}
+
+/* ---- flows on screen ---- */
+const FLOW_TONE_C = { done: C.green, due: C.red, next: C.amber, plan: C.muted, end: C.muted, closed: C.muted };
+const FLOW_TONE_BG = { done: "rgba(74,222,128,0.16)", due: "rgba(248,113,113,0.16)", next: "rgba(245,185,66,0.14)", plan: "transparent", end: "transparent", closed: "rgba(148,163,184,0.16)" };
+/* when something was done: "today", "3d ago", "12 Nov" */
+function flowAgo(date, t = today()) {
+  if (!date) return "";
+  const n = Math.round((new Date(t) - new Date(date)) / 86400000);
+  if (n <= 0) return "today";
+  if (n < 30) return `${n}d ago`;
+  return new Date(`${date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+}
+/* "today", "2d late", "Fri", "12 Dec" */
+function flowWhen(date, t = today()) {
+  if (!date) return "";
+  if (date === t) return "today";
+  const n = Math.round((new Date(t) - new Date(date)) / 86400000);
+  if (n > 0) return `${n}d late`;
+  const d = new Date(`${date}T00:00:00Z`);
+  if (n >= -6) return d.toLocaleDateString("en-GB", { weekday: "short", timeZone: "UTC" });
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+}
+/* the chain itself: numbered circles with icons, arrows between, wrapping —
+   small on a phone */
+function FlowChart({ nodes, compact, selKey, onNode }) {
+  const size = compact ? 34 : 46;
+  const w = compact ? 52 : 70;
+  let n = 0;
+  const arrow = (k) => (
+    <span key={`a${k}`} aria-hidden="true" style={{ color: C.muted, fontSize: compact ? 10 : 12, alignSelf: "flex-start", marginTop: size / 2 - 7, opacity: 0.7 }}>
+      →
+    </span>
+  );
+  const items = [];
+  const ends = nodes.filter((x) => x.kind === "won" || x.kind === "close");
+  const body = nodes.filter((x) => x.kind !== "won" && x.kind !== "close");
+  const node = (x, k, small = false) => {
+    const numbered = ["done", "step", "cadence", "plan"].includes(x.kind);
+    if (numbered) n++;
+    const tone = x.tone || "end";
+    const col = FLOW_TONE_C[tone] || C.muted;
+    const sz = small ? Math.round(size * 0.72) : size;
+    const key = `${x.kind}:${x.index ?? k}`;
+    const sel = selKey === key;
+    return (
+      <button
+        key={key}
+        type="button"
+        data-flow-node={x.kind}
+        data-flow-tone={tone}
+        data-flow-lane={x.lane || ""}
+        onClick={(e) => {
+          e.stopPropagation();
+          onNode && onNode(x, key);
+        }}
+        title={`${x.label}${x.date ? ` · ${x.date}` : ""}`}
+        style={{ width: small ? w * 0.8 : w, display: "flex", flexDirection: "column", alignItems: "center", gap: 3, background: "transparent", border: "none", padding: 0, cursor: onNode ? "pointer" : "default", flexShrink: 0 }}
+      >
+        <span
+          style={{
+            width: sz,
+            height: sz,
+            borderRadius: "50%",
+            boxSizing: "border-box",
+            border: `${sel ? 2 : 1.5}px ${tone === "plan" || tone === "end" ? "dashed" : "solid"} ${sel ? C.ink : col}`,
+            background: FLOW_TONE_BG[tone] || "transparent",
+            color: tone === "end" || tone === "plan" ? C.muted : col,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            lineHeight: 1,
+            position: "relative",
+          }}
+        >
+          {numbered && !compact && <span style={{ fontFamily: mono, fontSize: 8, opacity: 0.8, marginBottom: 2 }}>{String(n).padStart(2, "0")}</span>}
+          <span style={{ fontSize: x.icon === "in" ? (compact ? 11 : 13) : compact ? 13 : 15, fontWeight: x.icon === "in" ? 800 : 400, fontFamily: x.icon === "in" ? sans : undefined }}>{x.icon}</span>
+          {numbered && compact && <span style={{ position: "absolute", top: -4, left: -4, fontFamily: mono, fontSize: 7, color: C.muted, background: C.panel, borderRadius: 6, padding: "0 2px" }}>{String(n).padStart(2, "0")}</span>}
+          {tone === "done" && x.kind !== "more" && x.kind !== "won" && <span style={{ position: "absolute", bottom: -3, right: -3, fontSize: compact ? 8 : 9, background: C.green, color: C.bg, borderRadius: 7, width: compact ? 12 : 14, height: compact ? 12 : 14, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800 }}>✓</span>}
+        </span>
+        <span style={{ fontSize: compact ? 9 : 10.5, color: tone === "end" || tone === "plan" ? C.muted : C.ink, textAlign: "center", lineHeight: 1.2, maxWidth: small ? w * 0.8 : w, overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflowWrap: "anywhere" }}>{x.label}</span>
+        {x.date && tone === "done" && <span style={{ fontFamily: mono, fontSize: compact ? 8 : 9, color: C.muted }}>{flowAgo(x.date)}</span>}
+        {x.date && tone !== "done" && <span style={{ fontFamily: mono, fontSize: compact ? 8 : 9, color: tone === "due" ? C.red : x.kind === "discovery" ? col : C.muted }}>{flowWhen(x.date)}</span>}
+      </button>
+    );
+  };
+  body.forEach((x, k) => {
+    if (k) items.push(arrow(k));
+    items.push(node(x, k));
+  });
+  if (ends.length) {
+    if (body.length) items.push(arrow("end"));
+    items.push(
+      <span key="ends" data-flow-ends style={{ display: "flex", flexDirection: compact ? "row" : "column", gap: compact ? 2 : 4, flexShrink: 0 }}>
+        {ends.map((x, k) => node(x, `e${k}`, true))}
+      </span>
+    );
+  }
+  return (
+    <div data-flow-chart style={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: compact ? 3 : 6, rowGap: compact ? 8 : 10, padding: "6px 0 2px" }}>
+      {items}
+    </div>
+  );
+}
+const FLOW_BTN = { display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4, boxSizing: "border-box", fontFamily: sans, fontSize: 11, fontWeight: 700, borderRadius: 8, padding: "6px 9px", border: `1px solid ${C.panelEdge}`, background: "transparent", color: C.muted, cursor: "pointer", textDecoration: "none", whiteSpace: "nowrap" };
+const FLOW_FILTERS = [
+  { key: "due", label: "Due" },
+  { key: "active", label: "Active" },
+  { key: "nurture", label: "Nurture" },
+  { key: "won", label: "Won" },
+  { key: "closed", label: "Closed" },
+  { key: "all", label: "All" },
+];
+const FLOW_PAGE = 25;
+function FlowsPanel({ st, leads, isDesktop, onOpenCard, onLogCall, onUseSmart, onStopSmart, onAddStep, onMoveStep, onRemoveStep, onDoneStep, onWon, onCloseLead, onNurture, onGoEmails, onBooked, onHeld, onMoveMeeting, onProposal }) {
+  const t = today();
+  const counts = useMemo(() => {
+    const k = { due: 0, active: 0, nurture: 0, won: 0, closed: 0, all: leads.length };
+    leads.forEach((l) => {
+      k[l.group]++;
+      if (l.due > 0 && l.group !== "closed" && l.group !== "won") k.due++;
+    });
+    return k;
+  }, [leads]);
+  const [filter, setFilter] = useState(counts.due ? "due" : "active");
+  const [q, setQ] = useState("");
+  const [shown, setShown] = useState(FLOW_PAGE);
+  const [open, setOpen] = useState(null);
+  const [sel, setSel] = useState(null);
+  const [addLane, setAddLane] = useState("call");
+  const [addDate, setAddDate] = useState(addDays(t, 1));
+  const [moveDate, setMoveDate] = useState("");
+  const [bulk, setBulk] = useState(false);
+  const s = q.trim().toLowerCase();
+  const list = leads.filter((l) => (filter === "all" ? true : filter === "due" ? l.due > 0 && l.group !== "closed" && l.group !== "won" : l.group === filter) && (!s || `${l.name} ${l.company} ${l.c.position || ""}`.toLowerCase().includes(s)));
+  const canSmart = list.filter((l) => !l.smart && l.c.status && l.group === "active");
+  const page = list.slice(0, shown);
+  return (
+    <div data-flows>
+      <div data-flows-bar style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "10px 12px", marginBottom: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+          <Label style={{ marginBottom: 0 }}>⇢ Flows</Label>
+          <span style={{ fontSize: 11, color: C.muted }}>
+            <span style={{ color: counts.due ? C.red : C.green, fontWeight: 700 }}>{counts.due} due</span> · {counts.active} active · <span style={{ color: C.green }}>done</span> / <span style={{ color: C.red }}>due</span> / <span style={{ color: C.amber }}>coming up</span>
+          </span>
+        </div>
+        <div data-flow-filters style={{ display: "flex", gap: 4, flexWrap: isDesktop ? "wrap" : "nowrap", overflowX: isDesktop ? "visible" : "auto", marginTop: 8, paddingBottom: 2 }}>
+          {FLOW_FILTERS.map((f) => (
+            <button
+              key={f.key}
+              type="button"
+              data-flow-filter={f.key}
+              aria-pressed={filter === f.key}
+              onClick={() => {
+                setFilter(f.key);
+                setShown(FLOW_PAGE);
+              }}
+              style={{ ...FLOW_BTN, padding: "4px 9px", borderRadius: 14, flexShrink: 0, color: filter === f.key ? (f.key === "due" ? C.red : C.amber) : C.muted, borderColor: filter === f.key ? (f.key === "due" ? C.red : C.amber) : C.panelEdge, background: filter === f.key ? "rgba(245,185,66,0.08)" : "transparent" }}
+            >
+              {f.label} <span style={{ fontFamily: mono, fontSize: 10, opacity: 0.8 }}>{counts[f.key]}</span>
+            </button>
+          ))}
+        </div>
+        <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+          <input data-flow-q value={q} onChange={(e) => setQ(e.target.value)} placeholder="🔎 Name or company" style={{ ...inputStyle, flex: "1 1 160px", padding: "7px 9px", fontSize: isDesktop ? 13 : 16 }} />
+          {canSmart.length > 0 && !bulk && (
+            <button type="button" data-flow-bulk={canSmart.length} onClick={() => setBulk(true)} style={{ ...FLOW_BTN, color: C.blue, borderColor: C.blue }}>
+              ✨ Smart flow for {canSmart.length}
+            </button>
+          )}
+        </div>
+        {bulk && (
+          <div data-flow-bulk-confirm style={{ marginTop: 8, fontSize: 12, color: C.muted, lineHeight: 1.5 }}>
+            Plans each of these {canSmart.length} from what&apos;s happened with them and replaces their remaining follow-ups — nurture touches and steps you added stay. You can undo it.
+            <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+              <button
+                type="button"
+                data-flow-bulk-go
+                onClick={() => {
+                  onUseSmart(canSmart.map((l) => l.id));
+                  setBulk(false);
+                }}
+                style={{ ...FLOW_BTN, color: C.bg, background: C.blue, borderColor: C.blue }}
+              >
+                ✨ Use smart flows
+              </button>
+              <button type="button" onClick={() => setBulk(false)} style={{ ...FLOW_BTN }}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {page.length === 0 && (
+        <div data-flows-empty style={{ background: C.panel, border: `1px dashed ${C.panelEdge}`, borderRadius: 12, padding: "18px 14px", textAlign: "center", fontSize: 13, color: C.muted, lineHeight: 1.6 }}>
+          {filter === "due" ? "Nothing due — every flow is on track." : s ? `No one matches “${q.trim()}”.` : "No leads here yet. A lead shows up once you've reached out."}
+        </div>
+      )}
+
+      {page.map((l) => {
+        const { nodes, plan } = flowNodes(l.c, l.acc, t);
+        const cnt = flowCounts(l.c);
+        const over = plan.key === "won" || plan.key === "closed";
+        const words = over ? "" : flowCountWords(cnt);
+        const nextStep = nodes
+          .filter((x) => x.kind === "step" || x.kind === "cadence" || ((x.kind === "discovery" || x.kind === "meeting") && (x.tone === "next" || x.tone === "due")))
+          .sort((a, b) => String(a.date || "9999").localeCompare(String(b.date || "9999")))[0];
+        const isOpen = open === l.id;
+        const selNode = sel && sel.id === l.id ? sel.node : null;
+        const ch = plan.channels;
+        const fus = normFollowUps(l.c);
+        return (
+          <div key={l.id} data-flow-lead={l.id} data-flow-due={l.due} data-flow-smart={l.smart ? "on" : l.off ? "off" : ""} style={{ background: C.panel, border: `1px solid ${l.due ? "rgba(248,113,113,0.55)" : C.panelEdge}`, borderRadius: 10, padding: isDesktop ? "10px 12px" : "8px 9px", marginBottom: 6 }}>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 8 }}>
+              <button type="button" data-flow-name onClick={() => onOpenCard(l)} style={{ flex: 1, minWidth: 0, textAlign: "left", background: "transparent", border: "none", padding: 0, cursor: "pointer" }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{l.name}</div>
+                <div style={{ fontSize: 11, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{[l.c.position, l.company].filter(Boolean).join(" · ")}</div>
+              </button>
+              <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 3, flexShrink: 0 }}>
+                <span data-flow-plan={plan.key} title={plan.why} style={{ fontFamily: mono, fontSize: 9, fontWeight: 700, color: l.smart ? C.blue : C.muted, border: `1px solid ${l.smart ? C.blue : C.panelEdge}`, borderRadius: 8, padding: "1px 6px", whiteSpace: "nowrap" }}>
+                  {l.smart ? "✨ " : ""}
+                  {plan.label}
+                </span>
+                <button type="button" data-flow-edit aria-expanded={isOpen} onClick={() => (setOpen(isOpen ? null : l.id), setSel(null))} style={{ ...FLOW_BTN, padding: "2px 7px", fontSize: 10 }}>
+                  {isOpen ? "Done" : "Edit ▾"}
+                </button>
+              </div>
+            </div>
+            <div style={{ fontSize: 11, color: C.muted, marginTop: 3, lineHeight: 1.4 }}>
+              {nextStep ? (
+                <>
+                  Next: <span style={{ color: nextStep.tone === "due" ? C.red : C.amber, fontWeight: 700 }}>{nextStep.label}</span> {nextStep.date ? `· ${flowWhen(nextStep.date)}` : ""}
+                </>
+              ) : (
+                <span>{plan.why}</span>
+              )}
+              {words ? ` · ${words} to go` : ""}
+            </div>
+            <FlowChart
+              nodes={nodes}
+              compact={!isDesktop}
+              selKey={selNode ? selNode.key : null}
+              onNode={(x, key) => {
+                setSel(selNode && selNode.key === key ? null : { id: l.id, node: { ...x, key } });
+                setMoveDate(x.date && x.date > t ? x.date : addDays(t, 1));
+              }}
+            />
+            {/* what a step can do */}
+            {selNode && (
+              <div data-flow-sheet={selNode.kind} style={{ background: C.bg, border: `1px solid ${FLOW_TONE_C[selNode.tone] || C.panelEdge}`, borderRadius: 8, padding: "8px 9px", marginTop: 6, fontSize: 12, color: C.ink }}>
+                <div style={{ fontWeight: 700, marginBottom: 6 }}>
+                  {selNode.icon} {selNode.label}
+                  {selNode.date ? <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, fontWeight: 400 }}> · {selNode.date}</span> : ""}
+                </div>
+                {selNode.kind === "done" && <div style={{ color: C.muted, lineHeight: 1.4 }}>{selNode.note ? `“${clip(selNode.note, 200)}”` : "Done."}</div>}
+                {selNode.kind === "more" && <div style={{ color: C.muted }}>Earlier touches — the whole history is on their card.</div>}
+                {selNode.kind === "plan" && <div style={{ color: C.muted }}>Planned — it starts once you&apos;ve reached them.</div>}
+                {selNode.kind === "cadence" && <div style={{ color: C.muted, marginBottom: 6 }}>A step of their call cadence — it&apos;s in Calls.</div>}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {(selNode.kind === "cadence" || (selNode.kind === "step" && selNode.lane === "call") || (selNode.kind === "discovery" && (selNode.tone === "next" || selNode.tone === "due"))) && ch.call && (
+                    <button type="button" data-flow-act="call" onClick={() => onLogCall(l)} style={{ ...FLOW_BTN, color: C.green, borderColor: C.green }}>
+                      ☎ Log a call
+                    </button>
+                  )}
+                  {selNode.kind === "step" && selNode.lane === "email" && (
+                    <>
+                      <button type="button" data-flow-act="emails" onClick={onGoEmails} style={{ ...FLOW_BTN, color: C.blue, borderColor: C.blue }}>
+                        ✉ Write it in Emails
+                      </button>
+                      <a data-flow-act="gmail" href={gmailComposeUrl({ to: l.c.email || "" })} target="_blank" rel="noopener noreferrer" style={{ ...FLOW_BTN, color: C.ink }}>
+                        Gmail ↗
+                      </a>
+                    </>
+                  )}
+                  {selNode.kind === "step" && selNode.lane === "linkedin" && l.c.linkedin && (
+                    <a data-flow-act="linkedin" href={/^https?:\/\//i.test(l.c.linkedin) ? l.c.linkedin : `https://${l.c.linkedin}`} target="_blank" rel="noopener noreferrer" style={{ ...FLOW_BTN, color: C.blue }}>
+                      Open LinkedIn ↗
+                    </a>
+                  )}
+                  {selNode.kind === "step" && selNode.lane === "text" && hasPhone(l.c) && (
+                    <a data-flow-act="sms" href={`sms:${String(l.c.phone).split(/[|/;,]/)[0].replace(/[^\d+]/g, "")}`} style={{ ...FLOW_BTN, color: C.blue }}>
+                      💬 Text ↗
+                    </a>
+                  )}
+                  {selNode.kind === "step" && selNode.lane !== "call" && (
+                    <button
+                      type="button"
+                      data-flow-act="done"
+                      onClick={() => {
+                        onDoneStep(l.id, selNode.index);
+                        setSel(null);
+                      }}
+                      style={{ ...FLOW_BTN, color: C.green, borderColor: C.green }}
+                    >
+                      ✓ {selNode.lane === "email" ? "Sent" : "Done"}
+                    </button>
+                  )}
+                  {selNode.kind === "step" && (
+                    <>
+                      <input data-flow-move-date type="date" value={moveDate} min={t} onChange={(e) => setMoveDate(e.target.value)} style={{ ...inputStyle, width: 140, padding: "4px 6px", fontSize: isDesktop ? 12 : 16 }} />
+                      <button
+                        type="button"
+                        data-flow-act="move"
+                        disabled={!moveDate || moveDate === selNode.date}
+                        onClick={() => {
+                          onMoveStep(l.id, selNode.index, moveDate);
+                          setSel(null);
+                        }}
+                        style={{ ...FLOW_BTN, opacity: !moveDate || moveDate === selNode.date ? 0.5 : 1 }}
+                      >
+                        📅 Move
+                      </button>
+                      <button
+                        type="button"
+                        data-flow-act="remove"
+                        onClick={() => {
+                          onRemoveStep(l.id, selNode.index);
+                          setSel(null);
+                        }}
+                        style={{ ...FLOW_BTN, color: C.red }}
+                      >
+                        ✕ Remove
+                      </button>
+                    </>
+                  )}
+                  {selNode.kind === "meeting" && selNode.tone !== "done" && (
+                    <>
+                      <span style={{ color: C.muted, lineHeight: 1.4, flexBasis: "100%" }}>They&apos;re interested — once a time&apos;s agreed, put it here and the discovery call goes in on its day.</span>
+                      <input data-flow-meet-date type="date" value={moveDate} min={t} onChange={(e) => setMoveDate(e.target.value)} style={{ ...inputStyle, width: 140, padding: "4px 6px", fontSize: isDesktop ? 12 : 16 }} />
+                      <button
+                        type="button"
+                        data-flow-act="booked"
+                        disabled={!moveDate}
+                        onClick={() => {
+                          onBooked(l, moveDate);
+                          setSel(null);
+                        }}
+                        style={{ ...FLOW_BTN, color: C.green, borderColor: C.green, opacity: moveDate ? 1 : 0.5 }}
+                      >
+                        🤝 Meeting booked
+                      </button>
+                    </>
+                  )}
+                  {selNode.kind === "meeting" && selNode.tone === "done" && <span style={{ color: C.muted }}>Booked{l.c.meetingAt ? ` — the discovery call is ${l.c.meetingAt}` : ""}.</span>}
+                  {selNode.kind === "discovery" && (selNode.tone === "next" || selNode.tone === "due") && (
+                    <>
+                      <button
+                        type="button"
+                        data-flow-act="held"
+                        onClick={() => {
+                          onHeld(l);
+                          setSel(null);
+                        }}
+                        style={{ ...FLOW_BTN, color: C.green, borderColor: C.green }}
+                      >
+                        ✓ It happened — in talks
+                      </button>
+                      <input data-flow-move-date type="date" value={moveDate} min={t} onChange={(e) => setMoveDate(e.target.value)} style={{ ...inputStyle, width: 140, padding: "4px 6px", fontSize: isDesktop ? 12 : 16 }} />
+                      <button
+                        type="button"
+                        data-flow-act="reschedule"
+                        disabled={!moveDate || moveDate === selNode.date}
+                        onClick={() => {
+                          onMoveMeeting(l, moveDate);
+                          setSel(null);
+                        }}
+                        style={{ ...FLOW_BTN, opacity: !moveDate || moveDate === selNode.date ? 0.5 : 1 }}
+                      >
+                        📅 {selNode.date ? "Move it" : "Set the day"}
+                      </button>
+                    </>
+                  )}
+                  {selNode.kind === "discovery" && selNode.tone === "done" && <span style={{ color: C.muted }}>Held — now it&apos;s on to a proposal.</span>}
+                  {selNode.kind === "discovery" && selNode.tone === "end" && (
+                    <>
+                      <span style={{ color: C.muted, lineHeight: 1.4, flexBasis: "100%" }}>{l.group === "nurture" ? "Booked, then put on a nurture plan — never logged as held." : "Booked, but never logged as held."}</span>
+                      {l.group === "nurture" && (
+                        <button
+                          type="button"
+                          data-flow-act="held"
+                          onClick={() => {
+                            onHeld(l);
+                            setSel(null);
+                          }}
+                          style={{ ...FLOW_BTN, color: C.green, borderColor: C.green }}
+                        >
+                          ✓ It did happen — in talks
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {selNode.kind === "proposal" && (
+                    <button
+                      type="button"
+                      data-flow-act="proposal"
+                      onClick={() => {
+                        onProposal(l);
+                        setSel(null);
+                      }}
+                      style={{ ...FLOW_BTN, color: selNode.tone === "done" ? C.muted : C.green, borderColor: selNode.tone === "done" ? C.panelEdge : C.green }}
+                    >
+                      {selNode.tone === "done" ? "↩ Not sent after all" : "📄 Proposal sent"}
+                    </button>
+                  )}
+                  {(selNode.kind === "won" || (selNode.kind === "suggest" && selNode.act === "won")) && (
+                    <button
+                      type="button"
+                      data-flow-act="won"
+                      onClick={() => {
+                        onWon(l);
+                        setSel(null);
+                      }}
+                      style={{ ...FLOW_BTN, color: C.green, borderColor: C.green }}
+                    >
+                      {selNode.tone === "done" ? "↩ Not won after all" : "🏆 Mark as won"}
+                    </button>
+                  )}
+                  {(selNode.kind === "close" || (selNode.kind === "suggest" && selNode.act === "close")) && selNode.tone !== "closed" && (
+                    <button
+                      type="button"
+                      data-flow-act="close"
+                      onClick={() => {
+                        onCloseLead(l);
+                        setSel(null);
+                      }}
+                      style={{ ...FLOW_BTN, color: C.red, borderColor: C.red }}
+                    >
+                      {selNode.label === "Lost" ? "✗ Lost — close it" : "✗ Close this lead"}
+                    </button>
+                  )}
+                  {selNode.kind === "close" && selNode.tone === "closed" && <span style={{ color: C.muted }}>Closed. Reopen them from their card.</span>}
+                  {selNode.kind === "suggest" && selNode.act === "nurture" &&
+                    ["30", "60", "90"].map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        data-flow-act={`nurture-${k}`}
+                        onClick={() => {
+                          onNurture(l, k);
+                          setSel(null);
+                        }}
+                        style={{ ...FLOW_BTN, color: C.amber, borderColor: C.amber }}
+                      >
+                        🌱 {k}-day nurture
+                      </button>
+                    ))}
+                  {selNode.kind === "gap" && (
+                    <button type="button" data-flow-act="plan" onClick={() => (onUseSmart([l.id]), setSel(null))} style={{ ...FLOW_BTN, color: C.blue, borderColor: C.blue }}>
+                      ✨ Plan the next steps
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {/* editing the flow: smart on or off, and steps of your own */}
+            {isOpen && (
+              <div data-flow-editor style={{ borderTop: `1px solid ${C.panelEdge}`, marginTop: 8, paddingTop: 8 }}>
+                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 6 }}>
+                  {l.smart ? `✨ Smart flow — ${plan.why.toLowerCase()}. It re-plans itself when something happens.` : l.c.status ? "Their follow-ups as they are. A smart flow plans the rest from what's happened." : "Not reached yet — the call run works on them first."}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+                  {l.c.status && l.group === "active" && (
+                    <button type="button" data-flow-smart-go onClick={() => onUseSmart([l.id])} style={{ ...FLOW_BTN, color: C.blue, borderColor: C.blue }}>
+                      {l.smart ? "↻ Re-plan now" : "✨ Use smart flow"}
+                    </button>
+                  )}
+                  {l.smart && (
+                    <button type="button" data-flow-smart-stop onClick={() => onStopSmart(l.id)} style={{ ...FLOW_BTN }}>
+                      Stop smart flow
+                    </button>
+                  )}
+                </div>
+                {over && <div style={{ fontSize: 11, color: C.muted }}>{plan.key === "won" ? "🏆 A client — this flow's done." : "Closed — this flow's done. Reopen them from their card to plan more."}</div>}
+                {!over && <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                  <span style={{ fontSize: 11, color: C.muted, marginRight: 2 }}>＋ Add</span>
+                  {FLOW_LANES.map((lane) => {
+                    const okLane = ch[lane];
+                    const why = lane === "call" ? "no working number" : lane === "email" ? "no email address" : lane === "linkedin" ? "not connected on LinkedIn" : "no mobile number";
+                    return (
+                      <button
+                        key={lane}
+                        type="button"
+                        data-flow-add-lane={lane}
+                        aria-pressed={addLane === lane}
+                        disabled={!okLane}
+                        title={okLane ? `Add a ${FLOW_CH[lane].label.toLowerCase()}` : `Can't — ${why}`}
+                        onClick={() => setAddLane(lane)}
+                        style={{ ...FLOW_BTN, padding: "4px 8px", opacity: okLane ? 1 : 0.35, cursor: okLane ? "pointer" : "not-allowed", color: addLane === lane && okLane ? C.amber : C.muted, borderColor: addLane === lane && okLane ? C.amber : C.panelEdge }}
+                      >
+                        {FLOW_CH[lane].icon} {FLOW_CH[lane].label}
+                      </button>
+                    );
+                  })}
+                  <input data-flow-add-date type="date" value={addDate} min={t} onChange={(e) => setAddDate(e.target.value)} style={{ ...inputStyle, width: 140, padding: "4px 6px", fontSize: isDesktop ? 12 : 16 }} />
+                  <button
+                    type="button"
+                    data-flow-add
+                    disabled={!ch[addLane] || !addDate}
+                    onClick={() => onAddStep(l.id, addLane, addDate)}
+                    style={{ ...FLOW_BTN, color: C.bg, background: ch[addLane] ? C.amber : C.panelEdge, borderColor: ch[addLane] ? C.amber : C.panelEdge, opacity: ch[addLane] ? 1 : 0.5 }}
+                  >
+                    Add step
+                  </button>
+                </div>}
+                {fus.some((f) => !f.done && f.fromNurture) && <div style={{ fontSize: 10, color: C.muted, marginTop: 6 }}>🌱 Their nurture touches are part of the flow.</div>}
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {list.length > shown && (
+        <button type="button" data-flow-more onClick={() => setShown((n) => n + FLOW_PAGE)} style={{ ...FLOW_BTN, width: "100%", padding: "9px 0", fontSize: 12 }}>
+          Show {Math.min(FLOW_PAGE, list.length - shown)} more of {list.length - shown}
+        </button>
+      )}
+    </div>
+  );
+}
+/* the CRM's sections, along the top — a compact grid on a phone */
+function CrmNav({ items, active, onPick, isDesktop }) {
+  return (
+    <nav
+      data-crm-nav
+      aria-label="CRM sections"
+      style={{
+        position: "sticky",
+        top: 0,
+        zIndex: 25,
+        display: "grid",
+        gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))`,
+        gap: isDesktop ? 4 : 2,
+        padding: isDesktop ? 4 : 3,
+        marginBottom: 12,
+        background: "rgba(14,20,32,0.95)",
+        backdropFilter: "blur(10px)",
+        border: `1px solid ${C.panelEdge}`,
+        borderRadius: 12,
+        boxSizing: "border-box",
+      }}
+    >
+      {items.map(({ key, icon, label, short, count, alert }) => {
+        const on = active === key;
+        return (
+          <button
+            key={key}
+            type="button"
+            data-crm-tab={key}
+            aria-label={`${icon} ${label} (${count})`}
+            aria-current={on ? "page" : undefined}
+            onClick={() => onPick(key)}
+            style={{
+              display: "flex",
+              flexDirection: isDesktop ? "row" : "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: isDesktop ? 7 : 2,
+              minWidth: 0,
+              padding: isDesktop ? "8px 6px" : "5px 1px 4px",
+              borderRadius: 9,
+              border: "none",
+              borderBottom: `2px solid ${on ? C.amber : "transparent"}`,
+              background: on ? "rgba(245,185,66,0.12)" : "transparent",
+              color: on ? C.amber : C.muted,
+              cursor: "pointer",
+              fontFamily: sans,
+            }}
+          >
+            <span aria-hidden="true" style={{ fontSize: isDesktop ? 15 : 15, lineHeight: 1 }}>
+              {icon}
+            </span>
+            {isDesktop ? (
+              <>
+                <span aria-hidden="true" style={{ fontSize: 13, fontWeight: on ? 800 : 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%" }}>
+                  {label}
+                </span>
+                <span aria-hidden="true" style={{ fontFamily: mono, fontSize: 10, fontWeight: 700, lineHeight: 1.2, color: alert && count ? C.red : on ? C.amber : C.muted, background: alert && count ? "rgba(248,113,113,0.14)" : "rgba(148,163,184,0.12)", borderRadius: 8, padding: "1px 6px" }}>
+                  {count}
+                </span>
+              </>
+            ) : (
+              <span aria-hidden="true" style={{ fontSize: 10, fontWeight: on ? 800 : 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%", lineHeight: 1.15 }}>
+                {short} <span style={{ fontFamily: mono, fontSize: 9, fontWeight: 700, color: alert && count ? C.red : on ? C.amber : C.muted }}>{count}</span>
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </nav>
   );
 }
 
