@@ -429,12 +429,18 @@ function TpMemoLine({ text }) {
     </div>
   );
 }
-/* ---- long touch-point lists ----
-   An editor lists the latest TP_SHOWN touch points (by date); the ones
-   before them sit behind "See N previous touch-points", in a list of their
-   own. Which ones go there is settled when the editor opens, so nothing
-   jumps while you edit — and anything you add stays in view. */
-const TP_SHOWN = 5;
+/* ---- long touch-point and activity lists ----
+   Past TP_SHOWN, an editor lists the latest TP_SHOWN touch points (by date)
+   and "See all N touch-points" opens the whole list, newest first, still
+   editable. A contact card's activity does the same past ACTIVITY_SHOWN.
+   Which touch points stay in view is settled when the editor opens, so
+   nothing jumps while you edit — and anything you add stays in view. The
+   whole list opens over the editor or card, and closing it (Done, Escape,
+   a tap outside) goes back there, never further. Only the list scrolls: the
+   title stays at the top and Done at the bottom, so closing never takes a
+   scroll, however long the list. */
+const TP_SHOWN = 2;
+const ACTIVITY_SHOWN = 2;
 /* newest first: no date counts as newest (it's still being written); on the
    same day, the one logged later */
 const tpNewer = (tps) => (a, b) => {
@@ -452,6 +458,15 @@ const earlierTouchIds = (tps) => {
     .filter(Boolean);
 };
 function EarlierTouchesModal({ who, count, onClose, children }) {
+  const n = `${count} touch-point${count === 1 ? "" : "s"}`;
+  return (
+    <StackedListModal title={n} sub={`${who ? `${who} · ` : ""}newest first`} label={`${n}${who ? ` — ${who}` : ""}`} onClose={onClose}>
+      {children}
+    </StackedListModal>
+  );
+}
+/* a list over whatever it was opened from — closing it goes back there */
+function StackedListModal({ title, sub, label, attr = "data-tp-earlier", onClose, children }) {
   const box = useRef(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -467,7 +482,7 @@ function EarlierTouchesModal({ who, count, onClose, children }) {
   }, []);
   return (
     <div
-      data-tp-earlier
+      {...{ [attr]: "" }}
       onClick={(e) => {
         e.stopPropagation();
         onClose();
@@ -480,21 +495,23 @@ function EarlierTouchesModal({ who, count, onClose, children }) {
         ref={box}
         role="dialog"
         aria-modal="true"
-        aria-label={`${count} previous touch-point${count === 1 ? "" : "s"}${who ? ` — ${who}` : ""}`}
+        aria-label={label || title}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        style={{ width: "100%", maxWidth: 560, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box", maxHeight: "82vh", overflowY: "auto", outline: "none" }}
+        style={{ width: "100%", maxWidth: 560, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, boxSizing: "border-box", maxHeight: "min(82vh, 100%)", display: "flex", flexDirection: "column", overflow: "hidden", outline: "none" }}
       >
-        <div style={{ fontFamily: sans, fontSize: 16, fontWeight: 800, color: C.ink }}>
-          {count} previous touch-point{count === 1 ? "" : "s"}
+        <div style={{ flexShrink: 0, padding: "18px 18px 0" }}>
+          <div style={{ fontFamily: sans, fontSize: 16, fontWeight: 800, color: C.ink, marginBottom: sub ? 0 : 14 }}>{title}</div>
+          {sub && <div style={{ fontSize: 12, color: C.muted, marginBottom: 14 }}>{sub}</div>}
         </div>
-        <div style={{ fontSize: 12, color: C.muted, marginBottom: 14 }}>
-          {who ? `${who} · ` : ""}newest first — the latest {TP_SHOWN} stay in the list
+        <div data-stacked-list style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", overscrollBehavior: "contain", padding: "0 18px" }}>
+          {children}
         </div>
-        {children}
-        <Btn ghost onClick={onClose} style={{ width: "100%", marginTop: 8 }}>
-          Done
-        </Btn>
+        <div data-stacked-done style={{ flexShrink: 0, padding: "8px 18px 18px" }}>
+          <Btn ghost onClick={onClose} style={{ width: "100%" }}>
+            Done
+          </Btn>
+        </div>
       </div>
     </div>
   );
@@ -2666,7 +2683,14 @@ function cyclePhase(settings) {
    3. Funnel metrics stay continuous — replies, screens, interviews and offers
       are mode-agnostic and are never segmented. */
 const modeSegments = (settings) => (Array.isArray(settings?.modeHistory) ? settings.modeHistory : []);
+/* Pool pacing was retired on this day. The days lived under it before then
+   stay paused for the standard goal — exactly as if it had been switched
+   back in Settings that day — and from then on the standard goal runs.
+   Nothing in the saved settings is rewritten, so undoing the change in the
+   code brings the pool's pacing back as it was. */
+const POOL_RETIRED = "2026-12-08";
 const modeOnDate = (settings, date) => {
+  if (date >= POOL_RETIRED) return "standard";
   const segs = modeSegments(settings)
     .filter((s) => s?.startedAt && s.startedAt <= date)
     .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
@@ -4447,6 +4471,11 @@ const DEFAULT_STATE = {
      the sequence you work through — and kept in state so it survives a reload
      mid-session. */
   callSession: [],
+  /* the email run: who was added by hand (and when), today's skips, drafts not yet sent */
+  emailSession: [],
+  emailSessionAdded: {},
+  emailSkips: {},
+  emailDrafts: {},
   /* ---- call-run sessions ----
      The run is WHO to call; a session is WHEN you called them: started,
      paused, stopped. Only one is live at a time; ended ones keep their
@@ -4527,6 +4556,32 @@ function migrate(saved) {
       if (s.callSession.includes(id) || String(ts || "").slice(0, 10) > cutoff) keep[id] = ts;
     });
     s.callSessionAdded = keep;
+  }
+  if (!Array.isArray(s.emailSession)) s.emailSession = [];
+  if (!s.emailSessionAdded || typeof s.emailSessionAdded !== "object" || Array.isArray(s.emailSessionAdded)) s.emailSessionAdded = {};
+  if (!s.emailSkips || typeof s.emailSkips !== "object" || Array.isArray(s.emailSkips)) s.emailSkips = {};
+  if (!s.emailDrafts || typeof s.emailDrafts !== "object" || Array.isArray(s.emailDrafts)) s.emailDrafts = {};
+  /* email-run removals, like the call run's, only need to outlive a sync or two */
+  s.deletedIds = s.deletedIds.filter((d) => !(typeof d.id === "string" && d.id.startsWith(EMAIL_RUN_TOMB)) || !d.at || d.at > addDays(today(), -30));
+  {
+    const cutoff = addDays(today(), -30);
+    const added = {};
+    Object.entries(s.emailSessionAdded).forEach(([id, ts]) => {
+      if (s.emailSession.includes(id) || String(ts || "").slice(0, 10) > cutoff) added[id] = ts;
+    });
+    s.emailSessionAdded = added;
+    /* a skip is for its day — a week is plenty for every device to see it */
+    const skips = {};
+    Object.entries(s.emailSkips).forEach(([id, d]) => {
+      if (typeof d === "string" && d > addDays(today(), -7)) skips[id] = d;
+    });
+    s.emailSkips = skips;
+    /* drafts keep a month; a sent or dropped one leaves its marker as long */
+    const drafts = {};
+    Object.entries(s.emailDrafts).forEach(([id, d]) => {
+      if (d && typeof d === "object" && String(d.at || d.removedAt || "").slice(0, 10) > cutoff) drafts[id] = d;
+    });
+    s.emailDrafts = drafts;
   }
   /* one-time backfill: pool members created before add-dates were tracked have
      no poolAddedAt, so their build work would read as zero. Stamped once, on
@@ -4757,20 +4812,20 @@ function unionRecords(Ls, Rs, B, localFirst) {
 /* the call run is a list of contact ids, so its removals are tombstoned
    as "run:<contact id>" with a time, and re-adds carry a time too */
 const RUN_TOMB = "run:";
-function mergeCallSession(localS, remoteS, m, tombs) {
+function mergeIdRun(localS, remoteS, m, tombs, field, addedField, prefix) {
   const removedAt = new Map();
   tombs.forEach((t) => {
-    if (t && typeof t.id === "string" && t.id.startsWith(RUN_TOMB)) {
-      const id = t.id.slice(RUN_TOMB.length);
+    if (t && typeof t.id === "string" && t.id.startsWith(prefix)) {
+      const id = t.id.slice(prefix.length);
       const ts = t.ts || t.at || "";
       if (ts > (removedAt.get(id) || "")) removedAt.set(id, ts);
     }
   });
-  const addedAt = { ...(remoteS.callSessionAdded || {}) };
-  Object.entries(localS.callSessionAdded || {}).forEach(([id, ts]) => {
+  const addedAt = { ...(remoteS[addedField] || {}) };
+  Object.entries(localS[addedField] || {}).forEach(([id, ts]) => {
     if ((ts || "") > (addedAt[id] || "")) addedAt[id] = ts;
   });
-  const order = [...(m.callSession || []), ...(localS.callSession || []), ...(remoteS.callSession || [])];
+  const order = [...(m[field] || []), ...(localS[field] || []), ...(remoteS[field] || [])];
   const out = [];
   for (const id of order) {
     if (out.includes(id)) continue;
@@ -4778,8 +4833,11 @@ function mergeCallSession(localS, remoteS, m, tombs) {
     if (r && !((addedAt[id] || "") >= r)) continue;
     out.push(id);
   }
-  return { callSession: out, callSessionAdded: addedAt };
+  return { [field]: out, [addedField]: addedAt };
 }
+const mergeCallSession = (localS, remoteS, m, tombs) => mergeIdRun(localS, remoteS, m, tombs, "callSession", "callSessionAdded", RUN_TOMB);
+/* the email run's hand-added people merge the same way, tombstoned "erun:<id>" */
+const mergeEmailSession = (localS, remoteS, m, tombs) => mergeIdRun(localS, remoteS, m, tombs, "emailSession", "emailSessionAdded", EMAIL_RUN_TOMB);
 /* change the call run, recording adds and removals so they sync */
 function withCallRun(st, nextIds) {
   const prev = st.callSession || [];
@@ -4797,6 +4855,296 @@ function withCallRun(st, nextIds) {
     deletedIds: removed.length ? [...removed.map((id) => ({ id: RUN_TOMB + id, at: day, ts: now })), ...(st.deletedIds || [])] : st.deletedIds || [],
   };
 }
+/* ============================================================
+   THE EMAIL RUN
+
+   Who to email today, worked out from the CRM itself. It fills itself
+   with everyone DUE an email:
+     · an email they asked for on a call and haven't had yet
+     · a follow-up on the email channel that's come due — a nurture
+       touch is one of those
+     · the email step of a call cadence
+   and it holds anyone added by hand (a first email, say). Sending happens
+   in Gmail; "Sent" logs it here — a Cold email touch point, the email
+   follow-ups it covered ticked, and someone never contacted marked
+   contacted — and they leave the run.
+
+   What's stored is only what can't be worked out: the people added by
+   hand (with when, so adds and removals sync like the call run's),
+   today's skips, and drafts not yet sent.
+   ============================================================ */
+const EMAIL_RUN_TOMB = "erun:";
+const EMAIL_CHANNEL = "Cold email";
+/* "don't email me" — the call run's DNC, for email: on them or their company */
+const DNE_TAG_RE = /^(dne|d\.n\.e\.?|do[\s_-]*not[\s_-]*e-?mail|don'?t[\s_-]*e-?mail|no[\s_-]*e-?mails?|never[\s_-]*e-?mail|unsubscribed|opted[\s_-]*out|opt[\s_-]*out)$/i;
+const isDneTag = (t) => DNE_TAG_RE.test(normTag(t).replace(/^#/, ""));
+const isDne = (rec, acc) => tagsOf(rec).some(isDneTag) || tagsOf(acc).some(isDneTag);
+const emailAddrOk = (e) => /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(String(e || "").trim());
+/* the address on a person: a contact's own, a lead's contact email */
+const emailOfRec = (rec, kind) => String((kind === "contact" ? rec?.email : rec?.email || rec?.contactEmail) || "").trim();
+/* the channel a pending follow-up goes out on */
+const fuChannelOf = (rec, f) => f?.channel || rec?.followUpChannel || DEFAULT_TOUCH_CHANNEL;
+/* why they're due an email today: the email they asked for, then each email
+   follow-up and nurture touch that's come due, and a cadence's email step —
+   the promise first, then the longest overdue */
+function emailDueReasons(rec, kind, t = today()) {
+  const out = [];
+  if (!rec) return out;
+  if (emailRequestOpen(rec)) out.push({ key: "asked", date: rec.emailRequested || "" });
+  const fus = normFollowUps(rec);
+  datedFollowUps(rec).forEach(({ f, i, date }) => {
+    if (f.done || !date || date > t || laneOf(fuChannelOf(rec, f)) !== "email") return;
+    out.push({ key: f.fromNurture ? "nurture" : "followup", date, index: i, n: trackPos(fus, i), of: fus.filter((x) => trackOf(x) === trackOf(f)).length, plan: f.fromNurture || "" });
+  });
+  if (kind === "contact") {
+    const n = cadenceNext(rec);
+    if (n && n.ch === "email" && n.due <= t) out.push({ key: "cadence", date: n.due, label: n.label || "Email", breakup: !!n.breakup });
+  }
+  return out.sort((a, b) => (a.key === "asked" ? 0 : 1) - (b.key === "asked" ? 0 : 1) || String(a.date).localeCompare(String(b.date)));
+}
+/* "3d overdue" / "due today" */
+const emailDueWhen = (date, t = today()) => (!date ? "" : date >= t ? "due today" : `${Math.max(1, Math.round((new Date(t) - new Date(date)) / 86400000))}d overdue`);
+/* one reason in words, for the row and for the assistant */
+function emailReasonWords(x, t = today()) {
+  if (!x) return "added by hand";
+  switch (x.key) {
+    case "asked":
+      return `asked for an email on the ${x.date || "?"} call`;
+    case "nurture":
+      return `${nurtureTrack(x.plan)?.short ? `${nurtureTrack(x.plan).short} ` : ""}nurture touch ${x.n} of ${x.of} · ${emailDueWhen(x.date, t)}`;
+    case "cadence":
+      return `cadence: ${x.label}${x.breakup ? " (closing the loop)" : ""} · ${emailDueWhen(x.date, t)}`;
+    default:
+      return `email follow-up ${x.n} of ${x.of} · ${emailDueWhen(x.date, t)}`;
+  }
+}
+const EMAIL_REASON_TONE = { asked: "amber", followup: "blue", nurture: "green", cadence: "blue" };
+const EMAIL_REASON_ICON = { asked: "✉", followup: "⚑", nurture: "🌱", cadence: "🔁" };
+/* a saved draft that's still live — one sent or dropped leaves a marker
+   ({removedAt}) so another device's copy doesn't bring it back */
+const liveEmailDraft = (d) => (d && typeof d === "object" && typeof d.body === "string" && !(d.removedAt && String(d.removedAt) >= String(d.at || "")) ? d : null);
+/* a first email written before the email run existed (the old pool drafts) */
+function earlierOutreachDraft(rec) {
+  const text = String(rec?.outreachDraft || "").trim();
+  if (!text || rec?.status) return null;
+  const m = text.match(/^\s*Subject:\s*(.+)\n+/i);
+  return { subject: m ? m[1].trim() : "", body: (m ? text.slice(m[0].length) : text).trim(), basedOn: "your earlier first-email draft", earlier: true };
+}
+/* what to write: a first email, a reconnect for a nurture touch, or a follow-up */
+function emailPurposeOf(row) {
+  const k = row?.top?.key;
+  if (k === "nurture") return "reconnect";
+  if (k) return "followup";
+  const s = row?.rec?.status || "";
+  return !s ? "outreach" : s === "nurture" ? "reconnect" : "followup";
+}
+/* who's in the email run today — and who'd be in it but for a skip, or an
+   address to send to */
+function emailRunRows(st, t = today()) {
+  const added = Array.isArray(st?.emailSession) ? st.emailSession : [];
+  const addedAt = st?.emailSessionAdded || {};
+  const pos = new Map(added.map((id, i) => [id, i]));
+  const skips = st?.emailSkips || {};
+  const drafts = st?.emailDrafts || {};
+  const rows = [];
+  const skipped = [];
+  const noEmail = [];
+  const take = (kind, rec, acc) => {
+    const reasons = emailDueReasons(rec, kind, t);
+    const isAdded = pos.has(rec.id);
+    if (!reasons.length && !isAdded) return;
+    const email = emailOfRec(rec, kind);
+    const row = {
+      id: rec.id,
+      kind,
+      rec,
+      acc,
+      name: (kind === "contact" ? rec.name : rec.contact || rec.company) || "Unnamed",
+      position: (kind === "contact" ? rec.position : rec.contactPosition || rec.role) || "",
+      company: (kind === "contact" ? acc?.company : rec.company) || "",
+      email,
+      reasons,
+      top: reasons[0] || null,
+      added: isAdded,
+      addedAt: addedAt[rec.id] || "",
+      draft: liveEmailDraft(drafts[rec.id]) || earlierOutreachDraft(rec),
+    };
+    if (skips[rec.id] === t) skipped.push(row);
+    else if (!emailAddrOk(email)) noEmail.push(row);
+    else rows.push(row);
+  };
+  (st?.accounts || []).forEach((acc) => {
+    if (!acc || acc.archivedAt || acc.tombstoned) return;
+    const accClosed = acc.status === "closed" || acc.status === "bad fit";
+    (acc.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned || c.status === "closed" || accClosed || isDne(c, acc)) return;
+      take("contact", c, acc);
+    });
+  });
+  (st?.applications || []).forEach((a) => {
+    if (!a || a.fromAccountContact || a.archivedAt || a.tombstoned || !isOpenApp(a) || isDne(a, null)) return;
+    take("lead", a, null);
+  });
+  const rank = (r) => (!r.top ? 2 : r.top.key === "asked" ? 0 : 1);
+  const order = (x, y) => rank(x) - rank(y) || String(x.top?.date || "").localeCompare(String(y.top?.date || "")) || (pos.get(x.id) ?? 1e9) - (pos.get(y.id) ?? 1e9) || String(x.name).localeCompare(String(y.name));
+  rows.sort(order);
+  skipped.sort(order);
+  noEmail.sort(order);
+  return { rows, skipped, noEmail, sent: emailsSentOn(st, t) };
+}
+/* who was emailed on a day — any email touch point dated then */
+function emailsSentOn(st, t = today()) {
+  const out = [];
+  const hit = (rec) => (rec.touchpoints || []).filter((x) => x && x.date === t && laneOf(x.channel) === "email" && !x.engage);
+  (st?.accounts || []).forEach((acc) =>
+    (acc?.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned) return;
+      const tp = hit(c);
+      if (tp.length) out.push({ id: c.id, kind: "contact", name: c.name || "Unnamed", company: acc.company || "", at: tp[tp.length - 1].at || "", note: tp[tp.length - 1].note || "" });
+    })
+  );
+  (st?.applications || []).forEach((a) => {
+    if (!a || a.fromAccountContact || a.archivedAt || a.tombstoned) return;
+    const tp = hit(a);
+    if (tp.length) out.push({ id: a.id, kind: "lead", name: a.contact || a.company || "Lead", company: a.company || "", at: tp[tp.length - 1].at || "", note: tp[tp.length - 1].note || "" });
+  });
+  return out.sort((x, y) => String(y.at).localeCompare(String(x.at)));
+}
+/* the run as the assistant numbers it — the same order as the Emails tab */
+const emailRunOrder = (st) => emailRunRows(st).rows.map((r, i) => ({ ...r, pos: i + 1 }));
+/* change the hand-added part of the run, recording adds and removals so they sync */
+function withEmailRun(st, nextIds) {
+  const prev = st.emailSession || [];
+  const next = Array.from(new Set((nextIds || []).filter(Boolean)));
+  const now = new Date().toISOString();
+  const removed = prev.filter((id) => !next.includes(id));
+  const added = next.filter((id) => !prev.includes(id));
+  const emailSessionAdded = { ...(st.emailSessionAdded || {}) };
+  added.forEach((id) => (emailSessionAdded[id] = now));
+  const day = today();
+  return {
+    ...st,
+    emailSession: next,
+    emailSessionAdded,
+    deletedIds: removed.length ? [...removed.map((id) => ({ id: EMAIL_RUN_TOMB + id, at: day, ts: now })), ...(st.deletedIds || [])] : st.deletedIds || [],
+  };
+}
+/* who of these can go in: an address to send to, not closed, not
+   do-not-email, not in the run already */
+function emailAddPlan(st, ids, run = null) {
+  const out = { add: [], already: [], noEmail: [], closed: [], dne: [], missing: 0 };
+  const R = run || emailRunRows(st);
+  /* skipped today counts as in it — "put back" is how they return */
+  const inRun = new Set([...R.rows, ...R.skipped].map((r) => r.id));
+  const seen = new Set();
+  (ids || []).forEach((id) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const r = locateRecord(st, id);
+    if (!r || r.kind === "account") return void out.missing++;
+    const rec = r.kind === "contact" ? r.c : r.app;
+    const acc = r.kind === "contact" ? r.acc : null;
+    if (rec.archivedAt || rec.tombstoned || (r.kind === "contact" ? rec.status === "closed" || acc?.status === "closed" || acc?.status === "bad fit" : !isOpenApp(rec) || rec.fromAccountContact)) out.closed.push(r);
+    else if (isDne(rec, acc)) out.dne.push(r);
+    else if (!emailAddrOk(emailOfRec(rec, r.kind))) out.noEmail.push(r);
+    else if (inRun.has(id) || (st.emailSession || []).includes(id)) out.already.push(r);
+    else out.add.push(r);
+  });
+  return out;
+}
+/* everyone a find returns who could go in, up to the limit — "add 20"
+   adds 20 who can actually be emailed */
+function emailWhereIds(st, criteria, limit) {
+  const ppl = findPeople(st, criteria || {});
+  const plan = emailAddPlan(st, ppl.map((p) => p.id));
+  const ok = plan.add.map((r) => (r.kind === "contact" ? r.c.id : r.app.id));
+  const lim = num(limit);
+  return lim != null && lim >= 0 ? ok.slice(0, Math.round(lim)) : ok;
+}
+/* sending one email, on their record: a Cold email touch point; every
+   email follow-up that's come due ticked (one email catches up a backlog);
+   and someone never contacted marked contacted, their schedule started */
+function emailSentPure(rec, kind, { subject = "", t = today(), at = new Date().toISOString(), defaults = DEFAULT_FOLLOWUPS } = {}) {
+  if (!rec) return rec;
+  const sub = String(subject || "").trim();
+  let x = { ...rec, touchpoints: [...(rec.touchpoints || []), { id: uid(), date: t, at, channel: EMAIL_CHANNEL, note: sub ? `Emailed: ${clip(sub, 140)}` : "Emailed" }] };
+  const due = new Set(
+    datedFollowUps(rec)
+      .filter(({ f, date }) => !f.done && date && date <= t && laneOf(fuChannelOf(rec, f)) === "email")
+      .map((d) => d.i)
+  );
+  if (due.size) x.followUps = normFollowUps(rec).map((f, i) => (due.has(i) ? { ...f, done: true, doneAt: t } : f));
+  if (!rec.status) {
+    const fus = Array.isArray(x.followUps) ? x.followUps : [];
+    const sched = fus.length ? fus : (defaults || DEFAULT_FOLLOWUPS).map((d) => ({ days: d, done: false, doneAt: "" }));
+    x =
+      kind === "contact"
+        ? { ...x, status: "outreach", outreachKind: x.outreachKind || "cold", contacted: x.contacted || t, followUps: sched, history: withLog(x, [logEntry("status", "Status → outreach (first email sent)")]).history }
+        : { ...x, status: "outreach", contacted: x.contacted || t, followUps: sched, history: [logEntry("status", "Status → outreach (first email sent)"), ...(x.history || [])].slice(0, 200) };
+  }
+  return x;
+}
+/* after sending: out of the hand-added list, the draft and any skip gone */
+function emailRunAfterSent(st, ids, at = new Date().toISOString()) {
+  const gone = new Set((ids || []).filter(Boolean));
+  let next = (st.emailSession || []).some((x) => gone.has(x)) ? withEmailRun(st, (st.emailSession || []).filter((x) => !gone.has(x))) : st;
+  const drafts = { ...(next.emailDrafts || {}) };
+  const skips = { ...(next.emailSkips || {}) };
+  let dd = false;
+  let ds = false;
+  gone.forEach((id) => {
+    if (drafts[id]) {
+      drafts[id] = { removedAt: at };
+      dd = true;
+    }
+    if (skips[id]) {
+      skips[id] = "";
+      ds = true;
+    }
+  });
+  return { ...next, ...(dd ? { emailDrafts: drafts } : {}), ...(ds ? { emailSkips: skips } : {}) };
+}
+/* "Sent" from the Emails tab: the record, its pipeline row (reconcile), the run */
+function emailSentState(st, id, { subject = "", t = today(), at = new Date().toISOString() } = {}, reconcile = null) {
+  const r = locateRecord(st, id);
+  if (!r || r.kind === "account") return st;
+  const opts = { subject, t, at, defaults: st.settings?.followUpDefaults || DEFAULT_FOLLOWUPS };
+  let next;
+  if (r.kind === "contact") {
+    const old = r.acc.contacts || [];
+    next = { ...st, accounts: (st.accounts || []).map((a) => (a.id !== r.acc.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === id ? emailSentPure(c, "contact", opts) : c)) })) };
+    if (reconcile) next = reconcile(next, r.acc.id, old);
+  } else next = { ...st, applications: (st.applications || []).map((a) => (a.id === id ? emailSentPure(a, "lead", opts) : a)) };
+  return emailRunAfterSent(next, [id], at);
+}
+/* a Gmail compose window with it all filled in */
+const gmailComposeUrl = ({ to = "", subject = "", body = "" } = {}) =>
+  `https://mail.google.com/mail/?view=cm&fs=1&tf=1${to ? `&to=${encodeURIComponent(to)}` : ""}${subject ? `&su=${encodeURIComponent(subject)}` : ""}${body ? `&body=${encodeURIComponent(body)}` : ""}`;
+/* which Copy library email to model a draft on: "best" picks per purpose —
+   follow-up 2 → a "follow-up 2" email — and nothing for an email they asked
+   for, which is written from the call */
+function emailRunRefFor(st, setting, row) {
+  const s = String(setting || "best");
+  if (s === "none") return null;
+  const lib = (st.copyDrafts || []).slice().sort(rankCopy);
+  if (s !== "best") return lib.find((d) => d.id === s) || null;
+  const purpose = emailPurposeOf(row);
+  if (row?.top?.key === "asked") return null;
+  if (purpose === "outreach") return lib.find((d) => d.purpose === "outreach") || null;
+  if (purpose === "reconnect") return lib.find((d) => d.purpose === "reconnect") || null;
+  const n = row?.top?.n || 1;
+  return lib.find((d) => d.purpose === `followup:${n}`) || lib.find((d) => d.purpose === "followup:1") || lib.find((d) => String(d.purpose).startsWith("followup")) || null;
+}
+/* why this email, for the model */
+function emailRunWhyLine(row) {
+  const k = row?.top?.key;
+  if (k === "asked") return `WHY THIS EMAIL NOW: they asked for an email on the ${row.top.date} call — deliver exactly what they asked for.`;
+  if (k === "nurture") return `WHY THIS EMAIL NOW: a nurture touch (${row.top.n} of ${row.top.of}) — a light, friendly re-engage on the old thread, not a hard pitch.`;
+  if (k === "cadence") return `WHY THIS EMAIL NOW: the email step of a call cadence — "${row.top.label}"${row.top.breakup ? ": calls went unanswered, so close the loop politely and leave the door open" : ""}.`;
+  if (k === "followup") return `WHY THIS EMAIL NOW: email follow-up ${row.top.n} of ${row.top.of} — they haven't replied yet.`;
+  return emailPurposeOf(row) === "outreach" ? "WHY THIS EMAIL NOW: a first email — they haven't been contacted yet. Open with their hook if there is one." : "WHY THIS EMAIL NOW: the user added them to email today.";
+}
+
 /* module-level tombstone helper for deletes outside the App component */
 const tombstoneIds = (s, ids) => [...ids.filter(Boolean).map((id) => ({ id, at: today() })), ...(s.deletedIds || [])];
 function mergeStates(localS, remoteS, base = null) {
@@ -4824,9 +5172,11 @@ function mergeStates(localS, remoteS, base = null) {
   });
   const dedupeTombs = Array.from(tombMap.values());
   const run = mergeCallSession(localS, remoteS, m, dedupeTombs);
+  const erun = mergeEmailSession(localS, remoteS, m, dedupeTombs);
   return {
     ...m,
     ...run,
+    ...erun,
     deletedIds: dedupeTombs,
     applications: alive(m.applications),
     /* contacts live inside accounts, so a deleted contact rides back in on its
@@ -6988,7 +7338,7 @@ const onStateChange = (fn) => {
     return last.v;
   };
 };
-const goalNumbers = onStateChange((st) => ({ g: computeGoal(st.goal, st.applications, st), pg: st.settings?.goalMode === "pool" ? computePoolGoal(st, st.applications) : null }));
+const goalNumbers = onStateChange((st) => ({ g: computeGoal(st.goal, st.applications, st) }));
 const projNumbers = onStateChange((st) => computeProjections(st));
 /* the tabs: along the top on a desktop, a bar along the bottom of a phone */
 function ModeTabs({ mode, onMode, badge = 0 }) {
@@ -7738,7 +8088,7 @@ export default function FlightDeck() {
   const setToast = toastSig.set;
   const syncStatusSig = useMemo(() => createSignal("local"), []); /* see createSignal */
   const setSyncStatus = syncStatusSig.set;
-  const [crmView, setCrmView] = useState("applications"); /* toggle inside the CRM tab: applications / accounts / pool */
+  const [crmView, setCrmView] = useState("applications"); /* toggle inside the CRM tab: applications / accounts / emails / calls */
   const [pipeFilter, setPipeFilter] = useState("active");
   const [pipeSearch, setPipeSearch] = useState("");
   const [accSearch, setAccSearch] = useState("");
@@ -7822,13 +8172,11 @@ export default function FlightDeck() {
   /* Due tab: whether the follow-ups queued behind today's capped batch are
      expanded. Defaults collapsed so the tab opens as a doable list. */
   const [showQueuedDue, setShowQueuedDue] = useState(false);
-  /* which pool list is showing. Seeded once from the cycle phase so the tab
-     opens on whatever the week is actually asking for, then left alone —
-     re-deriving it would yank the view out from under you mid-session. */
-  const [poolView, setPoolView] = useState(null);
-  const [poolSearch, setPoolSearch] = useState("");
   const [copyFilter, setCopyFilter] = useState("all");
   const [callSearch, setCallSearch] = useState("");
+  /* the email run's drafting: who's being written, what failed, Draft all's progress */
+  const [emailWork, setEmailWork] = useState({ busy: {}, errors: {}, all: null });
+  const emailStop = useRef(false);
   const [callFilter, setCallFilter] = useState("");
   const [callAttempts, setCallAttempts] = useState("");
   const [callList, setCallList] = useState("");
@@ -9836,707 +10184,6 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
     setModal({ kind: "application", entry: app });
   };
 
-  /* ---- pool actions ----
-     Adding to the pool is allowed during DISCOVERY weeks and intercepted to the
-     bench during REACHOUT weeks. The cycle encodes the whole open/closed rhythm,
-     so there's no separate closure date to drift out of sync. Scoped to the Pool
-     tab only — "+ Track application" stays free, because a referral or an inbound
-     posting isn't outbound discovery. */
-  /* Pool-created records must be indistinguishable from ones made through
-     "+ Track application" / "+ Track account" — same fields, same defaults.
-     The follow-up schedule matters most: a pool entry created with an empty
-     followUps array would graduate into the pipeline and then NEVER appear in
-     the due queue, because normFollowUps treats [] as "no schedule". Blank
-     status keeps it out of the queue until it's really contacted anyway. */
-  const blankPoolApplication = (company, extra) => ({
-    id: uid(),
-    company,
-    role: "",
-    website: "",
-    source: "",
-    jobBoardName: "",
-    postLink: "",
-    postVerified: "",
-    postShot: "",
-    screenshotLink: "",
-    salary: "",
-    contact: "",
-    email: "",
-    contactLinkedin: "",
-    contactPhone: "",
-    contacted: "",
-    followUps: (state.settings?.followUpDefaults || DEFAULT_FOLLOWUPS).map((d) => ({ days: d, done: false, doneAt: "" })),
-    status: "",
-    outreachKind: "",
-    outreachChannel: "",
-    badReasons: [],
-    highConfidence: false,
-    gotReply: false,
-    milestonesLogged: [],
-    notes: "",
-    custom: [],
-    touchpoints: [],
-    liStatus: "",
-    liStatusAt: "",
-    history: [],
-    fromPool: true,
-    poolAddedAt: today(),
-    ...extra,
-  });
-  const blankPoolAccount = (company, extra) => ({
-    id: uid(),
-    company,
-    website: "",
-    industry: "",
-    headcount: "",
-    status: "",
-    highConfidence: false,
-    badReasons: [],
-    notes: "",
-    /* one empty contact row, exactly like the standard account form starts with */
-    contacts: [{ id: uid(), name: "", position: "", email: "", phone: "", linkedin: "", notes: "", status: "", outreachKind: "", contacted: "", followUps: [], touchpoints: [], followUpChannel: "", liStatus: "", liStatusAt: "", history: [], linkedApplicationId: null }],
-    fromPool: true,
-    poolAddedAt: today(),
-    ...extra,
-  });
-
-  const addToPool = (nameRaw, hook, kind) => {
-    const name = (nameRaw || "").trim();
-    if (!name) return;
-    const key = normCompanyName(name);
-    const phase = cyclePhase(state.settings);
-    const already =
-      apps.some((a) => isFromPool(a) && !a.archivedAt && normCompanyName(a.company) === key) ||
-      (state.accounts || []).some((acc) => isFromPool(acc) && !acc.archivedAt && normCompanyName(acc.company) === key);
-    if (already) return flash("Already in the pool");
-    if ((state.poolBench || []).some((b) => normCompanyName(b.company) === key)) return flash("Already on the bench");
-    if (phase.phase !== "discovery") {
-      mutate((s) => ({ ...s, poolBench: [{ id: uid(), company: name, addedAt: today(), kind: kind || "application" }, ...(s.poolBench || [])] }), "🪑 Parked on the bench");
-      return;
-    }
-    const h = (hook || "").trim();
-    const poolName = `Cycle ${phase.cycleIndex + 1}`;
-    if (kind === "account") {
-      mutate((s) => ({ ...s, accounts: [blankPoolAccount(name, { hook: h, researchedAt: h ? today() : "", poolName }), ...s.accounts] }), "🎯 Added to pool as an account");
-      return;
-    }
-    mutate((s) => ({ ...s, applications: [blankPoolApplication(name, { hook: h, researchedAt: h ? today() : "", poolName }), ...s.applications] }), "🎯 Added to pool");
-  };
-  /* opens the standard Application or Account form, pre-tagged as a pool
-     member. Going straight to the real form means a pool record is created by
-     exactly the same code path as any other — no parallel half-record that
-     drifts out of sync with the standard one. */
-  const openPoolForm = (kind) => {
-    const phase = cyclePhase(state.settings);
-    if (phase.phase !== "discovery") return flash("Pool is closed — park it on the bench instead");
-    setModal({
-      kind: kind === "account" ? "account" : "application",
-      entry: null,
-      prefill: { fromPool: true, poolName: `Cycle ${phase.cycleIndex + 1}` },
-    });
-  };
-  /* pulls bench names into the pool — only meaningful once a discovery week
-     has come round, which is exactly when the cycle reopens */
-  const pullFromBench = (ids) => {
-    const phase = cyclePhase(state.settings);
-    if (phase.phase !== "discovery") return flash("Pool opens again in the next discovery week");
-    mutate((s) => {
-      const take = (s.poolBench || []).filter((b) => ids.includes(b.id));
-      if (!take.length) return s;
-      const existing = new Set([
-        ...s.applications.filter((a) => isFromPool(a)).map((a) => normCompanyName(a.company)),
-        ...(s.accounts || []).filter((a) => isFromPool(a)).map((a) => normCompanyName(a.company)),
-      ]);
-      const fresh = take.filter((b) => !existing.has(normCompanyName(b.company)));
-      const poolName = `Cycle ${phase.cycleIndex + 1}`;
-      /* the bench remembers which shape you meant when you parked it */
-      const newApps = fresh.filter((b) => (b.kind || "application") !== "account").map((b) => blankPoolApplication(b.company, { hook: "", researchedAt: "", poolName }));
-      const newAccts = fresh.filter((b) => (b.kind || "application") === "account").map((b) => blankPoolAccount(b.company, { hook: "", researchedAt: "", poolName }));
-      return {
-        ...s,
-        poolBench: (s.poolBench || []).filter((b) => !ids.includes(b.id)),
-        deletedIds: tombstoneIds(s, (s.poolBench || []).filter((b) => ids.includes(b.id)).map((b) => b.id)),
-        applications: [...newApps, ...s.applications],
-        accounts: [...newAccts, ...(s.accounts || [])],
-      };
-    }, "🎯 Pulled into the pool");
-  };
-  const removeFromBench = (id) => mutate((s) => ({ ...s, poolBench: (s.poolBench || []).filter((b) => b.id !== id), deletedIds: tombstones(s, [id]) }), "Removed from bench");
-  /* writing the hook IS the discovery event — stamping researchedAt is what
-     makes it count toward discovery-week progress */
-  /* Writes the hook where the work item actually lives. A `contact` item writes
-     to that person, so saving Ana's hook moves Ana to "ready to write" and
-     leaves Ben in "need a hook". Everything else writes to the record itself. */
-  const setPoolHook = (ref, hook) => {
-    const stamp = (o) => ({ ...o, hook, researchedAt: hook.trim() ? o.researchedAt || today() : "" });
-    mutate((s) => {
-      if (ref.kind === "contact")
-        return {
-          ...s,
-          accounts: (s.accounts || []).map((a) => (a.id !== ref.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === ref.contactId ? stamp(c) : c)) })),
-        };
-      if (ref.kind === "account") return { ...s, accounts: (s.accounts || []).map((a) => (a.id === ref.id ? stamp(a) : a)) };
-      return { ...s, applications: s.applications.map((a) => (a.id === ref.id ? stamp(a) : a)) };
-    });
-  };
-
-  /* ============================================================
-     POOL VIEW — the discovery half of the CRM.
-
-     Only appears when pool pacing is on. Shows the closed set of companies
-     you're working through, split by readiness rather than by phase (phase is
-     a property of today, shown once in the header). Graduated companies stay
-     counted here but are shown as a link into the pipeline, not as rows —
-     they're being worked over there now.
-     ============================================================ */
-  /* tags an EXISTING account or application as a pool member, so companies
-     you were already tracking can join the closed set instead of having to be
-     re-typed. Untagging leaves the record completely intact — it just stops
-     counting toward coverage. */
-  const togglePoolMembership = (kind, id) => {
-    const phase = cyclePhase(state.settings);
-    mutate((s) => {
-      const stamp = (r) =>
-        r.fromPool
-          ? { ...r, fromPool: false, poolName: "" }
-          : { ...r, fromPool: true, poolName: r.poolName || `Cycle ${phase.cycleIndex + 1}`, poolAddedAt: r.poolAddedAt || today() };
-      return kind === "account"
-        ? { ...s, accounts: (s.accounts || []).map((a) => (a.id === id ? stamp(a) : a)) }
-        : { ...s, applications: s.applications.map((a) => (a.id === id ? stamp(a) : a)) };
-    }, "Pool membership updated");
-  };
-
-  /* removes a member from the pool. A lead that was never worked exists only
-     because of the pool, so it's deleted outright; anything with real history
-     is merely untagged, because deleting recorded work would be the wrong
-     kind of tidy. */
-  const removePoolMember = (item) => {
-    /* removal is company-level — the pool tracks companies, so pulling one
-       person out of a 3-contact account isn't a thing you can do here */
-    const member = item.member || item;
-    const ref = member.refs?.[0] || item.ref;
-    if (!ref) return;
-    /* a "contact" ref points at a person inside an account, so for removal
-       purposes it IS the account — collapse it before deciding */
-    const kind = ref.kind === "contact" ? "account" : ref.kind;
-    const e = ref.kind === "contact" ? ref.account : ref.entry;
-    const untouched = kind === "account" ? !(e.contacts || []).some((c) => c.status || c.contacted) && !e.notes : !e.status && !e.contacted && !e.notes;
-    if (!untouched) {
-      togglePoolMembership(kind, ref.id);
-      return flash("Removed from pool — the record is kept");
-    }
-    mutate((s) =>
-      kind === "account"
-        ? { ...s, accounts: (s.accounts || []).filter((a) => a.id !== ref.id), deletedIds: tombstones(s, [ref.id, ...((e.contacts || []).map((c) => c.id))]) }
-        : { ...s, applications: s.applications.filter((a) => a.id !== ref.id), deletedIds: tombstones(s, [ref.id]) },
-      "Removed from pool"
-    );
-  };
-
-  /* ---- outreach drafting ----
-     Runs on ONE pool member at a time, from its hook. Deliberately not a bulk
-     "draft all" button: forty near-identical AI emails is exactly the campaign
-     the hook exists to avoid, and the drafts are meant to be edited before
-     sending. The result is saved on the record so reopening doesn't re-bill
-     the API for the same thing. */
-  const [draftModal, setDraftModal] = useState(null); /* { member, text, loading, error } */
-  const [bulkDraft, setBulkDraft] = useState(null); /* { total, done, current, errors, running } */
-  const bulkStop = useRef(false);
-
-  /* One generator, used by both the single ✍ button and the bulk run, so a
-     bulk draft is never a lower-grade version of a manual one. */
-  const generateDraft = async (item, chosenContact) => {
-    const ref = item.ref || item.refs?.[0];
-    const hook = (item.hook || "").trim();
-    const personMode = isGenericPersonHook(hook);
-    const generic = isGenericHook(hook) || personMode;
-    const canSearch = canWebSearch(state.settings);
-    const secs = normDraftSections(state.settings?.draftSections);
-    const e = item.entry || ref.entry;
-    /* the item already names one person, so the draft is addressed to them
-       rather than to a list of everyone at the company */
-    const contacts = item.contactName ? [{ name: item.contactName, position: item.contactPosition }] : [];
-    const who = contacts.length ? contacts.map((c) => `${c.name || "unnamed"}${c.position ? ` (${c.position})` : ""}`).join(", ") : "";
-    const target = personMode ? chosenContact || contacts[0] : null;
-    const lines = [
-      `Company: ${item.company}`,
-      generic ? "" : `Hook (the specific thing you researched): ${hook}`,
-      /* named explicitly so the model uses the real first name rather than a
-         placeholder, and drops the role clause when there isn't one */
-      target ? `Write to this person — first name: ${firstNameOf(target.name)}${target.position ? `, position: ${target.position}` : ", position: not known"}` : "",
-      item.kind === "application" && e.role ? `Role being applied for: ${e.role}` : "",
-      who ? `Contact(s) at the company: ${who}` : "",
-      e.industry ? `Industry: ${e.industry}` : "",
-      e.notes ? `Other notes: ${String(e.notes).slice(0, 400)}` : "",
-      "",
-      /* The pitch is only supplied when the model actually writes the offer.
-         Handing it over while the offer section is fixed is what produced
-         drafts that pitched the sender twice. */
-      secs.offer?.mode === "ai"
-        ? `About the sender: ${state.settings?.aiPitch || "A graphic designer looking for in-house or contract work. No positioning paragraph was provided, so keep claims about the sender minimal rather than inventing specifics."}`
-        : "Do not introduce the sender or describe their services — that is already written and follows your text.",
-    ].filter(Boolean);
-    const raw = await callAI({
-      provider: state.settings?.aiProvider,
-      model: state.settings?.aiModel,
-      baseUrl: state.settings?.aiBaseUrl,
-      key: readAiKey(),
-      system: buildOutreachSystem(secs, personMode ? "genericPerson" : generic ? (canSearch ? "genericSearch" : "genericNoSearch") : "plain"),
-      user: lines.join("\n"),
-      webSearch: generic && canSearch && !personMode,
-      maxTokens: state.settings?.aiMaxTokens,
-    });
-    const m = raw.match(/^\s*Hook:\s*(.+)$/im);
-    const foundHook = m && !/^none found$/i.test(m[1].trim()) ? m[1].trim() : "";
-    const vars = {
-      company: item.company || "",
-      /* the work item already names one person, so tokens resolve to them */
-      "first name": firstNameOf(target?.name || item.contactName || ""),
-      name: (target?.name || item.contactName || "").trim(),
-      position: (target?.position || item.contactPosition || "").trim(),
-      role: ref.kind === "application" ? (e.role || "").trim() : "",
-      hook: generic ? "" : hook,
-      industry: (e.industry || "").trim(),
-      me: (state.settings?.aiSenderName || "").trim(),
-    };
-    const { text, missing, echoWarnings } = assembleDraft(raw.replace(/^\s*Hook:.*$/im, "").trim(), secs, vars);
-    return { text, missing, echoWarnings, foundHook, generic, personMode, target, searched: generic && canSearch && !personMode };
-  };
-
-  /* the draft belongs to the PERSON it was written for, so two contacts at the
-     same company each keep their own */
-  const saveDraftToRecord = (ref, text) =>
-    mutate((st) => {
-      if (ref.kind === "contact")
-        return {
-          ...st,
-          accounts: (st.accounts || []).map((a) =>
-            a.id !== ref.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === ref.contactId ? { ...c, outreachDraft: text } : c)) }
-          ),
-        };
-      if (ref.kind === "account") return { ...st, accounts: (st.accounts || []).map((a) => (a.id === ref.id ? { ...a, outreachDraft: text } : a)) };
-      return { ...st, applications: st.applications.map((a) => (a.id === ref.id ? { ...a, outreachDraft: text } : a)) };
-    });
-
-  /* ---- bulk drafting ----
-     Sequential on purpose. Parallel requests trip provider rate limits, and
-     more importantly a queue you can WATCH is a queue you can stop when the
-     first two come back wrong — which is the actual failure mode of drafting
-     forty emails at once. Skips anything already drafted so a re-run costs
-     nothing, and never touches a company without a hook. */
-  const runBulkDraft = async (items, opts = {}) => {
-    /* force: a retry pass over entries that already saved a bad draft, which
-       the normal run deliberately skips */
-    const queue = items.filter((m) => (m.hook || "").trim() && (opts.force || !m.entry?.outreachDraft));
-    if (!queue.length) return flash("Everything hooked already has a draft");
-    bulkStop.current = false;
-    setBulkDraft({ total: queue.length, done: 0, current: queue[0].company, errors: [], running: true });
-    const errors = [];
-    for (let i = 0; i < queue.length; i++) {
-      if (bulkStop.current) break;
-      const item = queue[i];
-      const who = item.contactName ? `${item.contactName} · ${item.company}` : item.company;
-      setBulkDraft((b) => ({ ...b, done: i, current: who }));
-      try {
-        /* each row is already one person, so there's no "which contact" guess
-           left for a batch to get wrong */
-        if (isGenericPersonHook(item.hook) && !item.contactName.trim()) {
-          errors.push({ key: item.key, company: who, text: "skipped — no named contact to write to", retry: false });
-          continue;
-        }
-        const { text, missing, echoWarnings } = await generateDraft(item, item.contactName ? { name: item.contactName, position: item.contactPosition } : null);
-        saveDraftToRecord(item.ref, text);
-        if (echoWarnings && echoWarnings.length) errors.push({ key: item.key, company: who, text: `${echoWarnings.join(", ")} may repeat your fixed text`, retry: true });
-        /* retry:true marks the ones a second attempt could actually fix */
-        if (missing.length) errors.push({ key: item.key, company: who, text: `missing ${missing.join(", ")}`, retry: true });
-      } catch (err) {
-        errors.push({ key: item.key, company: who, text: err?.message || "failed", retry: true });
-      }
-      /* a breath between calls keeps provider rate limits happy */
-      if (i < queue.length - 1 && !bulkStop.current) await new Promise((r) => setTimeout(r, 700));
-    }
-    setBulkDraft((b) => ({ ...b, done: b ? b.total : 0, current: "", errors, running: false, stopped: bulkStop.current }));
-  };
-
-  const draftOutreach = async (item, opts = {}) => {
-    const ref = item.ref || item.refs?.[0];
-    if (!ref) return;
-    const hook = (item.hook || "").trim();
-    if (!hook) return flash("Write the hook first, or type \u201cgeneric\u201d to let the AI handle it");
-    const existing = item.entry?.outreachDraft;
-    if (existing && !opts.regenerate) return setDraftModal({ member: item, text: existing, loading: false, error: "" });
-
-    /* "generic person" needs a human to address — and a work item already IS
-       one person, so there's nothing left to pick. The old contact chooser only
-       existed because a row could stand for a whole account. */
-    if (isGenericPersonHook(hook) && !opts.contact) {
-      if (!item.contactName.trim()) return flash("This row has no named contact — add one on the account first");
-      opts = { ...opts, contact: { name: item.contactName, position: item.contactPosition } };
-    }
-
-    setDraftModal({ member: item, text: "", loading: true, error: "" });
-    try {
-      const { text, missing, echoWarnings, foundHook, generic, searched, personMode, target } = await generateDraft(item, opts.contact);
-      setDraftModal({ member: item, text, loading: false, error: "", foundHook, searched, generic, missing, echoWarnings, personMode, target });
-      saveDraftToRecord(ref, text);
-    } catch (err) {
-      setDraftModal({ member: item, text: "", loading: false, error: err?.message || "Draft failed", generic: isGenericHook(hook) || isGenericPersonHook(hook) });
-    }
-  };
-
-  /* opens whichever record backs this member — application or account */
-  const openPoolMember = (m) => {
-    const ref = m.ref || m.refs?.[0];
-    if (!ref) return;
-    /* a pool row IS one person, so clicking it shows that person — opening the
-       whole account buries them among colleagues, which is exactly the problem
-       on an account with three contacts */
-    if (ref.kind === "contact") return setContactCard({ contact: ref.entry, company: ref.account?.company || m.company, accountId: ref.id });
-    setModal({ kind: ref.kind, entry: ref.entry });
-  };
-
-  const renderPool = () => {
-    const pg = computePoolGoal(state, apps);
-    const phase = pg.phase;
-    const open = phase === "discovery";
-    /* discovery week is about producing hooks; reachout week is about spending
-       them, so each opens on the list you'd otherwise have to go find. Derived
-       rather than set during render — assigning state mid-render is the kind of
-       thing that works until it doesn't. */
-    const view = poolView || (open ? "parked" : "hooked");
-    const allMembers = poolMembers(state, apps);
-    /* Search spans company, hook and contact names — at 45 companies you often
-       remember the person or the angle rather than the company name.
-       The chip COUNTS stay unfiltered on purpose: they're the state of the
-       pool, and having them shrink as you type would hide how much is left. */
-    const q = poolSearch.trim().toLowerCase();
-    /* the LISTS work per person, so search matches per person too — the company
-       name, that person's own hook, or their name and title */
-    const matches = (w) => {
-      if (!q) return true;
-      if ((w.company || "").toLowerCase().includes(q)) return true;
-      if ((w.hook || "").toLowerCase().includes(q)) return true;
-      return `${w.contactName} ${w.contactPosition}`.toLowerCase().includes(q);
-    };
-    const allWork = poolWorkItems(allMembers);
-    const work = allWork.filter(matches);
-    /* coverage still counts COMPANIES; only the working lists are per person */
-    const members = allMembers.filter((m) => work.some((w) => w.member.key === m.key));
-    const byReadiness = { parked: [], hooked: [], contacted: [] };
-    work.forEach((w) => byReadiness[workItemReadiness(w)].push(w));
-    const byReadinessAll = { parked: [], hooked: [], contacted: [] };
-    allWork.forEach((w) => byReadinessAll[workItemReadiness(w)].push(w));
-    const allBench = state.poolBench || [];
-    const bench = q ? allBench.filter((b) => (b.company || "").toLowerCase().includes(q)) : allBench;
-
-    const readinessBadge = (r) => {
-      const meta = POOL_READINESS_META[r];
-      const col = meta.color === "green" ? C.green : meta.color === "amber" ? C.amber : C.muted;
-      return (
-        <span style={{ fontFamily: mono, fontSize: 9, letterSpacing: 0.4, color: col, border: `1px solid ${col}`, borderRadius: 4, padding: "1px 5px", flexShrink: 0 }}>{meta.label}</span>
-      );
-    };
-
-    return (
-      <>
-        <div style={{ background: open ? "rgba(96,165,250,0.08)" : C.panel, border: `1px solid ${open ? C.blue : C.panelEdge}`, borderRadius: 14, padding: "13px 16px", marginBottom: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-            <span style={{ fontSize: 14, fontWeight: 800, color: open ? C.blue : C.ink }}>
-              {open ? "🔍 Discovery week — pool is open" : "🔒 Reachout week — pool is closed"}
-            </span>
-            <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, border: `1px solid ${C.panelEdge}`, borderRadius: 20, padding: "3px 9px" }}>
-              WK {pg.weekInCycle + 1}/{pg.cycleWeeks}
-            </span>
-          </div>
-          <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55 }}>
-            {open
-              ? pg.discoveryMode === "build"
-                ? `Build the pool first: ${pg.poolSize} of ${pg.discoveryTargetCycle} in, ${pg.buildRemaining} to go. Then write one hook each. Reachout starts ${pg.reachoutStart}.`
-                : `Pool built. Now the hooks: ${pg.discoveredThisCycle} of ${pg.discoveryTargetCycle} written, ${pg.needHook} to go. Reachout starts ${pg.reachoutStart}.`
-              : `Finding companies isn't this week's job. New names go to the bench and get pulled in when discovery reopens ${addDays(pg.cycleEnd, 1)}.`}
-          </div>
-          <div style={{ height: 8, background: C.bg, borderRadius: 4, marginTop: 10, overflow: "hidden", border: `1px solid ${C.panelEdge}` }}>
-            <div style={{ height: "100%", width: `${pg.pct}%`, background: pg.pct === 100 ? C.green : C.blue, borderRadius: 4 }} />
-          </div>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: C.muted, marginTop: 6 }}>
-            <span>
-              <strong style={{ color: C.ink }}>{pg.total} in the pool</strong> · {pg.worked} contacted · {byReadiness.hooked.length} ready to write · {byReadiness.parked.length} need a hook
-            </span>
-            <span style={{ fontFamily: mono }}>{pg.remaining === 0 ? "all contacted" : `${pg.remaining} to contact`}</span>
-          </div>
-        </div>
-
-        <div style={{ position: "relative", marginBottom: 10 }}>
-          <input
-            value={poolSearch}
-            onChange={(e) => setPoolSearch(e.target.value)}
-            placeholder="🔎 Search company, hook, or contact…"
-            style={{ ...inputStyle, padding: "10px 30px 10px 12px" }}
-          />
-          {poolSearch && (
-            <button
-              onClick={() => setPoolSearch("")}
-              aria-label="Clear search"
-              style={{ position: "absolute", right: 6, top: "50%", transform: "translateY(-50%)", background: "transparent", border: "none", color: C.muted, fontSize: 16, cursor: "pointer", padding: "2px 6px", lineHeight: 1 }}
-            >
-              ×
-            </button>
-          )}
-        </div>
-
-        {/* ---- segmented list ----
-            A 45-company pool made every section a scroll: hooked entries sat
-            below the un-hooked ones and the bench was at the very bottom, so
-            reaching the thing you wanted meant passing everything you didn't.
-            One list at a time, with the counts always visible up top. */}
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
-          {[
-            ["parked", `Need a hook (${byReadinessAll.parked.length})`, C.amber],
-            ["hooked", `✍ Ready to write (${byReadinessAll.hooked.length})`, C.blue],
-            ["contacted", `✓ Graduated (${byReadinessAll.contacted.length})`, C.green],
-            ["bench", `🪑 Bench (${allBench.length})`, C.muted],
-          ].map(([key, label, col]) => (
-            <button
-              key={key}
-              onClick={() => setPoolView(key)}
-              style={{
-                fontFamily: sans,
-                fontSize: 12,
-                fontWeight: 700,
-                padding: "7px 11px",
-                borderRadius: 20,
-                border: `1px solid ${view === key ? col : C.panelEdge}`,
-                background: view === key ? `${col}1f` : "transparent",
-                color: view === key ? col : C.muted,
-                cursor: "pointer",
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        {view !== "bench" && view !== "contacted" && (
-          <PoolAdd
-            open={open}
-            onAddApplication={() => openPoolForm("application")}
-            onAddAccount={() => openPoolForm("account")}
-            onPark={(n) => addToPool(n, "", "application")}
-          />
-        )}
-
-        {q && members.length === 0 && bench.length === 0 && (
-          <div style={{ color: C.muted, fontSize: 13, padding: "16px 4px", textAlign: "center", lineHeight: 1.6 }}>
-            Nothing in the pool matches &ldquo;{poolSearch}&rdquo;.
-          </div>
-        )}
-        {q && members.length > 0 && byReadiness[view === "bench" ? "parked" : view].length === 0 && view !== "bench" && (
-          <div style={{ color: C.muted, fontSize: 13, padding: "14px 4px", textAlign: "center", lineHeight: 1.6 }}>
-            No matches in this list — {["parked", "hooked", "contacted"].filter((k) => k !== view && byReadiness[k].length).map((k) => `${byReadiness[k].length} in ${{ parked: "Need a hook", hooked: "Ready to write", contacted: "Graduated" }[k]}`).join(", ") || "try another tab"}.
-          </div>
-        )}
-
-        {view === "parked" &&
-          (byReadiness.parked.length ? (
-            byReadiness.parked.map((m) => (
-              <PoolRow key={m.key} item={m} badge={readinessBadge("parked")} onHook={setPoolHook} onOpen={openPoolMember} onRemove={removePoolMember} onDraft={draftOutreach} />
-            ))
-          ) : (
-            <div style={{ color: C.muted, fontSize: 13, padding: "16px 4px", textAlign: "center", lineHeight: 1.6 }}>
-              {members.length ? "Every company in the pool has a hook. That's a write session waiting for you." : "The pool is empty — add the companies you'll work through this cycle."}
-            </div>
-          ))}
-
-        {view === "hooked" && (() => {
-          const undrafted = byReadiness.hooked.filter((m) => !m.entry?.outreachDraft);
-          const b = bulkDraft;
-          if (b && b.running)
-            return (
-              <div style={{ background: "rgba(96,165,250,0.08)", border: `1px solid ${C.blue}`, borderRadius: 12, padding: "12px 14px", marginBottom: 12 }}>
-                <div style={{ fontSize: 13, fontWeight: 700, color: C.blue }}>
-                  Drafting {b.done + 1} of {b.total}
-                </div>
-                <div style={{ fontSize: 12, color: C.muted, marginTop: 2 }}>{b.current}</div>
-                <div style={{ height: 6, background: C.bg, borderRadius: 3, marginTop: 8, overflow: "hidden", border: `1px solid ${C.panelEdge}` }}>
-                  <div style={{ height: "100%", width: `${Math.round((b.done / b.total) * 100)}%`, background: C.blue, borderRadius: 3, transition: "width 0.3s ease" }} />
-                </div>
-                <Btn ghost onClick={() => (bulkStop.current = true)} style={{ marginTop: 10, width: "100%" }}>
-                  Stop after this one
-                </Btn>
-              </div>
-            );
-          return (
-            <>
-              {b && !b.running && (() => {
-                /* only the faults a second attempt could actually fix. Keys are
-                   re-resolved against the CURRENT pool rather than reusing the
-                   stale member objects captured during the run. */
-                const retryKeys = new Set(b.errors.filter((e) => e.retry).map((e) => e.key));
-                /* full pool, not the filtered view — a search left in the box
-                   must not silently shrink what gets retried */
-                const retryable = byReadinessAll.hooked.filter((m) => retryKeys.has(m.key));
-                return (
-                  <div style={{ background: C.panel, border: `1px solid ${b.errors.length ? C.amber : C.green}`, borderRadius: 12, padding: "11px 14px", marginBottom: 12 }}>
-                    <div style={{ fontSize: 13, fontWeight: 700, color: b.errors.length ? C.amber : C.green }}>
-                      {b.stopped ? "Stopped" : "Done"} — {b.done} drafted
-                      {b.errors.length ? `, ${b.errors.length} with problems` : ""}
-                    </div>
-                    {b.errors.slice(0, 6).map((e, i) => (
-                      <div key={i} style={{ fontSize: 11, color: e.retry ? C.amber : C.muted, marginTop: 4, lineHeight: 1.45 }}>
-                        • <strong>{e.company}</strong> — {e.text}
-                      </div>
-                    ))}
-                    {b.errors.length > 6 && <div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>+ {b.errors.length - 6} more</div>}
-                    <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                      <Btn ghost onClick={() => setBulkDraft(null)} style={{ flex: 1, padding: "7px 11px", fontSize: 12 }}>
-                        Dismiss
-                      </Btn>
-                      {retryable.length > 0 && (
-                        <Btn color={C.amber} onClick={() => runBulkDraft(retryable, { force: true })} style={{ flex: 2, padding: "7px 11px", fontSize: 12 }}>
-                          ↻ Redraft {retryable.length}
-                        </Btn>
-                      )}
-                    </div>
-                    {b.errors.some((e) => !e.retry) && retryable.length > 0 && (
-                      <div style={{ fontSize: 11, color: C.muted, marginTop: 6, lineHeight: 1.45 }}>
-                        Grey notes above aren&apos;t faults — those drafts are fine and are left alone.
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-              {undrafted.length > 0 && (
-                <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "11px 14px", marginBottom: 12 }}>
-                  <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>
-                    <strong>{undrafted.length}</strong> hooked {undrafted.length === 1 ? "company has" : "companies have"} no draft yet.
-                  </div>
-                  <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 3 }}>
-                    Runs one at a time so you can watch the first few and stop if they come back wrong. Each still needs opening and editing before it goes anywhere — these
-                    are drafts, and a batch of them is worth less than three you actually rewrote.
-                  </div>
-                  <Btn onClick={() => runBulkDraft(byReadiness.hooked)} style={{ width: "100%", marginTop: 10 }}>
-                    ✍ Draft {q ? `these ${undrafted.length}` : `all ${undrafted.length}`}
-                  </Btn>
-                  {q && <div style={{ fontSize: 11, color: C.amber, lineHeight: 1.5, marginTop: 6 }}>Filtered by &ldquo;{poolSearch}&rdquo; — only matching companies will be drafted.</div>}
-                </div>
-              )}
-              {byReadiness.hooked.length ? (
-            byReadiness.hooked.map((m) => (
-              <PoolRow key={m.key} item={m} badge={readinessBadge("hooked")} onHook={setPoolHook} onOpen={openPoolMember} onRemove={removePoolMember} onDraft={draftOutreach} onCopy={copyPoolOutreach} polishing={polishing} onRepolish={repolishHook} />
-            ))
-              ) : (
-                <div style={{ color: C.muted, fontSize: 13, padding: "16px 4px", textAlign: "center", lineHeight: 1.6 }}>
-                  Nothing hooked and unwritten yet. Write hooks in &ldquo;Need a hook&rdquo; and they land here.
-                </div>
-              )}
-            </>
-          );
-        })()}
-
-        {view === "contacted" &&
-          (byReadiness.contacted.length ? (
-            <>
-              <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.55, marginBottom: 10 }}>
-                Contacted, so they&apos;re being worked in the pipeline now. Still counted here — coverage measures a fixed set.
-              </div>
-              {byReadiness.contacted.map((m) => (
-                <div
-                  key={m.key}
-                  onClick={() => openPoolMember(m)}
-                  style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "10px 12px", marginBottom: 6, cursor: "pointer", display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    {/* the PERSON graduated, not the company — on an account
-                        with three contacts, "Stanfield IT" three times told you
-                        nothing about which of them you'd actually written to */}
-                    <div style={{ fontSize: 14, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      <ConnDot contact={m.entry} />
-                      {m.contactName || m.company}
-                      {m.contactName && (
-                        <span style={{ fontSize: 11, color: C.muted, fontWeight: 400 }}>
-                          {m.contactPosition ? ` · ${m.contactPosition}` : ""} · {m.company}
-                        </span>
-                      )}
-                    </div>
-                    {m.hook && <div style={{ fontSize: 12, color: C.muted, marginTop: 2, lineHeight: 1.4 }}>🎯 {m.hook}</div>}
-                    {m.hookPolished && m.hookPolishedFrom === (m.hook || "").trim() && (
-                      <div style={{ fontSize: 12, color: C.blue, marginTop: 2, lineHeight: 1.4 }}>✍ {m.hookPolished}</div>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                    <span style={{ fontFamily: mono, fontSize: 10, color: C.green }}>{m.firstContact || "contacted"}</span>
-                    {/* the hook survives graduation, so it stays usable — a
-                        follow-up to someone you've already written to is
-                        exactly when you want the original angle back */}
-                    {(m.hook || "").trim() && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          copyPoolOutreach(m);
-                        }}
-                        title="Copy a message using this hook"
-                        style={{ background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.blue, borderRadius: 8, padding: "3px 8px", fontSize: 12, cursor: "pointer" }}
-                      >
-                        ⧉
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-              <Btn
-                ghost
-                onClick={() => {
-                  setCrmView("applications");
-                  setPipeFilter("fromPool");
-                  setPipePage(0);
-                }}
-                style={{ width: "100%", marginTop: 8 }}
-              >
-                Open these in the pipeline →
-              </Btn>
-            </>
-          ) : (
-            <div style={{ color: C.muted, fontSize: 13, padding: "16px 4px", textAlign: "center", lineHeight: 1.6 }}>
-              Nobody contacted from this pool yet. Reachout weeks are where this fills up.
-            </div>
-          ))}
-
-        {view === "bench" && (
-          <>
-            {bench.length > 0 && open && (
-              <Btn color={C.amber} onClick={() => pullFromBench(bench.slice(0, 5).map((b) => b.id))} style={{ width: "100%", marginBottom: 10 }}>
-                Pull {Math.min(5, bench.length)} into the pool
-              </Btn>
-            )}
-            {bench.length === 0 ? (
-              <div style={{ color: C.muted, fontSize: 13, padding: "16px 4px", textAlign: "center", lineHeight: 1.6 }}>
-                Empty. When a company catches your eye during a reachout week, it lands here instead of breaking the pool — captured without acting on it.
-              </div>
-            ) : (
-              bench.map((b, i) => (
-                <div key={b.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: C.panel, border: `1px solid ${i < 5 && open ? C.amber : C.panelEdge}`, borderRadius: 10, padding: "9px 11px", marginBottom: 6 }}>
-                  <div>
-                    <div style={{ fontSize: 14 }}>
-                      <span style={{ marginRight: 5, fontSize: 12 }}>{(b.kind || "application") === "account" ? "🏢" : "📋"}</span>
-                      {b.company}
-                    </div>
-                    <div style={{ fontFamily: mono, fontSize: 10, color: C.muted }}>
-                      parked {b.addedAt}
-                      {i < 5 && open ? " · next in" : ""}
-                    </div>
-                  </div>
-                  <Btn ghost onClick={() => removeFromBench(b.id)} style={{ padding: "5px 9px", fontSize: 12 }}>
-                    ×
-                  </Btn>
-                </div>
-              ))
-            )}
-          </>
-        )}
-      </>
-    );
-  };
-
   /* bulk-converts selected standalone applications into accounts. Applications
      already synced FROM an account (fromAccountContact) are silently skipped —
      they're already an account relationship, there's nothing to convert. Each
@@ -11264,11 +10911,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
         resetKey={state}
         skel={skelToday()}
         render={() => {
-          const { g, pg } = goalNumbers(state);
-          const poolMode = state.settings?.goalMode === "pool";
-          /* shown when pool pacing is OFF: keeps the timeline visible as context so
-             switching back doesn't mean rebuilding your configuration */
-          const advisoryPhase = !poolMode && state.settings?.cycleStart ? cyclePhase(state.settings) : null;
+          const { g } = goalNumbers(state);
           const isRestDay = new Date(today() + "T00:00:00").getDay() === 0;
           return (
       <>
@@ -11283,79 +10926,11 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.6, fontStyle: "italic", maxWidth: 380, margin: "0 auto" }}>{restDayQuote(today())}</div>
           <div style={{ fontSize: 11, color: C.muted, marginTop: 12 }}>No quota today — Sundays are for rest, not the funnel.</div>
         </div>
-      ) : poolMode && pg && pg.total > 0 ? (
-        /* ---- POOL PACING · phase-aware ----
-           Discovery weeks ask for research; reachout weeks ask for messages.
-           Follow-ups are deliberately untouched by either — they live in their
-           own queue and keep running straight through discovery week. */
-        <div
-          onClick={() => setMode(1)}
-          style={{ background: C.panel, border: `1px solid ${pg.todayMet ? C.green : pg.inDiscovery ? C.blue : C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14, cursor: "pointer" }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <Label>
-              {pg.inDiscovery ? (pg.discoveryMode === "build" ? "🔍 Discovery week — build the pool" : "🔍 Discovery week — hook them, don't send") : "✉️ Reachout week — write to your queue"}
-            </Label>
-            <span style={{ fontFamily: mono, fontSize: 10, letterSpacing: "0.08em", color: pg.inDiscovery ? C.blue : C.green, border: `1px solid ${C.panelEdge}`, borderRadius: 20, padding: "3px 9px" }}>
-              WK {pg.weekInCycle + 1}/{pg.cycleWeeks}
-            </span>
-          </div>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginTop: 6 }}>
-            <div style={{ fontFamily: mono, fontSize: 40, fontWeight: 800, color: pg.todayMet ? C.green : pg.inDiscovery ? C.blue : C.amber, lineHeight: 1.1 }}>
-              {pg.doneToday} / {pg.todaysTarget}
-            </div>
-            <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.4 }}>
-              {pg.inDiscovery ? (pg.discoveryMode === "build" ? "companies to add today" : "companies to hook today") : "companies to write today"}
-              <br />
-              {pg.doneThisWeek}/{pg.weekTarget} this week
-            </div>
-          </div>
-          {pg.carryIntoToday !== 0 && (
-            <div style={{ fontSize: 11, color: pg.carryIntoToday > 0 ? C.red : C.green, marginTop: 6 }}>
-              {pg.carryIntoToday > 0 ? `⬆ +${pg.carryIntoToday} carried from earlier this week` : `⬇ ${Math.abs(pg.carryIntoToday)} banked — lighter today`}
-            </div>
-          )}
-
-          {pg.inDiscovery ? (
-            <div style={{ fontSize: 11, color: C.muted, marginTop: 8, lineHeight: 1.55 }}>
-              {pg.discoveryMode === "build"
-                ? `Pool: ${pg.poolSize}/${pg.discoveryTargetCycle} companies in — ${pg.buildRemaining} more to find, then hook them one by one. `
-                : `Pool built (${pg.poolSize}). Hooks: ${pg.discoveredThisCycle}/${pg.discoveryTargetCycle} written, ${pg.needHook} to go (~5 min each). `}
-              No outreach quota this week — but follow-ups still run, and anything you do send still logs.
-            </div>
-          ) : (
-            <div style={{ fontSize: 11, color: pg.outOfHooks ? C.amber : C.muted, marginTop: 8, lineHeight: 1.55 }}>
-              {pg.outOfHooks
-                ? `⚠ Out of hooks — only ${pg.readyToWrite} researched and unwritten, so today's ask is capped. Discovery under-delivered by ${pg.discoveryShortfall} this cycle; size the next one from that.`
-                : `${pg.readyToWrite} researched and ready to write. Next discovery week starts ${new Date(addDays(pg.cycleEnd, 1) + "T00:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" })}.`}
-            </div>
-          )}
-
-          <div style={{ height: 8, background: C.bg, borderRadius: 4, marginTop: 10, overflow: "hidden", border: `1px solid ${C.panelEdge}` }}>
-            <div style={{ height: "100%", width: `${pg.pct}%`, background: pg.pct === 100 ? C.green : C.blue, borderRadius: 4, transition: "width 0.3s ease" }} />
-          </div>
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: C.muted, marginTop: 6 }}>
-            <span>
-              {pg.total} in pool · {pg.worked} contacted
-              {pg.poolName ? ` · ${pg.poolName}` : ""}
-            </span>
-            <span style={{ fontFamily: mono }}>{pg.remaining === 0 ? "all contacted" : `${pg.remaining} to contact`}</span>
-          </div>
-        </div>
       ) : state.goal && g ? (
         <div
           onClick={() => setMode(1)}
           style={{ background: C.panel, border: `1px solid ${g.todayMet ? C.green : C.panelEdge}`, borderRadius: 14, padding: 16, marginBottom: 14, cursor: "pointer" }}
         >
-          {/* switch-off rule: the timelines survive the toggle but stop BINDING.
-              With pool pacing off the quota is your normal single number — the
-              phase is shown as context only, never as a second target. */}
-          {advisoryPhase && (
-            <div style={{ fontSize: 11, color: C.muted, marginBottom: 8, paddingBottom: 8, borderBottom: `1px solid ${C.panelEdge}`, lineHeight: 1.5 }}>
-              {advisoryPhase.phase === "discovery" ? "🔍" : "✉️"} Cycle week {advisoryPhase.weekInCycle + 1}/{advisoryPhase.cycleWeeks} —{" "}
-              {advisoryPhase.phase === "discovery" ? "a discovery stretch" : "a reachout stretch"} by your timeline. Not binding while pool pacing is off.
-            </div>
-          )}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <Label>🎯 Today's goal — applications + outreach</Label>
             <span style={{ fontFamily: mono, fontSize: 10, letterSpacing: "0.08em", color: C.amber, border: `1px solid ${C.panelEdge}`, borderRadius: 20, padding: "3px 9px" }}>
@@ -12106,7 +11681,6 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
         })(),
       },
       { key: "checkPost", label: `⚠ Check posting (${apps.filter((a) => postingNeedsCheck(a) && !a.archivedAt).length})` },
-      { key: "fromPool", label: `🎯 From pool (${apps.filter((a) => isFromPool(a) && !a.archivedAt).length})` },
       /* both standalone applications on a plan AND the rows mirroring account
          contacts in nurture — same lead, same list, wherever it was set */
       { key: "forNurture", label: `🌱 For nurture (${apps.filter((a) => appInNurture(a) && !a.archivedAt).length})` },
@@ -12136,8 +11710,6 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
           ? isDue(a)
           : pipeFilter === "checkPost"
           ? postingNeedsCheck(a)
-          : pipeFilter === "fromPool"
-          ? isFromPool(a)
           : pipeFilter === "forNurture"
           ? appInNurture(a)
           : pipeFilter === "liPending"
@@ -12289,10 +11861,8 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
             {[
               ["applications", `📋 Applications (${realApplicationsCount})`],
               ["accounts", `🏢 Accounts (${(state.accounts || []).length})`],
-              /* the Pool tab exists only while pool pacing is on — with the mode
-                 off there is no closed set to work through, so an empty tab
-                 would just be noise */
-              ...(state.settings?.goalMode === "pool" ? [["pool", `🎯 Pool (${poolMembers(state, apps).length})`]] : []),
+              /* who to email today — it fills itself with who's due */
+              ["emails", `✉ Emails (${emailRun.rows.length})`],
               ["calls", `☎ Calls (${callQueue.length})`],
             ].map(([k, l]) => (
               <button
@@ -12423,8 +11993,8 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
 
         {crmView === "calls" ? (
           renderCalls()
-        ) : crmView === "pool" && state.settings?.goalMode === "pool" ? (
-          renderPool()
+        ) : crmView === "emails" ? (
+          renderEmails()
         ) : crmView === "accounts" ? (
           renderAccounts()
         ) : (
@@ -12771,14 +12341,6 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                             >
                               ↩ RESTORE
                             </button>
-                          </div>
-                        )}
-                        {isFromPool(a) && (
-                          <div
-                            title={`Came from ${a.poolName || "a pool build"} in Pool Mode`}
-                            style={{ marginTop: 3, display: "inline-block", background: "rgba(74,222,128,0.12)", border: `1px solid ${C.green}`, borderRadius: 5, color: C.green, fontFamily: mono, fontSize: 9, padding: "1px 5px", letterSpacing: 0.4 }}
-                          >
-                            🎯 POOL{a.poolName ? ` · ${a.poolName}` : ""}
                           </div>
                         )}
                         {isReapply(a) && (
@@ -13165,11 +12727,6 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
                             style={{ display: "inline-block", marginTop: 3, marginRight: 4, border: `1px solid ${C.panelEdge}`, borderRadius: 5, color: C.blue, fontFamily: mono, fontSize: 9, fontWeight: 400, padding: "1px 5px", letterSpacing: 0.4 }}
                           >
                             ↩ RESTORE{a.autoArchived ? " · no answer" : ""}
-                          </span>
-                        )}
-                        {isFromPool(a) && (
-                          <span style={{ display: "inline-block", marginTop: 3, marginRight: 4, background: "rgba(74,222,128,0.12)", border: `1px solid ${C.green}`, borderRadius: 5, color: C.green, fontFamily: mono, fontSize: 9, fontWeight: 400, padding: "1px 5px", letterSpacing: 0.4 }}>
-                            🎯 POOL
                           </span>
                         )}
                         {isReapply(a) && (
@@ -14796,115 +14353,8 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
 
   const renderGoal = () => {
     const g = computeGoal(state.goal, apps, state);
-    const poolActive = state.settings?.goalMode === "pool";
-    const pg = poolActive ? computePoolGoal(state, apps) : null;
     return (
       <>
-        {/* ---- pool plan ----
-            Shown above the standard goal, never instead of it. The standard
-            goal stays below, intact and editable — switching modes changes
-            which plan is DRIVING, not which one exists. */}
-        {poolActive && pg && (
-          <div style={{ background: C.panel, border: `1px solid ${pg.inDiscovery ? C.blue : C.green}`, borderRadius: 14, padding: 16, marginBottom: 14 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-              <Label>🎯 Pool plan — driving your numbers</Label>
-              <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, border: `1px solid ${C.panelEdge}`, borderRadius: 20, padding: "3px 9px" }}>
-                WK {pg.weekInCycle + 1}/{pg.cycleWeeks}
-              </span>
-            </div>
-
-            {pg.total === 0 ? (
-              <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.6 }}>
-                No companies in the pool yet, so your standard goal below is still running the show. Add companies in the CRM's Pool tab and this takes over.
-              </div>
-            ) : (
-              <>
-                <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 10 }}>
-                  <div style={{ fontFamily: mono, fontSize: 32, fontWeight: 800, color: pg.todayMet ? C.green : pg.inDiscovery ? C.blue : C.amber, lineHeight: 1.1 }}>
-                    {pg.doneToday} / {pg.todaysTarget}
-                  </div>
-                  <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.4 }}>
-                    {pg.inDiscovery ? (pg.discoveryMode === "build" ? "to add today" : "to hook today") : "to write today"}
-                    <br />
-                    {pg.doneThisWeek}/{pg.weekTarget} this week
-                  </div>
-                </div>
-
-                {/* the cycle laid out week by week — makes the rhythm legible
-                    instead of something you have to infer from a date */}
-                <div style={{ display: "flex", gap: 3, marginBottom: 6 }}>
-                  {Array.from({ length: pg.cycleWeeks }).map((_, i) => {
-                    const isDisc = i < pg.discoveryWeeks;
-                    const isNow = i === pg.weekInCycle;
-                    return (
-                      <div
-                        key={i}
-                        title={`Week ${i + 1} — ${isDisc ? "discovery" : "reachout"}`}
-                        style={{
-                          flex: 1,
-                          height: 22,
-                          borderRadius: 4,
-                          background: isDisc ? "rgba(96,165,250,0.25)" : "rgba(74,222,128,0.18)",
-                          border: `1px solid ${isNow ? C.ink : "transparent"}`,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          fontFamily: mono,
-                          fontSize: 9,
-                          color: isNow ? C.ink : C.muted,
-                          fontWeight: isNow ? 800 : 400,
-                        }}
-                      >
-                        {isDisc ? "🔍" : "✉"}
-                      </div>
-                    );
-                  })}
-                </div>
-                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.55, marginBottom: 10 }}>
-                  {pg.discoveryWeeks} discovery {pg.discoveryWeeks === 1 ? "week" : "weeks"} then {pg.reachoutWeeks} reachout — cycle {pg.cycleIndex + 1}, started {pg.cycleStart}.
-                  Discovery is two jobs: build the pool to {pg.discoveryTargetCycle} ({pg.poolSize} in so far), then write a hook for each (~{pg.discoveryHoursEstimate}h total).
-                  Reachout then writes {pg.weeklyTarget}/wk.
-                </div>
-
-                <div style={{ display: "flex", justifyContent: "space-between", paddingTop: 10, borderTop: `1px solid ${C.panelEdge}`, fontSize: 12 }}>
-                  <span style={{ color: C.muted }}>
-                    <strong style={{ color: C.ink }}>{pg.total} in pool</strong> · {pg.worked} contacted · {pg.readyToWrite} ready to write
-                  </span>
-                  <span style={{ fontFamily: mono, color: C.muted }}>{pg.remaining === 0 ? "covered" : `${pg.remaining} left`}</span>
-                </div>
-                {pg.outOfHooks && (
-                  <div style={{ fontSize: 11, color: C.amber, marginTop: 8, lineHeight: 1.5 }}>
-                    ⚠ Out of hooks — today's ask is capped at what's actually researched. Discovery under-delivered by {pg.discoveryShortfall} this cycle.
-                  </div>
-                )}
-                <div style={{ fontSize: 11, color: C.muted, marginTop: 8, lineHeight: 1.5 }}>
-                  No week-to-week debt in this mode — a closed pool already bounds the work.
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        {/* the standard goal, preserved. Nothing about it is deleted or
-            rewritten while pool pacing runs — it's suspended, and its deadline
-            slides by however long the pause lasts. */}
-        {poolActive && state.goal && g && (
-          <div style={{ background: "rgba(135,152,176,0.06)", border: `1px dashed ${C.panelEdge}`, borderRadius: 14, padding: "12px 16px", marginBottom: 14 }}>
-            <div style={{ fontSize: 13, fontWeight: 700, color: C.muted, marginBottom: 4 }}>⏸ Standard goal — paused, not lost</div>
-            <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.6 }}>
-              {state.goal.target} over {state.goal.days} days is untouched and still {g.pctComplete}% complete ({g.actualTotal}/{state.goal.target}). It owes you nothing while
-              pool pacing runs — no daily quota, no rollover debt building up.
-              {g.pausedDays > 0 && (
-                <>
-                  {" "}
-                  Paused {g.pausedDays} day{g.pausedDays === 1 ? "" : "s"} so far, so the deadline has moved from {g.rawDeadline} to <strong>{g.deadline}</strong>.
-                </>
-              )}{" "}
-              Switch back in Settings and it resumes mid-stride.
-            </div>
-          </div>
-        )}
-
         {!state.goal && (
           <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 14, padding: 20, textAlign: "center" }}>
             <div style={{ fontSize: 32, marginBottom: 8 }}>🎯</div>
@@ -15217,99 +14667,6 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       copyVarsFrom({ ...formData, position: formData.contactPosition }),
       `${formData.company || "this lead"} · follow-up ${index + 1}`
     );
-  /* ---- hook refinement ----
-     The hook is written to be researched in five minutes, not to be read: "IT
-     audit post", "rebrand shipped". Dropping that raw into a [Hook] token
-     produces "I saw IT audit post", which is worse than no hook at all.
-
-     So it's polished into one natural sentence before use — and CACHED against
-     the exact hook text it came from. Re-copying the same company costs
-     nothing; editing the hook invalidates the cache and it re-polishes. Falls
-     back to the raw hook whenever AI isn't available, because a rough opening
-     still beats a failed copy. */
-  const [polishing, setPolishing] = useState("");
-  const polishedHookFor = async (item) => {
-    const raw = (item.hook || "").trim();
-    if (!raw || isGenericHook(raw) || isGenericPersonHook(raw)) return "";
-    const ref = item.ref || item.refs?.[0];
-    const e = ref?.entry || {};
-    if (e.hookPolished && e.hookPolishedFrom === raw) return e.hookPolished;
-    try {
-      setPolishing(item.key);
-      const text = await callAI({
-        provider: state.settings?.aiProvider,
-        model: state.settings?.aiModel,
-        baseUrl: state.settings?.aiBaseUrl,
-        key: readAiKey(),
-        maxTokens: state.settings?.aiMaxTokens,
-        system: `You turn a researcher's shorthand note into ONE natural opening sentence for a cold email.
-
-Rules:
-- Output exactly one sentence. No greeting, no sign-off, no quotes, no preamble.
-- Use ONLY what the note says. Never add a date, a number, a product name, a person or any detail the note doesn't contain — you have no other knowledge of this company.
-- If the note is too vague to make a specific sentence, write a plainer one rather than inventing detail.
-- Write it so it can follow "Hi Ana," naturally.`,
-        /* the person is named so the polished line can be about THEIR post
-           rather than a vague company-level observation */
-        user: `Company: ${item.company}${item.contactName ? `\nWriting to: ${item.contactName}${item.contactPosition ? `, ${item.contactPosition}` : ""}` : ""}\nResearch note: ${raw}`,
-      });
-      const line = String(text || "").split("\n").filter(Boolean)[0]?.replace(/^["']|["']$/g, "").trim() || "";
-      if (line) {
-        const stampPolish = (o) => ({ ...o, hookPolished: line, hookPolishedFrom: raw });
-        mutate((st) => {
-          if (ref.kind === "contact")
-            return {
-              ...st,
-              accounts: (st.accounts || []).map((a) =>
-                a.id !== ref.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === ref.contactId ? stampPolish(c) : c)) }
-              ),
-            };
-          if (ref.kind === "account") return { ...st, accounts: (st.accounts || []).map((a) => (a.id === ref.id ? stampPolish(a) : a)) };
-          return { ...st, applications: st.applications.map((a) => (a.id === ref.id ? stampPolish(a) : a)) };
-        });
-      }
-      setPolishing("");
-      return line || raw;
-    } catch (err) {
-      setPolishing("");
-      /* a rough hook is still better than nothing landing on the clipboard */
-      return raw;
-    }
-  };
-
-  /* clears the cache and regenerates — used when the polished line missed */
-  const repolishHook = (item) => {
-    const ref = item.ref || item.refs?.[0];
-    if (!ref) return;
-    const clear = (o) => ({ ...o, hookPolished: "", hookPolishedFrom: "" });
-    mutate((st) => {
-      if (ref.kind === "contact")
-        return { ...st, accounts: (st.accounts || []).map((a) => (a.id !== ref.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === ref.contactId ? clear(c) : c)) })) };
-      if (ref.kind === "account") return { ...st, accounts: (st.accounts || []).map((a) => (a.id === ref.id ? clear(a) : a)) };
-      return { ...st, applications: st.applications.map((a) => (a.id === ref.id ? clear(a) : a)) };
-    });
-    /* pass a copy with the cache already blanked so the regenerate doesn't
-       read the stale value it just cleared */
-    setTimeout(() => polishedHookFor({ ...item, hookPolished: "", hookPolishedFrom: "" }), 60);
-  };
-
-  /* pool: first contact copy, addressed to THIS person */
-  const copyPoolOutreach = async (item) => {
-    const e = item.entry || {};
-    const hook = (await polishedHookFor(item)) || item.hook;
-    return copyDraftFor(
-      "outreach",
-      copyVarsFrom({
-        company: item.company,
-        contact: item.contactName,
-        position: item.contactPosition,
-        role: e.role,
-        hook,
-        industry: item.ref?.kind === "contact" ? item.ref.account?.industry : e.industry,
-      }),
-      item.contactName ? `${item.contactName} · ${item.company}` : item.company
-    );
-  };
   const aiWriteCopy = async (purpose) => {
     setCopyBusy(purpose);
     try {
@@ -16019,6 +15376,89 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       </>
     );
   };
+
+  /* ---- the email run ---- */
+  const emailRun = useMemo(() => emailRunRows(state), [state.accounts, state.applications, state.emailSession, state.emailSessionAdded, state.emailSkips, state.emailDrafts]);
+  const emailAsk = (o) => callAI({ provider: state.settings?.aiProvider, model: state.settings?.aiModel, baseUrl: state.settings?.aiBaseUrl, key: readAiKey(), ...o });
+  /* drafts aren't changes to undo — they're kept, and synced, as they're written */
+  const saveEmailDraft = (id, d) =>
+    setState((st) => ({ ...st, emailDrafts: { ...(st.emailDrafts || {}), [id]: { subject: d.subject || "", body: d.body || "", basedOn: d.basedOn || "", purpose: d.purpose || "", at: new Date().toISOString() } } }));
+  const draftEmails = async (rows, all = false) => {
+    if (!rows.length) return;
+    const ids = rows.map((r) => r.id);
+    emailStop.current = false;
+    setEmailWork((w) => ({
+      busy: { ...w.busy, ...Object.fromEntries(ids.map((id) => [id, true])) },
+      errors: Object.fromEntries(Object.entries(w.errors).filter(([k]) => !ids.includes(k))),
+      all: all ? { done: 0, total: rows.length, current: "" } : w.all,
+    }));
+    const unbusy = (id) =>
+      setEmailWork((w) => {
+        if (!w.busy[id]) return w;
+        const busy = { ...w.busy };
+        delete busy[id];
+        return { ...w, busy };
+      });
+    try {
+      await draftEmailRun(state, rows, {
+        ask: emailAsk,
+        ref: state.settings?.emailRunRef || "best",
+        onDraft: (id, d) => {
+          saveEmailDraft(id, d);
+          unbusy(id);
+        },
+        onError: (id, msg) => {
+          setEmailWork((w) => ({ ...w, errors: { ...w.errors, [id]: msg } }));
+          unbusy(id);
+        },
+        onProgress: all ? (p) => setEmailWork((w) => (w.all ? { ...w, all: p } : w)) : undefined,
+        stopped: () => emailStop.current,
+      });
+    } finally {
+      setEmailWork((w) => {
+        const busy = { ...w.busy };
+        ids.forEach((id) => delete busy[id]);
+        return { ...w, busy, all: all ? null : w.all };
+      });
+    }
+    if (all) flash(emailStop.current ? "■ Drafting stopped" : "✍ Drafts ready — open each to check it before it goes");
+  };
+  const toggleEmailRun = (id, status) => {
+    const r = locateRecord(state, id);
+    const name = (r?.kind === "contact" ? r.c.name : r?.app?.contact) || "They";
+    if (status?.state === "skipped") return mutate((st) => ({ ...st, emailSkips: { ...(st.emailSkips || {}), [id]: "" } }), `✉ ${name} back in today's email run`);
+    if ((state.emailSession || []).includes(id)) return mutate((st) => withEmailRun(st, (st.emailSession || []).filter((x) => x !== id)), `${name} taken out of the email run`);
+    if (!emailAddPlan(state, [id], emailRun).add.length) return flash(`${name} can't go in the email run — no email address, closed, or tagged do-not-email`);
+    mutate((st) => withEmailRun(st, [...(st.emailSession || []), id]), `✉ ${name} added to the email run`);
+  };
+  const openEmailRow = (r) => {
+    if (r.kind === "contact") setContactCard({ contact: r.rec, company: r.company, accountId: r.acc?.id });
+    else setModal({ kind: "application", entry: r.rec });
+  };
+  const renderEmails = () => (
+    <EmailRunPanel
+      st={state}
+      run={emailRun}
+      isDesktop={isDesktop}
+      work={emailWork}
+      onDraft={(r) => draftEmails([r])}
+      onDraftAll={(rows) => draftEmails(rows, true)}
+      onStop={() => {
+        emailStop.current = true;
+      }}
+      onSaveDraft={saveEmailDraft}
+      onSent={(id, subject) => {
+        const r = emailRun.rows.find((x) => x.id === id);
+        mutate((st) => emailSentState(st, id, { subject }, reconcileAccountApplications), `✉ ${r?.name || "Email"} — logged as sent`);
+      }}
+      onSkip={(id) => mutate((st) => ({ ...st, emailSkips: { ...(st.emailSkips || {}), [id]: today() } }), "Skipped for today — back tomorrow if still due")}
+      onUnskip={(id) => mutate((st) => ({ ...st, emailSkips: { ...(st.emailSkips || {}), [id]: "" } }), "✉ Back in today's email run")}
+      onRemove={(id) => mutate((st) => withEmailRun(st, (st.emailSession || []).filter((x) => x !== id)), "Taken out of the email run")}
+      onAdd={(ids, msg) => mutate((st) => withEmailRun(st, [...(st.emailSession || []), ...ids.filter((id) => !(st.emailSession || []).includes(id))]), msg)}
+      onOpen={openEmailRow}
+      onRef={(v) => mutate((st) => ({ ...st, settings: { ...(st.settings || {}), emailRunRef: v } }))}
+    />
+  );
 
   const renderCalls = () => {
     const uncalled = callQueue.filter((r) => r.calls === 0 && r.dialable).length;
@@ -17488,6 +16928,14 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           canUndo={undoCount > 0}
           onUndo={undo}
           onClose={() => setAgentOpen(false)}
+          onEmailDrafts={(ds) => {
+            /* drafts the assistant wrote for people in the email run are kept
+               on them there, ready to open in Gmail */
+            const live = new Set([...emailRun.rows, ...emailRun.skipped].map((r) => r.id));
+            const mine = (ds || []).filter((d) => d && live.has(d.id) && d.body);
+            if (mine.length) mine.forEach((d) => saveEmailDraft(d.id, { subject: d.subject, body: d.body, basedOn: d.basedOn ? `${d.basedOn} · by the assistant` : "by the assistant", purpose: "" }));
+            return mine.length;
+          }}
           onApply={(actions, msg) => {
             /* counted against the state as it is now, so the number shown is
                what actually went through */
@@ -17528,7 +16976,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       {modal && modal.kind !== "parseJobPost" && (
         <Modal
           key={modal.kind + "-" + (modal.entry?.id || "new")}
-          modal={{ ...modal, accountLists: state.accountLists || [], followUpDefaults: state.settings?.followUpDefaults, followUpDailyCap: state.settings?.followUpDailyCap, autoArchiveStale: state.settings?.autoArchiveStale, autoArchiveDays: state.settings?.autoArchiveDays, aiProvider: state.settings?.aiProvider, aiModel: state.settings?.aiModel, aiBaseUrl: state.settings?.aiBaseUrl, aiPitch: state.settings?.aiPitch, aiSenderName: state.settings?.aiSenderName, aiWebSearch: state.settings?.aiWebSearch, aiMaxTokens: state.settings?.aiMaxTokens, defaultTouchChannel: state.settings?.defaultTouchChannel, draftSections: state.settings?.draftSections, contentBufferTarget: state.contentGoal?.bufferTarget, contentIdeaFloor: state.contentGoal?.ideaFloor, goalMode: state.settings?.goalMode, poolCycleName: `Cycle ${cyclePhase(state.settings).cycleIndex + 1}`, poolWeeklyWrite: state.settings?.poolWeeklyWrite, cycleWeeks: state.settings?.cycleWeeks, discoveryWeeks: state.settings?.discoveryWeeks, cycleStart: state.settings?.cycleStart, syncKey: syncKeyRef.current, archivedCsvCount: state.archivedCsvRows.length }}
+          modal={{ ...modal, accountLists: state.accountLists || [], followUpDefaults: state.settings?.followUpDefaults, followUpDailyCap: state.settings?.followUpDailyCap, autoArchiveStale: state.settings?.autoArchiveStale, autoArchiveDays: state.settings?.autoArchiveDays, aiProvider: state.settings?.aiProvider, aiModel: state.settings?.aiModel, aiBaseUrl: state.settings?.aiBaseUrl, aiPitch: state.settings?.aiPitch, aiSenderName: state.settings?.aiSenderName, aiWebSearch: state.settings?.aiWebSearch, aiMaxTokens: state.settings?.aiMaxTokens, defaultTouchChannel: state.settings?.defaultTouchChannel, draftSections: state.settings?.draftSections, contentBufferTarget: state.contentGoal?.bufferTarget, contentIdeaFloor: state.contentGoal?.ideaFloor, goalMode: state.settings?.goalMode, poolWeeklyWrite: state.settings?.poolWeeklyWrite, cycleWeeks: state.settings?.cycleWeeks, discoveryWeeks: state.settings?.discoveryWeeks, cycleStart: state.settings?.cycleStart, syncKey: syncKeyRef.current, archivedCsvCount: state.archivedCsvRows.length }}
           onClose={() => setModal(null)}
           onSave={saveModal}
           totals={totals}
@@ -17551,6 +16999,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           onCallLogged={dropFromCallSession}
           callSession={state.callSession}
           onRunToggle={toggleContactRun}
+          emailStatusOf={(id) => emailRunStatusOf(state, emailRun, id)}
+          onEmailToggle={toggleEmailRun}
           onImportBackup={importBackupFile}
           onDeleteSnapshot={(d) => deleteSnapshot(d)}
           syncKey={syncKeyRef.current}
@@ -17672,6 +17122,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           })()}
           inRun={(state.callSession || []).includes(contactCard.contact?.id)}
           onRunToggle={toggleContactRun}
+          emailStatus={emailRunStatusOf(state, emailRun, contactCard.contact?.id)}
+          onEmailToggle={toggleEmailRun}
           onClose={() => setContactCard(null)}
           onOpenAccount={(id) => {
             const acc = (state.accounts || []).find((a) => a.id === id);
@@ -17745,33 +17197,6 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           onPick={(d) => {
             putOnClipboard(d, copyPicker.vars, copyPicker.purpose);
             setCopyPicker(null);
-          }}
-        />
-      )}
-      {draftModal && (
-        <DraftModal
-          member={draftModal.member}
-          text={draftModal.text}
-          loading={draftModal.loading}
-          error={draftModal.error}
-          missing={draftModal.missing}
-          echoWarnings={draftModal.echoWarnings}
-          pickContacts={draftModal.pickContacts}
-          personMode={draftModal.personMode}
-          target={draftModal.target}
-          onPickContact={(c) => draftOutreach(draftModal.member, { regenerate: true, contact: c })}
-          foundHook={draftModal.foundHook}
-          searched={draftModal.searched}
-          generic={draftModal.generic}
-          onClose={() => setDraftModal(null)}
-          onRegenerate={() => draftOutreach(draftModal.member, { regenerate: true })}
-          onSaveHook={(h) => {
-            /* the modal now always carries a work item, so its own ref is the
-               right target — the found hook lands on that person */
-            const ref = draftModal.member.ref || draftModal.member.refs?.[0];
-            if (ref) setPoolHook(ref, h);
-            setDraftModal((d) => (d ? { ...d, foundHook: "" } : d));
-            flash("Hook saved");
           }}
         />
       )}
@@ -18000,7 +17425,7 @@ function VersionHistory({ syncKey, onRestore }) {
   );
 }
 
-function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCsvRows, onOpenApplication, onCopyDraft, isDesktop, snapshots, onRestoreSnapshot, onExportSnapshot, onDeleteSnapshot, onExportCurrent, onImportBackup, onCallLogged, syncKey, onRestoreVersion, callSession, onRunToggle }) {
+function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCsvRows, onOpenApplication, onCopyDraft, isDesktop, snapshots, onRestoreSnapshot, onExportSnapshot, onDeleteSnapshot, onExportCurrent, onImportBackup, onCallLogged, syncKey, onRestoreVersion, callSession, onRunToggle, emailStatusOf, onEmailToggle }) {
   const { kind, entry } = modal;
   const [f, setF] = useState(() => {
     if (kind === "application") {
@@ -18272,8 +17697,8 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
   const [confirmRestore, setConfirmRestore] = useState("");
   /* the touch point whose note is open in the account editor ("contact:touch") */
   const [tpNote, setTpNote] = useState(null);
-  /* the touch points that start out behind "See N previous" (TP_SHOWN) —
-     settled when the editor opens — and whose earlier list is open */
+  /* the touch points that start out of view, behind "See all N" (TP_SHOWN) —
+     settled when the editor opens — and whose whole list is open */
   const [tpEarlierIds] = useState(() => new Set([...earlierTouchIds(entry?.touchpoints), ...(entry?.contacts || []).flatMap((c) => earlierTouchIds(c?.touchpoints))]));
   const [tpEarlier, setTpEarlier] = useState(null);
   const [appNurtureOpen, setAppNurtureOpen] = useState(false);
@@ -18787,13 +18212,16 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                       onClick={() => setTpEarlier("app")}
                       style={{ background: "transparent", border: `1px solid ${C.blue}`, color: C.blue, borderRadius: 10, padding: "8px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", width: "100%", boxSizing: "border-box", marginBottom: 8 }}
                     >
-                      See {earlier.length} previous touch-point{earlier.length === 1 ? "" : "s"}
+                      See all {tps.length} touch-points
                     </button>
                   )}
                   {tps.map((tp, i) => (tpEarlierIds.has(tp?.id) ? null : row(tp, i)))}
-                  {tpEarlier === "app" && earlier.length > 0 && (
-                    <EarlierTouchesModal who={f.company || ""} count={earlier.length} onClose={() => setTpEarlier(null)}>
-                      {newestFirst(tps, earlier).map((i) => row(tps[i], i))}
+                  {tpEarlier === "app" && tps.length > 0 && (
+                    <EarlierTouchesModal who={f.company || ""} count={tps.length} onClose={() => setTpEarlier(null)}>
+                      {newestFirst(
+                        tps,
+                        tps.map((_, i) => i)
+                      ).map((i) => row(tps[i], i))}
                     </EarlierTouchesModal>
                   )}
                 </>
@@ -19160,45 +18588,6 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
               </div>
             </div>
 
-            {modal.goalMode === "pool" && (
-              <div style={{ marginBottom: 12 }}>
-                <Label>Pool membership</Label>
-                <button
-                  onClick={() => setF((p) => ({ ...p, fromPool: !p.fromPool, poolName: !p.fromPool ? p.poolName || modal.poolCycleName || "" : "" }))}
-                  style={{
-                    width: "100%",
-                    boxSizing: "border-box",
-                    textAlign: "left",
-                    background: f.fromPool ? "rgba(74,222,128,0.09)" : "transparent",
-                    border: `1px solid ${f.fromPool ? C.green : C.panelEdge}`,
-                    color: f.fromPool ? C.green : C.muted,
-                    borderRadius: 10,
-                    padding: "9px 12px",
-                    fontSize: 13,
-                    cursor: "pointer",
-                  }}
-                >
-                  {f.fromPool ? `🎯 In the pool${f.poolName ? ` · ${f.poolName}` : ""}` : "☐ Not in the pool"}
-                </button>
-                {f.fromPool && (
-                  <input
-                    value={f.hook}
-                    onChange={(e) => {
-                      const v = e.target.value.slice(0, 120);
-                      setF((p) => ({ ...p, hook: v, researchedAt: v.trim() ? p.researchedAt || today() : "" }));
-                    }}
-                    placeholder='Hook — one line, "generic", or "generic person"' 
-                    style={{ ...inputStyle, marginTop: 6 }}
-                  />
-                )}
-                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 4 }}>
-                  {f.fromPool
-                    ? "Writing the hook is the discovery event — it counts toward this cycle's discovery target."
-                    : "Adds this company to the closed set you're working through. Removing it leaves the record untouched."}
-                </div>
-              </div>
-            )}
-
             <div style={{ marginBottom: 12 }}>
               <Label>Reapplication?</Label>
               <button
@@ -19503,7 +18892,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
               <div data-sec="ai" style={{ scrollMarginTop: 12 }} />
               <Label>🤖 AI provider — outreach drafting</Label>
               <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
-                Drafts a first email from a pool company&apos;s hook. Built-in needs no key. Choosing your own provider keeps the key in this browser only — it is never
+                Writes the email run&apos;s drafts and the CRM assistant&apos;s. Built-in needs no key. Choosing your own provider keeps the key in this browser only — it is never
                 synced, so it won&apos;t follow you to another device, and anyone using this browser profile can read it.
               </div>
               {Object.entries(AI_PROVIDERS).map(([key, prov]) => (
@@ -19577,7 +18966,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                     {f.aiWebSearch ? "◉ Web search on" : "○ Web search off"}
                   </button>
                   <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 4 }}>
-                    When a hook is set to &ldquo;generic&rdquo;, the model searches for a real one and writes the email around it, and the CRM assistant can look up
+                    When a contact&apos;s hook is set to &ldquo;generic&rdquo;, their first email&apos;s draft searches for a real one to open with, and the CRM assistant can look up
                     companies&apos; industries. Billed as extra usage on your key. Anthropic and MiniMax support this here — the other providers are told not to invent
                     anything instead.
                   </div>
@@ -19610,8 +18999,9 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
 
               <Label>✂️ What the AI writes</Label>
               <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
-                Fixed sections are inserted word-for-word and never sent through the model to reproduce — asking it to &ldquo;include this ask&rdquo; gets you a helpful
-                paraphrase every time. Leave a fixed section empty to drop it from the email entirely.
+                Your first-email template — used for the email run&apos;s first emails, to people you haven&apos;t contacted yet: their hook opens it. Fixed sections
+                are inserted word-for-word and never sent through the model to reproduce — asking it to &ldquo;include this ask&rdquo; gets you a helpful paraphrase every
+                time. Leave a fixed section empty to drop it from the email entirely.
               </div>
               {DRAFT_SECTION_DEFS.map((d) => {
                 const sec = f.draftSections[d.id];
@@ -19843,102 +19233,6 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
             <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginTop: 8, marginBottom: 16 }}>
               Applications still at outreach, applied or followed up with no reply get archived and written to the CSV backup, exactly like a closed one. Anything that got a
               reply is never auto-filed — that goes to the housekeeping tray for you to decide. Restore any of them from the Archived filter.
-            </div>
-
-            <div style={{ marginTop: 8, paddingTop: 16, borderTop: `1px solid ${C.panelEdge}` }}>
-              <div data-sec="goal" style={{ scrollMarginTop: 12 }} />
-              <Label>🎯 Goal model</Label>
-              <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
-                Standard is the original target-over-days quota — unbounded, so you can only ever be behind. Pool pacing replaces it with coverage of the closed company set
-                pushed over from Pool Mode: finite, and something you can actually finish.
-              </div>
-              {[
-                { key: "standard", label: "Standard — N over N days", sub: "Daily quota with pace ramps and weekly rollover" },
-                { key: "pool", label: "Pool pacing — cover the pool", sub: "Coverage headline, weekly write budget, no cross-week debt" },
-              ].map((opt) => (
-                <button
-                  key={opt.key}
-                  onClick={() => set("goalMode")(opt.key)}
-                  style={{
-                    width: "100%",
-                    boxSizing: "border-box",
-                    textAlign: "left",
-                    background: f.goalMode === opt.key ? "rgba(74,222,128,0.09)" : "transparent",
-                    border: `1px solid ${f.goalMode === opt.key ? C.green : C.panelEdge}`,
-                    color: f.goalMode === opt.key ? C.green : C.muted,
-                    borderRadius: 10,
-                    padding: "9px 12px",
-                    fontSize: 13,
-                    cursor: "pointer",
-                    marginBottom: 6,
-                  }}
-                >
-                  {f.goalMode === opt.key ? "◉" : "○"} {opt.label}
-                  <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>{opt.sub}</div>
-                </button>
-              ))}
-              {f.goalMode === "pool" && (
-                <>
-                  <div style={{ fontSize: 11, color: C.muted, marginBottom: 4, marginTop: 6 }}>Companies to write per week</div>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    value={f.poolWeeklyWrite}
-                    onChange={(e) => set("poolWeeklyWrite")(e.target.value)}
-                    style={{ ...inputStyle, width: 90, fontFamily: mono, padding: "8px 10px" }}
-                  />
-                  <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 6 }}>
-                    Spread across Mon–Sat. A 45-company pool at 8/week covers in about six weeks, matching Pool Mode's closure window. Your playbook targets 20–25/week, so
-                    this is a deliberate trade of volume for repeatability — worth watching your reply rate to see if it pays.
-                  </div>
-                </>
-              )}
-              {f.goalMode === "pool" && (
-                <div style={{ fontSize: 11, color: C.amber, lineHeight: 1.5, marginTop: 8 }}>
-                  Pool pacing needs companies tagged 🎯 POOL. If none have been pushed over from Pool Mode yet, the standard goal card keeps showing.
-                </div>
-              )}
-
-              <div style={{ marginTop: 16, paddingTop: 14, borderTop: `1px solid ${C.panelEdge}` }}>
-                <Label>Discovery + reachout timelines</Label>
-                <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginBottom: 10 }}>
-                  Each cycle opens with discovery weeks — research companies, find contacts, write one hook each — then spends the rest on reachout. Kept here even when pool
-                  pacing is off, where they show as context rather than binding the quota.
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 8 }}>
-                  <div>
-                    <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>Cycle length (weeks)</div>
-                    <input type="number" inputMode="numeric" value={f.cycleWeeks} onChange={(e) => set("cycleWeeks")(e.target.value)} style={{ ...inputStyle, width: "100%", fontFamily: mono, padding: "8px 10px", boxSizing: "border-box" }} />
-                  </div>
-                  <div>
-                    <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>Discovery weeks</div>
-                    <input type="number" inputMode="numeric" value={f.discoveryWeeks} onChange={(e) => set("discoveryWeeks")(e.target.value)} style={{ ...inputStyle, width: "100%", fontFamily: mono, padding: "8px 10px", boxSizing: "border-box" }} />
-                  </div>
-                </div>
-                <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>Cycle start (aligns to that week's Monday)</div>
-                <input type="date" value={f.cycleStart} onChange={(e) => set("cycleStart")(e.target.value)} style={{ ...inputStyle, fontFamily: mono, padding: "8px 10px", colorScheme: "dark", marginBottom: 8 }} />
-                {(() => {
-                  /* show the derived arithmetic live — this is the whole point:
-                     the discovery number isn't chosen, it's a consequence */
-                  const cw = Math.max(2, Math.min(26, +f.cycleWeeks || DEFAULT_CYCLE_WEEKS));
-                  const dw = Math.max(1, Math.min(cw - 1, +f.discoveryWeeks || DEFAULT_DISCOVERY_WEEKS));
-                  const ww = Math.max(0, +f.poolWeeklyWrite || 0);
-                  const target = ww * (cw - dw);
-                  const perWeek = Math.ceil(target / dw);
-                  const hrs = +((target * 5) / 60).toFixed(1);
-                  const hrsPerWeek = +(hrs / dw).toFixed(1);
-                  return (
-                    <div style={{ background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "9px 11px", fontSize: 11, color: C.muted, lineHeight: 1.6 }}>
-                      <span style={{ color: C.ink }}>
-                        {ww}/wk × {cw - dw} reachout weeks = {target} companies to research
-                      </span>
-                      <br />
-                      {perWeek}/week across {dw} discovery week{dw === 1 ? "" : "s"} · ~{hrsPerWeek}h/week at 5 min each
-                      {hrsPerWeek > 3 && <span style={{ color: C.amber }}> — that&apos;s most of a 3–5h week. Lower the weekly write or add a discovery week.</span>}
-                    </div>
-                  );
-                })()}
-              </div>
             </div>
 
             <div style={{ marginTop: 8, paddingTop: 16, borderTop: `1px solid ${C.panelEdge}` }}>
@@ -20219,50 +19513,6 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
               </div>
             )}
             <Field label="Headcount" value={f.headcount} onChange={set("headcount")} placeholder="e.g. 50-200, 500+" />
-            {modal.goalMode === "pool" && (
-              <div style={{ marginBottom: 12 }}>
-                <Label>Pool membership</Label>
-                <button
-                  onClick={() => setF((p) => ({ ...p, fromPool: !p.fromPool, poolName: !p.fromPool ? p.poolName || modal.poolCycleName || "" : "" }))}
-                  style={{
-                    width: "100%",
-                    boxSizing: "border-box",
-                    textAlign: "left",
-                    background: f.fromPool ? "rgba(74,222,128,0.09)" : "transparent",
-                    border: `1px solid ${f.fromPool ? C.green : C.panelEdge}`,
-                    color: f.fromPool ? C.green : C.muted,
-                    borderRadius: 10,
-                    padding: "9px 12px",
-                    fontSize: 13,
-                    cursor: "pointer",
-                  }}
-                >
-                  {f.fromPool ? `🎯 In the pool${f.poolName ? ` · ${f.poolName}` : ""}` : "☐ Not in the pool"}
-                </button>
-                <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 4 }}>
-                  Adds this company to the closed set you're working through, so it counts toward coverage. Removing it leaves the record untouched.
-                </div>
-              </div>
-            )}
-            {f.fromPool && (
-              <div style={{ marginBottom: 12 }}>
-                <Label>🎯 Pool hook — one line</Label>
-                <input
-                  value={f.hook}
-                  onChange={(e) => {
-                    const v = e.target.value.slice(0, 120);
-                    setF((p) => ({ ...p, hook: v, researchedAt: v.trim() ? p.researchedAt || today() : "" }));
-                  }}
-                  placeholder="Rebrand shipped 3 wks ago"
-                  style={inputStyle}
-                />
-                <div style={{ fontSize: 11, color: C.muted, marginTop: 4, lineHeight: 1.5 }}>
-                  Writing the hook is the discovery event — it stamps the research date and counts toward this cycle's discovery target.
-                  {f.researchedAt ? ` Researched ${f.researchedAt}.` : ""}
-                </div>
-              </div>
-            )}
-
             <div style={{ marginBottom: 12 }}>
               <Label>Account status</Label>
               <select value={f.status} onChange={(e) => set("status")(e.target.value)} style={selectStyle}>
@@ -20400,25 +19650,33 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                   </div>
                   {/* the run works from what's saved: a number typed here
                       can be dialled from the run once the account is saved */}
-                  {onRunToggle &&
+                  {(onRunToggle || onEmailToggle) &&
                     (() => {
                       const saved = (entry?.contacts || []).find((x) => x.id === c.id);
                       const inRun = (callSession || []).includes(c.id);
                       const draftOk = hasPhone(c) && c.status !== "closed";
                       const block = saved ? runBlock(saved, entry) : "new";
-                      if (saved && (inRun || (draftOk && ["", "dnc", "blocked", "baddata"].includes(block))))
-                        return (
-                          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 6 }}>
+                      /* the email run reads what's saved too */
+                      const es = saved && onEmailToggle && emailStatusOf ? emailStatusOf(c.id) : null;
+                      const emailEl = es && es.state !== "noemail" ? <EmailRunToggle id={c.id} status={es} onToggle={onEmailToggle} size="md" /> : null;
+                      const row = (kids) => <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>{kids}</div>;
+                      if (onRunToggle && saved && (inRun || (draftOk && ["", "dnc", "blocked", "baddata"].includes(block))))
+                        return row(
+                          <>
+                            {emailEl}
                             <RunToggle contact={saved} account={entry} inRun={inRun} onToggle={onRunToggle} size="md" />
-                          </div>
+                          </>
                         );
-                      if (draftOk && ["new", "nonumber", "closed"].includes(block))
+                      if (onRunToggle && draftOk && ["new", "nonumber", "closed"].includes(block))
                         return (
-                          <div data-run-save-first style={{ fontSize: 11, color: C.muted, textAlign: "right", marginBottom: 6 }}>
-                            ☎ Save, then you can add them to the call run
-                          </div>
+                          <>
+                            {emailEl && row(emailEl)}
+                            <div data-run-save-first style={{ fontSize: 11, color: C.muted, textAlign: "right", marginBottom: 6 }}>
+                              ☎ Save, then you can add them to the call run
+                            </div>
+                          </>
                         );
-                      return null;
+                      return emailEl ? row(emailEl) : null;
                     })()}
                   <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}>
                     <input
@@ -20599,10 +19857,10 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                     );
                   })()}
 
-                  {/* the hook lives on the PERSON now, so it's editable here as
-                      well as in the Pool tab — whichever screen you're on when
-                      you find the angle */}
-                  {f.fromPool && (
+                  {/* the hook lives on the PERSON: the researched angle a first
+                      email opens with. Shown until they're contacted, and for
+                      as long as one is written */}
+                  {(!c.status || (c.hook || "").trim()) && (
                     <div style={{ marginBottom: 6 }}>
                       <input
                         value={c.hook || ""}
@@ -20610,12 +19868,12 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                           const v = e.target.value.slice(0, 120);
                           setContact({ hook: v, researchedAt: v.trim() ? c.researchedAt || today() : "" });
                         }}
-                        placeholder='🎯 Their hook — one line, "generic", or "generic person"'
+                        placeholder='🎯 Their hook for a first email — one line, or "generic"'
                         style={{ ...inputStyle, fontSize: 12, padding: "7px 9px" }}
                       />
                       {c.hook && (c.hook || "").trim() && (
                         <div style={{ fontFamily: mono, fontSize: 9, color: C.green, marginTop: 3 }}>
-                          ✓ ready to write{c.researchedAt ? ` · researched ${c.researchedAt}` : ""}
+                          ✓ hook ready for a first email{c.researchedAt ? ` · researched ${c.researchedAt}` : ""}
                         </div>
                       )}
                     </div>
@@ -20978,7 +20236,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                                 onClick={() => setTpEarlier(listKey)}
                                 style={{ background: "transparent", border: `1px solid ${C.blue}`, color: C.blue, fontSize: 10, fontWeight: 700, borderRadius: 10, padding: "3px 8px", cursor: "pointer" }}
                               >
-                                See {earlier.length} previous touch-point{earlier.length === 1 ? "" : "s"}
+                                See all {tps.length} touch-points
                               </button>
                             )}
                             {shown.map((ti) => chip(ti))}
@@ -20989,10 +20247,14 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                               + touch point
                             </button>
                           </div>
-                          {noteEditor(shown)}
-                          {tpEarlier === listKey && earlier.length > 0 && (
-                            <EarlierTouchesModal who={c.name || ""} count={earlier.length} onClose={() => setTpEarlier(null)}>
-                              {newestFirst(tps, earlier).map((ti) => {
+                          {/* while the whole list is open, a note is written there, not behind it */}
+                          {tpEarlier !== listKey && noteEditor(shown)}
+                          {tpEarlier === listKey && tps.length > 0 && (
+                            <EarlierTouchesModal who={c.name || ""} count={tps.length} onClose={() => setTpEarlier(null)}>
+                              {newestFirst(
+                                tps,
+                                tps.map((_, ti) => ti)
+                              ).map((ti) => {
                                 const tp = tps[ti];
                                 const editing = tpNote === `${c.id || i}:${tp.id || ti}`;
                                 const logged = String(tp.note || "").trim();
@@ -21705,31 +20967,6 @@ function ReapplySuggestionModal({ pendingApp, priorAttempts, onConfirm, onKeepNe
   );
 }
 
-/* The pool's add form. Two deliberate design calls:
-
-   1. TYPE CHOICE — a pool target is either an APPLICATION (going after a
-      specific role) or an ACCOUNT (going after the company, working several
-      contacts inside it). You pick; both count identically toward coverage.
-
-   2. FAST PATH BY DEFAULT — building a 45-company pool in two sittings means
-      the common case has to be company + hook + enter. So the inline form stays
-      minimal, and "More fields" opens the full Application or Account modal
-      prefilled when a target deserves the whole record up front.
-
-   Closed weeks don't hide the form, they relabel it — parking a name should be
-   one action, not a dead end you have to work around. */
-/* The pool's add control.
-
-   Tapping a type goes straight to that record's full modal, prefilled as a
-   pool member — no second "more fields" step, and no half-populated record
-   that behaves differently from one made through + Track application.
-   Hooks aren't asked for here because every row below has an inline hook
-   field: adding the name and researching it are separate acts, and the
-   cycle already separates them.
-
-   During reachout weeks the pool is closed, so the control becomes a bench
-   parking slip instead of disappearing — capturing a name shouldn't require
-   fighting the app. */
 /* Per-contact timeline. Read-only by design: it's a record of what happened,
    and a record you can edit after the fact isn't much of a record. */
 /* Logs a cold call. Everything it records feeds the systems that already
@@ -22428,7 +21665,6 @@ function ColdCallModal({ contact, company, account = null, onClose, onSave, clos
 const SETTINGS_SECTIONS = [
   { key: "general", label: "General", icon: "⚙", hint: "Your day and timezone" },
   { key: "followups", label: "Follow-ups", icon: "⚑", hint: "Schedule, cap, channel" },
-  { key: "goal", label: "Goal model", icon: "◎", hint: "Standard or pool pacing" },
   { key: "content", label: "Content", icon: "✎", hint: "Targets and schedule" },
   { key: "ai", label: "AI drafting", icon: "✉", hint: "Provider, keys, LeadOcean" },
   { key: "data", label: "Backups & data", icon: "↺", hint: "Snapshots, export, archive" },
@@ -23086,6 +22322,71 @@ function callRowsWhere(st, crit = {}) {
     rows = rows.filter((r) => isDnc(r.c, r.acc) || n++ < Math.round(lim));
   }
   return rows;
+}
+/* the ids an action names, as given */
+const idsOfAction = (a) => [...(Array.isArray(a?.ids) ? a.ids : []), ...(Array.isArray(a?.contactIds) ? a.contactIds : []), ...(a?.id ? [a.id] : [])].map((x) => String(x)).filter(Boolean);
+/* who in the email run an action points at — by position or id */
+function emailRunHits(st, a) {
+  const run = emailRunOrder(st);
+  const pos = parsePositions(a);
+  const ids = new Set(idsOfAction(a));
+  return run.filter((r) => pos.includes(r.pos) || ids.has(r.id));
+}
+/* who "I sent these" is about: positions in the run, or anyone named */
+function emailSentTargets(st, a) {
+  const seen = new Set();
+  return [...emailRunHits(st, a).map((r) => r.id), ...idsOfAction(a)]
+    .filter((id) => !seen.has(id) && seen.add(id))
+    .map((id) => locateRecord(st, id))
+    .filter((r) => r && r.kind !== "account");
+}
+/* ---- the email-run adds, checked against what she asked for ----
+   The same check as the call run's: "add 20" adds 20, "decision makers"
+   only decision makers, and "never emailed" / "never contacted" nobody
+   who has been. What didn't hold is tightened, and the card says so. */
+const EMAIL_ADD_TYPES = new Set(["add_to_email_run", "add_to_email_run_where"]);
+function emailAskOf(text) {
+  const t = String(text || "");
+  const r = runAskOf(t);
+  const ask = {};
+  if (r.count != null) ask.count = r.count;
+  if (r.decisionMaker) ask.decisionMaker = true;
+  if (/\bnever[- ](?:been )?e-?mailed\b|\bhaven'?t (?:been )?e-?mailed\b|\bnot (?:yet )?(?:been )?e-?mailed\b|\bno emails? (?:yet|before)\b|\bfirst e-?mails?\b/i.test(t)) ask.neverEmailed = true;
+  if (/\bnever[- ](?:been )?(?:contacted|reached out to|touched)\b|\bhaven'?t (?:been )?(?:contacted|reached out to)\b|\bnot (?:yet )?contacted\b|\buncontacted\b/i.test(t)) ask.neverContacted = true;
+  return ask;
+}
+function guardEmailRunAdds(st, actions, text) {
+  const list = Array.isArray(actions) ? actions : [];
+  const ask = emailAskOf(text);
+  if (!Object.keys(ask).length || !list.some((a) => EMAIL_ADD_TYPES.has(a?.type))) return list;
+  let budget = ask.count ?? Infinity;
+  const emailed = (rec) => (rec.touchpoints || []).some((x) => laneOf(x.channel) === "email" && !x.engage);
+  const fits = (r) => {
+    const rec = r.kind === "contact" ? r.c : r.app;
+    return (!ask.decisionMaker || isDecisionMakerTitle(r.kind === "contact" ? rec.position : rec.contactPosition || "")) && (!ask.neverEmailed || !emailed(rec)) && (!ask.neverContacted || !rec.status);
+  };
+  const why = [ask.decisionMaker && "a decision maker", ask.neverEmailed && "never emailed", ask.neverContacted && "never contacted"].filter(Boolean).join(" or ");
+  const only = [ask.decisionMaker && "decision makers", ask.neverEmailed && "never emailed", ask.neverContacted && "never contacted"].filter(Boolean).join(", ");
+  return list.map((a) => {
+    if (!EMAIL_ADD_TYPES.has(a?.type)) return a;
+    const where = a.type === "add_to_email_run_where";
+    const ids0 = where ? emailWhereIds(st, a.criteria, undefined) : idsOfAction(a);
+    const all = emailAddPlan(st, ids0).add;
+    const checked = [];
+    let kept = all.filter(fits);
+    if (kept.length < all.length && why) checked.push(where ? `${only} only` : `${all.length - kept.length} left out — not ${why}`);
+    if (where && num(a.limit) != null) kept = kept.slice(0, Math.max(0, Math.round(num(a.limit))));
+    if (ask.count != null) {
+      if (kept.length > budget) {
+        kept = kept.slice(0, Math.max(0, budget));
+        checked.push(`the ${ask.count} you asked for`);
+      } else if (where && kept.length < budget && budget === ask.count) checked.push(`only ${kept.length} of the ${ask.count} you asked for can be emailed`);
+      budget -= kept.length;
+    }
+    if (!checked.length) return a;
+    const ids = kept.map((r) => (r.kind === "contact" ? r.c.id : r.app.id));
+    return { type: "add_to_email_run", ids, what: where ? findSummary(a.criteria || {}, st) : String(a.what || ""), checked };
+  });
 }
 /* ---- the call-run adds, checked against what she asked for ----
    The assistant writes the criteria; before anything is shown, the people
@@ -26142,6 +25443,8 @@ const FIND_DOC = `{"type":"find","title":"the question in a few words, in the us
   timezone: "New_York" (their time zone contains this)
   hasChannels: ["call","email","linkedin"]  (has touch points on ALL of these: call, email, linkedin, social, text, meeting)
   askedForEmail: true  (on a call they asked to be emailed — at any time)
+  inEmailRun: true|false  (in today's email run — due an email, or added to it)
+  hasHook: true|false  (a hook — the researched line a first email opens with — is written on them)
   emailedAfterAsk: true|false  (after asking, an email was / wasn't sent)
   noteText: "words"  (in your notes or any touch-point note only)
   anyOf: {"channels":["email"],"sent":["content"],"noteText":["one pager","one-pager"]}  (matches if ANY ONE of these is true — for "emailed OR sent a one-pager". channels: call, email, linkedin, social, text, meeting; sent: content (one-pagers, decks, case studies), video, voicenote)
@@ -26211,6 +25514,13 @@ CALL RUN (positions as numbered on the Calls page, listed under CALL RUN in the 
 - {"type":"release_hold","holdId":"<id>"}   (put a held set into the run now)
 - {"type":"cancel_hold","holdId":"<id>"}   (drop a held set)
 - {"type":"add_calls_to_run","day":"YYYY-MM-DD (default today)"}   (CALLS MADE WHILE NO CALL RUN WAS GOING — they forgot to press play, or kept calling after they stopped: puts those calls into their past call runs — into the run they were made next to (its start or end moves out to them), or a past run of their own when no run was near. CALLS TODAY in the data says how many there are.)
+EMAIL RUN (positions as numbered on the Emails tab, listed under EMAIL RUN in the data). It fills itself with everyone DUE an email — email follow-ups and nurture touches that have come due, the email step of a call cadence, and emails people asked for on a call — so never add those. Add anyone else who should get an email (a first email, say):
+- {"type":"add_to_email_run","ids":["<contact or lead id>"]}   (only people with an email address, not closed, not tagged do-not-email)
+- {"type":"add_to_email_run_where","criteria":{ same as find },"limit":20}   (the app finds them and adds only people it can email: "line up 20 AU eCommerce decision makers I've never emailed" → {"criteria":{"lists":["AU eCommerce"],"decisionMaker":true,"notTouched":{"channels":["email"]}},"limit":20}; "everyone with a hook I haven't contacted" → {"criteria":{"hasHook":true,"status":["not contacted"]}})
+- {"type":"remove_from_email_run","positions":"3-5"}  or  {"type":"remove_from_email_run","ids":["<id>"]}   (someone added by hand comes out; someone DUE is skipped for today and comes back tomorrow if still due — to stop their emails for good, remove their follow-ups or end their plan instead)
+- {"type":"clear_email_run"}   (takes out everyone added by hand; who's due stays)
+- {"type":"email_sent","ids":["<id>"]}  or  {"type":"email_sent","positions":"1-4","subject":"optional"}   (ONLY when the user says they sent it: logs a Cold email touch point, ticks the email follow-ups it covered, marks anyone never contacted as contacted, and takes them out of the run)
+- to write the run's emails: {"type":"draft_emails","criteria":{"inEmailRun":true}} — the drafts also land on each person in the Emails tab, ready to open in Gmail.
 PEOPLE — each takes "id", or "ids":[…], or "criteria":{ same as find } for everyone matching:
 - {"type":"set_status","id":"…","status":"outreach"}   contacts: "" (not contacted), outreach, nurture, replied, discovery call, ongoing, closed · leads: "", outreach, applied, followed up, replied, screening, interview, final round, offer, rejected, bad fit
 - {"type":"set_nurture","id":"…","plan":"30"|"60"|"90"|"refresh","channels":["Cold email","LinkedIn","Phone call"]}   (account contacts you've already reached out to. Starts a new nurture cycle today and replaces their pending follow-ups: 30/60/90 = that many days of space, then 3 touches a week apart; refresh = the 3-7-14 sequence again. "channels" is optional: one channel for every touch, or one per touch in order)
@@ -26254,6 +25564,21 @@ ACCOUNTS & CONTACTS:
 - {"type":"remove_followups_where","criteria":{ same as find, e.g. {"dueFollowUp":true} },"scope":"due"|"all_pending","olderThanDays":20,"track":"email"|"call"|"any"}   (bulk: removes, for every matching person, pending follow-ups due on or before today minus olderThanDays — "clear follow-ups more than 20 days overdue" = criteria {"overdueMinDays":20}, olderThanDays 20)
 - {"type":"add_followup","id":"<contact or lead id>","date":"YYYY-MM-DD"}  or  {"type":"add_followup","id":"...","inDays":7}   optional "channel": "Cold email" (default) | "LinkedIn" | "Phone call" | "Text/SMS" | "Facebook" | "Instagram"`;
 
+/* the email run, for the assistant: the positions match the Emails tab */
+function emailRunDigestLines(st) {
+  const R = emailRunRows(st);
+  const lines = [
+    `\nEMAIL RUN (${R.rows.length} to send today, ${R.sent.length} sent — it fills itself with everyone due an email: emails asked for on a call, email follow-ups and nurture touches that have come due, cadence email steps; plus anyone added by hand — pos | id | name | company | email | why):`,
+  ];
+  if (!R.rows.length) lines.push("(empty)");
+  R.rows.forEach((r, i) =>
+    lines.push(`${i + 1} | ${r.id} | ${r.name} | ${r.company || "?"} | ${r.email} | ${r.top ? emailReasonWords(r.top) : !r.rec.status ? "added by hand — a first email" : "added by hand"}${r.reasons.length > 1 ? ` (+${r.reasons.length - 1} more due)` : ""}${r.draft ? " | drafted" : ""}`)
+  );
+  if (R.skipped.length) lines.push(`EMAIL RUN — skipped today (back tomorrow if still due): ${R.skipped.slice(0, 20).map((r) => `${r.name} (${r.company || "?"}) ${r.id}`).join(", ")}`);
+  if (R.noEmail.length) lines.push(`EMAIL RUN — due but no email address on file, so not in it: ${R.noEmail.slice(0, 20).map((r) => `${r.name} (${r.company || "?"}) ${r.id} — ${r.top ? emailReasonWords(r.top) : "added by hand"}`).join("; ")}`);
+  if (R.sent.length) lines.push(`EMAILED TODAY: ${R.sent.slice(0, 25).map((x) => `${x.name} (${x.company || "?"})`).join(", ")}`);
+  return lines;
+}
 /* every record the assistant may point at, by id */
 /* Finding a record by id used to scan the whole CRM every time; the
    assistant's lists do hundreds of lookups per redraw. After a couple of
@@ -26383,6 +25708,8 @@ function crmDigest(st) {
   callDayLines(st).forEach((l) => lines.push(l));
   /* what's on hold for later */
   holdLines(st).forEach((l) => lines.push(l));
+  /* who's due an email today, and why */
+  emailRunDigestLines(st).forEach((l) => lines.push(l));
   {
     const unfiled = loRefilePlan(st).people.length;
     if (unfiled) lines.push(`\nLEADOCEAN, NOT YET FILED: ${unfiled} ${unfiled === 1 ? "person" : "people"} added from LeadOcean before the app filed them like the rest (the CRM's industry label, its tags, the company's time zone) — {"type":"file_leadocean"} files them, for approval.`);
@@ -26762,6 +26089,42 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
         text: `Add ${fresh.length} ${fresh.length === 1 ? "person" : "people"} from LeadOcean${ref ? ` to ${l0 ? listName(l0) : `a new list “${ref}”`}` : ""}: ${names.slice(0, 6).join(", ")}${names.length > 6 ? ` +${names.length - 6} more` : ""}${atKnown ? ` — ${atKnown} at ${atKnown === 1 ? "a company" : "companies"} already in Flight Deck` : ""}${leads.length > fresh.length ? ` · ${leads.length - fresh.length} already in Flight Deck, skipped` : ""} — ${loFilingWords(fresh.map((l) => loFiling(st, l, a, crmMatch(idx, l).company)))}`,
       };
     }
+    case "add_to_email_run":
+    case "add_to_email_run_where": {
+      const where = a.type === "add_to_email_run_where";
+      const plan = emailAddPlan(st, where ? emailWhereIds(st, a.criteria, a.limit) : idsOfAction(a));
+      const what = where ? findSummary(a.criteria || {}, st) : String(a.what || "").trim();
+      const notes = [
+        plan.already.length ? `${plan.already.length} in it already` : "",
+        plan.noEmail.length ? `${plan.noEmail.length} with no email address` : "",
+        plan.closed.length ? `${plan.closed.length} closed` : "",
+        plan.dne.length ? `⛔ ${plan.dne.length} tagged do-not-email: ${plan.dne.slice(0, 4).map(recordLabel).join(", ")}${plan.dne.length > 4 ? ` +${plan.dne.length - 4} more` : ""}` : "",
+      ].filter(Boolean);
+      if (!plan.add.length) return bad(`✉ Email run${what ? ` (${what})` : ""}: nobody to add${notes.length ? ` — ${notes.join("; ")}` : where ? " — nobody with an email address matches" : ""}`);
+      return {
+        ok: true,
+        text: `✉ Add ${plan.add.length} to the email run${what ? ` — ${what}` : ""}: ${plan.add.slice(0, 8).map(recordLabel).join(", ")}${plan.add.length > 8 ? ` +${plan.add.length - 8} more` : ""}${notes.length ? ` (${notes.join("; ")})` : ""}${checkedNote(a)}`,
+      };
+    }
+    case "remove_from_email_run": {
+      const hits = emailRunHits(st, a);
+      if (!hits.length) return bad(`✉ Email run: ${parsePositions(a).length ? `no one at ${parsePositions(a).join(", ")} (it has ${emailRunOrder(st).length})` : "none of those are in it"}`);
+      const out = hits.filter((h) => h.added && !h.top);
+      const skip = hits.filter((h) => h.top);
+      const parts = [out.length ? `take ${out.length} out: ${out.map((h) => `#${h.pos} ${h.name}`).join(", ")}` : "", skip.length ? `skip ${skip.length} for today — due, so back tomorrow if still due: ${skip.map((h) => `#${h.pos} ${h.name}`).join(", ")}` : ""].filter(Boolean);
+      return { ok: true, text: `✉ Email run: ${parts.join("; ")}` };
+    }
+    case "clear_email_run": {
+      const live = new Set(emailRunRows(st).rows.map((r) => r.id));
+      const n = (st.emailSession || []).filter((id) => live.has(id)).length;
+      return n ? { ok: true, text: `✉ Take the ${n} added by hand out of the email run (who's due stays)` } : bad("✉ Nobody was added to the email run by hand — everyone in it is due");
+    }
+    case "email_sent": {
+      const ts = emailSentTargets(st, a);
+      if (!ts.length) return bad("✉ Sent: none of those are people in the CRM");
+      const first = ts.filter((r) => !(r.kind === "contact" ? r.c : r.app).status).length;
+      return { ok: true, text: `✉ Log an email sent to ${ts.length === 1 ? recordLabel(ts[0]) : `${ts.length} people: ${ts.slice(0, 6).map(recordLabel).join(", ")}${ts.length > 6 ? ` +${ts.length - 6} more` : ""}`} — a Cold email touch point, the email follow-ups it covered ticked${first ? `, ${first} marked contacted` : ""}` };
+    }
     case "note": {
       const r = locateRecord(st, a.id);
       if (!r) return bad(`Note: nothing with id ${a.id}`);
@@ -26870,6 +26233,31 @@ function runAgentActions(st0, reviewed) {
       case "clear_run":
         st = withCallRun(st, []);
         break;
+      case "add_to_email_run":
+      case "add_to_email_run_where": {
+        const ids = a.type === "add_to_email_run_where" ? emailWhereIds(st, a.criteria, a.limit) : idsOfAction(a);
+        const add = emailAddPlan(st, ids).add.map((x) => (x.kind === "contact" ? x.c.id : x.app.id));
+        if (add.length) st = withEmailRun(st, [...(st.emailSession || []), ...add]);
+        break;
+      }
+      case "remove_from_email_run": {
+        const hits = emailRunHits(st, a);
+        const out = new Set(hits.filter((h) => h.added).map((h) => h.id));
+        const skip = hits.filter((h) => h.top).map((h) => h.id);
+        if (out.size) st = withEmailRun(st, (st.emailSession || []).filter((id) => !out.has(id)));
+        if (skip.length) st = { ...st, emailSkips: { ...(st.emailSkips || {}), ...Object.fromEntries(skip.map((id) => [id, today()])) } };
+        break;
+      }
+      case "clear_email_run":
+        st = withEmailRun(st, []);
+        break;
+      case "email_sent": {
+        const ts = emailSentTargets(st, a);
+        const opts = { subject: String(a.subject || ""), t: today(), at: new Date().toISOString(), defaults: st.settings?.followUpDefaults || DEFAULT_FOLLOWUPS };
+        ts.forEach((x) => patchRecord(x, (rec) => emailSentPure(rec, x.kind, opts)));
+        st = emailRunAfterSent(st, ts.map((x) => (x.kind === "contact" ? x.c.id : x.app.id)), opts.at);
+        break;
+      }
       case "add_calls_to_run":
         st = joinCloseRuns(addStrayCalls(st, isIsoDay(a.day) ? a.day : today()).st);
         break;
@@ -29115,6 +28503,7 @@ ${AGENT_ACTION_DOC}
 Rules:
 - "Find/get/show me <segment> leads" → segment_search, not find.
 - Writing emails → draft_emails. Never write an email body in your reply yourself.
+- THE EMAIL RUN — who's due an email today is listed under EMAIL RUN in the data, with why (an email they asked for, a follow-up or nurture touch that's come due, a cadence's email step). "Who do I need to email?", "what's in my email run?" → answer from it, by name and why. To have someone emailed who isn't due (a first email, a nudge) → add_to_email_run / add_to_email_run_where — NEVER add_to_run, which is the CALL run. "Draft my email run" / "write today's emails" → draft_emails with {"criteria":{"inEmailRun":true}}. "I sent 1–4" / "I emailed Tess" → email_sent.
 - "What does <company> do?", "research <company>", "tell me about my call run's companies" → start_research with mode "profile". Don't answer about a company from memory. It runs on its own and reports back.
 - Answer the user's actual request — never a generic reply. If the answer depends on notes, what was said on calls, touch-point details, or anyone not obvious from the CRM DATA table, use the read tools (query / get / stats) FIRST, then answer from what they return. Interpret loose wording sensibly ("prospects I sent an email to when I called them" = people who asked for an email on a call, or who were both called and emailed — query both if unsure and say which you used).
 - When you need tools, reply with {"progress": …, "matches": […], "next": …, "tool_calls":[…]} — never tool_calls alone. When you're done, reply with {"reply": …, "matches": [ids of the people your answer names, so they show as a clickable list], "actions": [ … ]}. Quote names, dates and the user's own note wording in the reply; keep it skimmable (short lines, one person per line when listing).
@@ -29954,6 +29343,8 @@ function findPeople(st, crit = {}) {
   const wantDue = yes(k.dueFollowUp) || num(k.overdueMinDays) != null || num(k.overdueMaxDays) != null;
   const dueMap = wantDue ? new Map(dueFollowUpPeople(st).map((d) => [d.id, d])) : null;
   const given = (v) => v !== undefined && v !== "" && v !== null;
+  /* who's in today's email run — due an email, or added by hand */
+  const emailIds = given(k.inEmailRun) ? new Set(emailRunRows(st).rows.map((r) => r.id)) : null;
   const liStatuses = arr(k.liStatus).map((s) => (s === "not sent" ? "none" : s));
   const quietStates = arr(k.quietState).map((s) => (s === "stale" || s === "gone cold" ? "cold" : s === "nurture" || s === "going quiet" ? "quiet" : s));
   const plans = arr(k.nurturePlan).map((s) => s.replace(/[\s-]*(days?|d)$/, ""));
@@ -29964,6 +29355,8 @@ function findPeople(st, crit = {}) {
     /* the pipeline's own checks — account contacts only, since cadences,
        LinkedIn status and call stages live there */
     const contact = p.kind === "contact";
+    if (emailIds && emailIds.has(p.id) !== yes(k.inEmailRun)) return false;
+    if (given(k.hasHook) && !!String(p.rec.hook || "").trim() !== yes(k.hasHook)) return false;
     if (given(k.onCadence) && (!contact || cadenceActive(p.rec) !== yes(k.onCadence))) return false;
     if (given(k.dnc) && (contact ? isDnc(p.rec, p.acc) : tagsOf(p.rec).some(isDncTag)) !== yes(k.dnc)) return false;
     if (liStatuses.length && (!contact || !liStatuses.includes(p.rec.liStatus || "none"))) return false;
@@ -30137,6 +29530,10 @@ function findSummaryParts(crit = {}, st = { accountLists: [] }) {
   const k = crit || {};
   const parts = [];
   if (k.text) parts.push(`“${k.text}”`);
+  if (k.inEmailRun === true || k.inEmailRun === "true") parts.push("in today's email run");
+  if (k.inEmailRun === false || k.inEmailRun === "false") parts.push("not in the email run");
+  if (k.hasHook === true || k.hasHook === "true") parts.push("with a hook for a first email");
+  if (k.hasHook === false || k.hasHook === "false") parts.push("no hook written yet");
   if (k.phonePrefix) parts.push(`numbers starting ${String(k.phonePrefix).startsWith("+") ? k.phonePrefix : `+${k.phonePrefix}`}`);
   if (k.phoneContains) parts.push(`numbers containing ${k.phoneContains}`);
   {
@@ -33230,6 +32627,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                   </div>
                 )}
                 {m.verdicts?.length > 0 && <RunAddBar ids={m.verdicts.map((v) => v.id)} state={state} onApply={onApply} />}
+                {m.verdicts?.length > 0 && <EmailAddBar ids={m.verdicts.map((v) => v.id)} state={state} onApply={onApply} />}
                 {(m.verdicts || []).map((v) => (
                   <div key={v.id} style={{ fontSize: 12, lineHeight: 1.45, marginBottom: 4 }}>
                     <RecordLink id={v.id} onOpen={onOpenRecord}>{recordLabel(locateRecord(state, v.id))}</RecordLink>
@@ -33252,6 +32650,7 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
                         {g.icon} {g.label} ({vs.length})
                       </div>
                       {g.key === "follow_up" && <RunAddBar ids={vs.map((v) => v.id)} state={state} onApply={onApply} />}
+                      {g.key === "follow_up" && <EmailAddBar ids={vs.map((v) => v.id)} state={state} onApply={onApply} />}
                       {vs.map((v) => (
                         <div key={v.id} style={{ fontSize: 12, lineHeight: 1.45, marginBottom: 4 }}>
                           <RecordLink id={v.id} onOpen={onOpenRecord}>{recordLabel(locateRecord(state, v.id))}</RecordLink>
@@ -33500,7 +32899,7 @@ function AgentComposer({ busy, onSend, placeholder, top }) {
     </div>
   );
 }
-function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo, canUndo, onClose, isDesktop, onBusy, onEvent, controlRef, onOpenRecord }) {
+function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo, canUndo, onClose, isDesktop, onBusy, onEvent, controlRef, onOpenRecord, onEmailDrafts }) {
   const [busy, setBusy] = useState("");
   const [picks, setPicks] = useState({});
   const endRef = useRef(null);
@@ -34341,37 +33740,18 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
           const raw = await callAI({
             ...ai,
             signal: abortRef.current?.signal,
-            system: li ? LI_DRAFT_SYSTEM : "You write short, specific sales emails from a salesperson's own call notes. Never invent facts, meetings or promises that aren't in the notes.",
+            system: li ? LI_DRAFT_SYSTEM : EMAIL_DRAFT_SYSTEM,
             user: li
               ? liDraftPrompt(st, job, batch, range)
-              : `TODAY: ${today()}
-FROM: ${st.settings?.aiSenderName || "the user"} — ${st.settings?.aiPitch || "a designer offering design and creative services"}
-PURPOSE: ${job.purpose === "outreach" ? "first email" : job.purpose === "reconnect" ? "re-engage someone who went quiet" : job.purpose === "reply" ? "an answer to the reply they sent you — it's under replies, in their own words, with how they answered: respond to exactly that (positive: the next step; not right now: thank them and say when you'll check back; said no: a short, gracious close — no pitch)" : job.purpose === "other" ? "as the user describes" : "follow-up after a phone call"}${job.instructions ? `\nTHE USER SAID: "${job.instructions}"` : ""}
-${
-  ref
-    ? `REFERENCE EMAIL from their Copy library ("${ref.title || "untitled"}", ${copyPurposeLabel(ref.purpose)}). Model each draft on its structure, tone, length and ask — but write it for THIS person from their notes. Fill its placeholders ([Company], [First name], [Position], [Hook], [Me]) with their real details; drop any line that doesn't fit what was said on the call.
----
-${ref.body}
----`
-    : "No reference email — write each one fresh from the notes."
-}
-
-For each person:
-- Open from the actual call: when it was and what was said ("thanks for picking up on Tuesday — you asked me to send…"). If they asked for an email, deliver exactly what they asked for.
-- Use their notes, touch points, temperature and anything they asked for. If there are no call notes, write from their other notes and say so in basedOn.
-- 60–140 words, plain and human. One clear next step. No "I hope this finds you well", no buzzwords.
-
-Reply with ONE JSON object:
-{"drafts": [{"id": "<id exactly as given>", "subject": "…", "body": "…", "basedOn": "the notes you used, in a few words"}]}
-
-PEOPLE (${range}):
-${batch.map((id) => prospectDetail(st, id)).join("\n\n")}`,
+              : emailDraftPrompt(st, job, batch, range, ref),
           });
           return parseDraftReply(raw, batch, { subject: !li });
         },
         { onAttempt: attemptNote(`${li ? "Writing LinkedIn messages" : "Drafting emails"} ${range}…`), signal: abortRef.current?.signal }
       );
-      push(null, { role: "assistant", kind: "drafts", text: li ? `✍ LinkedIn messages ${range} — from their notes` : `✍ Drafts ${range}${ref ? ` — modelled on “${ref.title || "your Copy library email"}”` : " — from the call notes"}`, drafts: out.drafts, missing: out.missing, job });
+      /* drafts for people in the email run are kept on them there too */
+      const inRun = li ? 0 : onEmailDrafts ? onEmailDrafts(out.drafts) : 0;
+      push(null, { role: "assistant", kind: "drafts", text: li ? `✍ LinkedIn messages ${range} — from their notes` : `✍ Drafts ${range}${ref ? ` — modelled on “${ref.title || "your Copy library email"}”` : " — from the call notes"}${inRun ? ` · ${inRun === out.drafts.length ? "all" : inRun} saved to your email run` : ""}`, drafts: out.drafts, missing: out.missing, job });
       if (job.offset + DRAFT_BATCH < job.ids.length && !stopRef.current) await runDrafts({ ...job, offset: job.offset + DRAFT_BATCH });
       else notify("done", `${job.ids.length} ${li ? "LinkedIn message" : "email"} draft${job.ids.length === 1 ? "" : "s"} ready`);
     } catch (e) {
@@ -34748,7 +34128,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       }
       /* the call-run adds checked against what she asked for — the number,
          decision makers, never called, the country code, mobiles */
-      if (out.actions.length) out = { ...out, actions: guardRunAdds(stateRef.current, out.actions, runAskText(history)) };
+      if (out.actions.length) out = { ...out, actions: guardEmailRunAdds(stateRef.current, guardRunAdds(stateRef.current, out.actions, runAskText(history)), runAskText(history)) };
       const next = push(history, { role: "assistant", text: out.reply || "(no reply)", actions: out.actions, at: Date.now(), ...(capped ? { resume: agentResumeData(rounds, seenCalls) } : {}) });
       /* the numbers it's talking about, as a card under the reply */
       if (out.report && !reportShown) {
@@ -35195,6 +34575,141 @@ function draftRefFor(st, reference, purpose) {
   }
   return lib.length ? { mode: "ask" } : { mode: "none" };
 }
+/* ---- an email draft, from their notes ----
+   The one prompt behind the assistant's drafts and the email run's: who
+   it's from, what kind of email, the Copy library email to model it on (if
+   any), and each person's calls, touch points and notes. */
+const EMAIL_DRAFT_SYSTEM = "You write short, specific sales emails from a salesperson's own call notes. Never invent facts, meetings or promises that aren't in the notes.";
+function emailDraftPrompt(st, job, batch, range, ref, detail = (id) => prospectDetail(st, id)) {
+  return `TODAY: ${today()}
+FROM: ${st.settings?.aiSenderName || "the user"} — ${st.settings?.aiPitch || "a designer offering design and creative services"}
+PURPOSE: ${job.purpose === "outreach" ? "first email" : job.purpose === "reconnect" ? "re-engage someone who went quiet" : job.purpose === "reply" ? "an answer to the reply they sent you — it's under replies, in their own words, with how they answered: respond to exactly that (positive: the next step; not right now: thank them and say when you'll check back; said no: a short, gracious close — no pitch)" : job.purpose === "other" ? "as the user describes" : "follow-up after a phone call"}${job.instructions ? `\nTHE USER SAID: "${job.instructions}"` : ""}
+${
+  ref
+    ? `REFERENCE EMAIL from their Copy library ("${ref.title || "untitled"}", ${copyPurposeLabel(ref.purpose)}). Model each draft on its structure, tone, length and ask — but write it for THIS person from their notes. Fill its placeholders ([Company], [First name], [Position], [Hook], [Me]) with their real details; drop any line that doesn't fit what was said on the call.
+---
+${ref.body}
+---`
+    : "No reference email — write each one fresh from the notes."
+}
+
+For each person:
+- Open from the actual call: when it was and what was said ("thanks for picking up on Tuesday — you asked me to send…"). If they asked for an email, deliver exactly what they asked for.
+- Use their notes, touch points, temperature and anything they asked for. If there are no call notes, write from their other notes and say so in basedOn.
+- 60–140 words, plain and human. One clear next step. No "I hope this finds you well", no buzzwords.
+
+Reply with ONE JSON object:
+{"drafts": [{"id": "<id exactly as given>", "subject": "…", "body": "…", "basedOn": "the notes you used, in a few words"}]}
+
+PEOPLE (${range}):
+${batch.map(detail).join("\n\n")}`;
+}
+/* a first email to someone never contacted: your first-email template
+   (Settings → AI drafting → What the AI writes) — the hook opens it, your
+   fixed lines go in word for word. With no hook it's written to them by
+   name and role; "generic" has it searched for one, where search is on. */
+async function emailRunTemplateDraft(st, row, ask) {
+  const rec = row.rec || {};
+  const hook = String(rec.hook || "").trim();
+  const personMode = !hook || isGenericPersonHook(hook);
+  const generic = personMode || isGenericHook(hook);
+  const canSearch = canWebSearch(st.settings);
+  const secs = normDraftSections(st.settings?.draftSections);
+  const notes = String(rec.notes || "").trim();
+  const industry = String((row.kind === "contact" ? row.acc?.industry : rec.industry) || "").trim();
+  const lines = [
+    `Company: ${row.company || "?"}`,
+    generic ? "" : `Hook (the specific thing you researched): ${hook}`,
+    `Write to this person — first name: ${firstNameOf(row.name)}${row.position ? `, position: ${row.position}` : ", position: not known"}`,
+    row.kind === "lead" && rec.role ? `Role being applied for: ${rec.role}` : "",
+    industry ? `Industry: ${industry}` : "",
+    notes ? `Other notes: ${notes.slice(0, 400)}` : "",
+    "",
+    secs.offer?.mode === "ai"
+      ? `About the sender: ${st.settings?.aiPitch || "A graphic designer looking for in-house or contract work. No positioning paragraph was provided, so keep claims about the sender minimal rather than inventing specifics."}`
+      : "Do not introduce the sender or describe their services — that is already written and follows your text.",
+  ].filter(Boolean);
+  const raw = String(
+    (await ask({
+      system: buildOutreachSystem(secs, personMode ? "genericPerson" : generic ? (canSearch ? "genericSearch" : "genericNoSearch") : "plain"),
+      user: lines.join("\n"),
+      webSearch: generic && canSearch && !personMode,
+      maxTokens: st.settings?.aiMaxTokens,
+    })) || ""
+  );
+  const m = raw.match(/^\s*Hook:\s*(.+)$/im);
+  const foundHook = m && !/^none found$/i.test(m[1].trim()) ? m[1].trim() : "";
+  const vars = {
+    company: row.company || "",
+    "first name": firstNameOf(row.name),
+    name: String(row.name || "").trim(),
+    position: String(row.position || "").trim(),
+    role: row.kind === "lead" ? String(rec.role || "").trim() : "",
+    hook: generic ? "" : hook,
+    industry,
+    me: String(st.settings?.aiSenderName || "").trim(),
+  };
+  const { text, missing } = assembleDraft(raw.replace(/^\s*Hook:.*$/im, "").trim(), secs, vars);
+  const sm = String(text || "").match(/^\s*Subject:\s*(.+)\n+/i);
+  const body = (sm ? text.slice(sm[0].length) : String(text || "")).trim();
+  if (!body) throw new Error("The draft came back empty — try again");
+  const how = !generic ? `hook: ${clip(hook, 60)}` : foundHook ? `hook found: ${clip(foundHook, 70)}` : personMode ? "no hook — written to them by name and role" : "no hook found";
+  return { subject: sm ? sm[1].trim() : "", body, basedOn: `your first-email template · ${how}${missing?.length ? ` · missing ${missing.join(", ")}` : ""}` };
+}
+/* drafts for part of the run: first emails one at a time from the template;
+   the rest grouped by kind and by the Copy library email they're modelled
+   on, four to a request. Each lands as soon as it's back. */
+async function draftEmailRun(st, rows, { ask, ref = "best", onDraft, onError, onProgress, stopped = () => false } = {}) {
+  const total = rows.length;
+  let done = 0;
+  const firsts = rows.filter((r) => emailPurposeOf(r) === "outreach");
+  const rest = rows.filter((r) => emailPurposeOf(r) !== "outreach");
+  for (const r of firsts) {
+    if (stopped()) return;
+    onProgress?.({ done, total, current: r.name });
+    try {
+      const d = await withRetry(() => emailRunTemplateDraft(st, r, ask), { tries: 2 });
+      onDraft?.(r.id, { ...d, purpose: "outreach" });
+    } catch (e) {
+      onError?.(r.id, e?.message || "the request failed");
+    }
+    done++;
+  }
+  const groups = new Map();
+  rest.forEach((r) => {
+    const purpose = emailPurposeOf(r);
+    const refObj = emailRunRefFor(st, ref, r);
+    const key = `${purpose}|${refObj?.id || ""}`;
+    if (!groups.has(key)) groups.set(key, { purpose, ref: refObj, rows: [] });
+    groups.get(key).rows.push(r);
+  });
+  for (const g of groups.values()) {
+    for (let k = 0; k < g.rows.length; k += DRAFT_BATCH) {
+      if (stopped()) return;
+      const batch = g.rows.slice(k, k + DRAFT_BATCH);
+      const ids = batch.map((r) => r.id);
+      const why = new Map(batch.map((r) => [r.id, emailRunWhyLine(r)]));
+      onProgress?.({ done, total, current: batch.map((r) => r.name).join(", ") });
+      try {
+        const out = await withRetry(
+          async () =>
+            parseDraftReply(
+              await ask({ system: EMAIL_DRAFT_SYSTEM, user: emailDraftPrompt(st, { purpose: g.purpose, instructions: "" }, ids, `${k + 1}–${k + batch.length} of ${g.rows.length}`, g.ref, (id) => `${prospectDetail(st, id)}\n${why.get(id)}`), maxTokens: "max" }),
+              ids,
+              { subject: true }
+            ),
+          { tries: 2 }
+        );
+        out.drafts.forEach((d) => onDraft?.(d.id, { subject: d.subject, body: d.body, basedOn: `${d.basedOn || "their notes"}${g.ref ? ` · modelled on “${g.ref.title || "your Copy library email"}”` : ""}`, purpose: g.purpose }));
+        out.missing.forEach((id) => onError?.(id, "No draft came back for them — try again"));
+      } catch (e) {
+        ids.forEach((id) => onError?.(id, e?.message || "the request failed"));
+      }
+      done += batch.length;
+    }
+  }
+  onProgress?.({ done: total, total, current: "" });
+}
 /* LinkedIn messages: written fresh from what's on record, short, no subject */
 const LI_DRAFT_SYSTEM = "You write short, personal LinkedIn messages from a salesperson's own CRM notes. Never invent facts, meetings or promises that aren't in the notes.";
 function liDraftPrompt(st, job, batch, range) {
@@ -35285,7 +34800,6 @@ function DraftCard({ d, state, onApply, onOpen, style, channel = "email" }) {
   const [body, setBody] = useState(d.body);
   const [sent, setSent] = useState(false);
   const [copied, setCopied] = useState(false);
-  const mailto = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
   if (li) {
     const profile = liHref(r?.kind === "contact" ? r.c.linkedin : r?.app?.contactLinkedin);
     return (
@@ -35357,14 +34871,15 @@ function DraftCard({ d, state, onApply, onOpen, style, channel = "email" }) {
         >
           {copied ? "✓ Copied" : "⧉ Copy"}
         </Btn>
-        <a href={mailto} data-no-copy style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
-          ✉ Open in mail
+        <a href={gmailComposeUrl({ to, subject, body })} target="_blank" rel="noopener noreferrer" data-draft-gmail data-no-copy style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
+          ✉ Open in Gmail ↗
         </a>
         <Btn
           ghost
           disabled={sent || !r}
           onClick={() => {
-            const n = onApply([{ type: "log_touchpoint", id: d.id, channel: "Cold email", note: `Emailed: ${subject}` }]);
+            /* the same as the email run's Sent: logged, follow-ups ticked, out of the run */
+            const n = onApply([{ type: "email_sent", ids: [d.id], subject }], `✓ Email to ${name} logged`);
             if (n) setSent(true);
           }}
           style={{ padding: "4px 10px", fontSize: 11 }}
@@ -37183,6 +36698,7 @@ function ReviewLiveCard({ m, state, busy, h, latest }) {
       </div>
       {/* above the names, so it stays put while more are found */}
       {hits.length > 0 && <RunAddBar ids={hits.map((v) => v.id)} state={state} onApply={(...a) => h.onApply(...a)} />}
+      {hits.length > 0 && <EmailAddBar ids={hits.map((v) => v.id)} state={state} onApply={(...a) => h.onApply(...a)} />}
       <div data-rv-hits aria-live="polite">
         {hits.length === 0 && (
           <div style={{ fontSize: 12, color: C.muted, marginBottom: 4 }}>
@@ -37907,6 +37423,7 @@ function NotesSearchCard({ m, state, busy, h, latest, canUndo }) {
         </div>
       )}
       {matches.length > 0 && <RunAddBar ids={matches.map((x) => x.id)} state={state} onApply={(...a) => h.onApply(...a)} />}
+      {matches.length > 0 && <EmailAddBar ids={matches.map((x) => x.id)} state={state} onApply={(...a) => h.onApply(...a)} />}
       {q.status === "error" && q.error && <div style={{ fontSize: 11, color: C.red, marginTop: 8 }}>⚠ {q.error}</div>}
       {!running && !busy && latest && (unread > 0 || restLeft > 0) && (
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
@@ -38743,8 +38260,424 @@ function DealMarks({ contact, onToggle, style }) {
     </div>
   );
 }
-function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark, onCantReach, onGamePlan }) {
+/* ---- the email run, on screen ----
+   One card per person: who, why they're due, the draft, and the three
+   things to do with it — open it in Gmail, log it as sent, or skip them for
+   today. The run bar on top counts what's left and what's gone, drafts
+   everyone at once, and opens the add panel for anyone else (a first
+   email). */
+const EMAIL_BTN = { display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4, boxSizing: "border-box", fontFamily: sans, fontSize: 12, fontWeight: 700, borderRadius: 9, padding: "7px 10px", border: `1px solid ${C.panelEdge}`, background: "transparent", color: C.muted, cursor: "pointer", textDecoration: "none", whiteSpace: "nowrap", minWidth: 0 };
+/* the people search behind "+ Add people": name, company or address */
+function emailAddCandidates(st, q, run, limit = 8) {
+  const s = String(q || "").trim().toLowerCase();
+  if (s.length < 2) return [];
+  const ids = [];
+  (st.accounts || []).forEach((acc) =>
+    (acc?.contacts || []).forEach((c) => {
+      if (ids.length >= limit * 6 || !c || c.archivedAt || c.tombstoned) return;
+      if (`${c.name || ""} ${acc.company || ""} ${c.email || ""} ${c.position || ""}`.toLowerCase().includes(s)) ids.push(c.id);
+    })
+  );
+  (st.applications || []).forEach((a) => {
+    if (ids.length >= limit * 6 || !a || a.fromAccountContact || a.archivedAt || a.tombstoned) return;
+    if (`${a.contact || ""} ${a.company || ""} ${a.email || ""} ${a.role || ""}`.toLowerCase().includes(s)) ids.push(a.id);
+  });
+  const plan = emailAddPlan(st, ids, run);
+  return plan.add.slice(0, limit);
+}
+/* never contacted, a hook written, an address to write to — the first
+   emails waiting to go */
+function emailHookReady(st, run) {
+  const ids = [];
+  (st.accounts || []).forEach((acc) =>
+    (acc?.contacts || []).forEach((c) => {
+      if (c && !c.status && String(c.hook || "").trim() && !c.archivedAt && !c.tombstoned) ids.push(c.id);
+    })
+  );
+  return emailAddPlan(st, ids, run).add.map((r) => r.c.id);
+}
+/* where someone stands with the run — for the toggle on their card */
+function emailRunStatusOf(st, run, id) {
+  if (!id || !run) return null;
+  const hit = (list) => list.find((r) => r.id === id);
+  const r = hit(run.rows);
+  if (r) return { state: r.top ? "due" : "added", added: r.added };
+  const s = hit(run.skipped);
+  if (s) return { state: "skipped", added: s.added };
+  if (hit(run.noEmail)) return { state: "noemail" };
+  return emailAddPlan(st, [id], run).add.length ? { state: "none" } : null;
+}
+/* in or out of the email run from their card — someone due is in it
+   already, so that's said rather than offered */
+function EmailRunToggle({ id, status, onToggle, size = "md", style }) {
+  if (!id || !status || !onToggle || status.state === "noemail") return null;
+  const big = size === "lg";
+  const stop = (e) => e.stopPropagation();
+  const base = { border: `1px solid ${C.blue}`, color: C.blue, borderRadius: big ? 10 : 8, fontFamily: big ? sans : mono, fontSize: big ? 12 : 10, fontWeight: 700, padding: big ? "8px 10px" : "2px 8px", whiteSpace: "nowrap", flexShrink: 0, boxSizing: "border-box", textAlign: "center", ...style };
+  if (status.state === "due")
+    return (
+      <span data-email-toggle={id} data-email-state="due" title="Due an email — they're in today's email run" style={{ ...base, background: "rgba(125,176,247,0.12)", cursor: "default" }}>
+        ✉ Due an email · in the run
+      </span>
+    );
+  const on = status.state === "added";
+  return (
+    <button
+      type="button"
+      data-email-toggle={id}
+      data-email-state={status.state}
+      aria-pressed={on}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle(id, status);
+      }}
+      onTouchStart={stop}
+      onTouchEnd={stop}
+      title={on ? "In the email run — tap to take them out" : status.state === "skipped" ? "Skipped for today — tap to put them back" : "Add them to the email run"}
+      style={{ ...base, background: on ? "rgba(125,176,247,0.12)" : "transparent", cursor: "pointer" }}
+    >
+      {on ? "✓ In the email run" : status.state === "skipped" ? "✉ Skipped today — put back" : "✉ Add to email run"}
+    </button>
+  );
+}
+/* ✉ everyone on an assistant card who could be emailed, into the run */
+function EmailAddBar({ ids, state, onApply }) {
+  const key = (ids || []).join("|");
+  const p = useMemo(() => emailAddPlan(state, ids), [key, state.accounts, state.applications, state.emailSession, state.emailSkips]);
+  if (!p.add.length && !p.already.length) return null;
+  const idOf = (r) => (r.kind === "contact" ? r.c.id : r.app.id);
+  return (
+    <div data-email-bar style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", fontSize: 11, margin: "2px 0 6px" }}>
+      {p.add.length > 0 && (
+        <button type="button" data-email-bar-add={p.add.length} onClick={() => onApply([{ type: "add_to_email_run", ids: p.add.map(idOf) }], `✉ ${p.add.length} added to the email run`)} style={{ ...AGENT_SMALL_BTN, color: C.blue, borderColor: C.blue, fontWeight: 700 }}>
+          ✉ Add {p.add.length}
+          {p.already.length ? " more" : ""} to the email run
+        </button>
+      )}
+      {p.already.length > 0 && (
+        <span data-email-bar-in={p.already.length} style={{ color: C.blue, fontWeight: 700 }}>
+          ✓ {p.already.length} in the email run
+        </span>
+      )}
+    </div>
+  );
+}
+function EmailRunPanel({ st, run, isDesktop, work, onDraft, onDraftAll, onStop, onSaveDraft, onSent, onSkip, onUnskip, onRemove, onAdd, onOpen, onRef }) {
+  const [open, setOpen] = useState(null);
+  const [edits, setEdits] = useState({});
+  const [opened, setOpened] = useState({});
+  const [adding, setAdding] = useState(false);
+  const [q, setQ] = useState("");
+  const [showSkipped, setShowSkipped] = useState(false);
+  const [showSent, setShowSent] = useState(false);
+  const rows = run.rows;
+  const left = rows.length;
+  const sent = run.sent.length;
+  const pct = left + sent ? Math.round((sent / (left + sent)) * 100) : 0;
+  const undrafted = rows.filter((r) => !r.draft && !work.busy[r.id]);
+  const lib = (st.copyDrafts || []).slice().sort(rankCopy);
+  const refVal = st.settings?.emailRunRef || "best";
+  const hits = adding ? emailAddCandidates(st, q, run) : [];
+  const ready = adding ? emailHookReady(st, run) : [];
+  const cur = (r) => edits[r.id] || r.draft || { subject: "", body: "" };
+  const setEdit = (r, patch) => setEdits((e) => ({ ...e, [r.id]: { ...(e[r.id] || r.draft || { subject: "", body: "", basedOn: "" }), ...patch } }));
+  /* an edit is kept when you leave the box, so the other devices see it */
+  const keep = (r) => {
+    const e = edits[r.id];
+    if (!e) return;
+    if (!r.draft || e.subject !== r.draft.subject || e.body !== r.draft.body) onSaveDraft(r.id, { subject: e.subject || "", body: e.body || "", basedOn: e.basedOn || r.draft?.basedOn || "", purpose: r.draft?.purpose || emailPurposeOf(r) });
+  };
+  const allBusy = !!work.all;
+  return (
+    <div data-email-run>
+      {/* the run bar: what's left, what's gone, draft everyone, add someone */}
+      <div data-email-runbar style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "10px 12px", marginBottom: 10 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+          <Label style={{ marginBottom: 0 }}>✉ Email run</Label>
+          <span style={{ fontFamily: mono, fontSize: 11, color: C.muted }}>
+            <span data-email-left={left} style={{ color: left ? C.ink : C.green, fontWeight: 700 }}>
+              {left} to send
+            </span>{" "}
+            · <span data-email-sent-count={sent}>{sent} sent today</span>
+          </span>
+        </div>
+        <div style={{ height: 6, background: C.bg, borderRadius: 3, marginTop: 8, overflow: "hidden", border: `1px solid ${C.panelEdge}` }}>
+          <div style={{ height: "100%", width: `${pct}%`, background: C.green, borderRadius: 3, transition: "width 0.3s ease" }} />
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+          {allBusy ? (
+            <>
+              <span data-email-drafting style={{ fontSize: 12, color: C.blue, flex: "1 1 160px", minWidth: 0 }}>
+                ✍ Drafting {Math.min(work.all.done + 1, work.all.total)} of {work.all.total}
+                {work.all.current ? ` — ${work.all.current}` : ""}…
+              </span>
+              <button type="button" data-email-stop onClick={onStop} style={{ ...EMAIL_BTN, color: C.red, borderColor: C.red }}>
+                ■ Stop
+              </button>
+            </>
+          ) : undrafted.length > 0 ? (
+            <button type="button" data-email-draft-all={undrafted.length} onClick={() => onDraftAll(undrafted)} style={{ ...EMAIL_BTN, color: C.blue, borderColor: C.blue }}>
+              ✍ Draft all {undrafted.length}
+            </button>
+          ) : left > 0 ? (
+            <span style={{ fontSize: 12, color: C.green }}>✓ All drafted</span>
+          ) : null}
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11, color: C.muted, flex: isDesktop ? "0 1 auto" : "1 1 100%", minWidth: 0 }}>
+            <span style={{ flexShrink: 0 }}>Base drafts on</span>
+            <select data-email-ref value={refVal} onChange={(e) => onRef(e.target.value)} style={{ ...selectStyleOf(inputStyle), fontSize: isDesktop ? 12 : 16, padding: "5px 8px", width: isDesktop ? 250 : "100%", minWidth: 0 }}>
+              <option value="best">Best Copy library match</option>
+              <option value="none">Their notes only</option>
+              {lib.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.title || "Untitled"} · {copyPurposeLabel(d.purpose)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="button" data-email-add-open aria-expanded={adding} onClick={() => setAdding((v) => !v)} style={{ ...EMAIL_BTN, marginLeft: isDesktop ? "auto" : 0, color: C.amber, borderColor: adding ? C.amber : C.panelEdge }}>
+            {adding ? "✕ Done adding" : "＋ Add people"}
+          </button>
+        </div>
+        {adding && (
+          <div data-email-add style={{ marginTop: 10, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 10 }}>
+            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginBottom: 6 }}>Everyone due an email is already in. Add anyone else you want to write to — a first email, say.</div>
+            <input data-email-add-q value={q} onChange={(e) => setQ(e.target.value)} placeholder="🔎 Name, company or email" style={{ ...inputStyle, padding: "8px 10px" }} />
+            {q.trim().length >= 2 && (
+              <div style={{ marginTop: 6 }}>
+                {hits.length === 0 ? (
+                  <div style={{ fontSize: 12, color: C.muted }}>Nobody to add for “{q.trim()}” — no match with an email address, or they're in the run already.</div>
+                ) : (
+                  hits.map((r) => {
+                    const id = r.kind === "contact" ? r.c.id : r.app.id;
+                    const rec = r.kind === "contact" ? r.c : r.app;
+                    return (
+                      <div key={id} data-email-add-hit={id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 0", borderBottom: `1px solid ${C.panelEdge}` }}>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: 13, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{(r.kind === "contact" ? rec.name : rec.contact || rec.company) || "Unnamed"}</div>
+                          <div style={{ fontSize: 11, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {[r.kind === "contact" ? r.acc.company : rec.company, emailOfRec(rec, r.kind), !rec.status ? "never contacted" : rec.status].filter(Boolean).join(" · ")}
+                          </div>
+                        </div>
+                        <button type="button" onClick={() => onAdd([id], `✉ ${(r.kind === "contact" ? rec.name : rec.contact) || "They"} added to the email run`)} style={{ ...EMAIL_BTN, color: C.blue, borderColor: C.blue, flexShrink: 0 }}>
+                          ＋ Add
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+            {ready.length > 0 && (
+              <div data-email-hook-ready={ready.length} style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12, color: C.muted, flex: "1 1 200px" }}>🎯 {ready.length} with a hook written and never contacted — first emails ready to go.</span>
+                <button type="button" onClick={() => onAdd(ready, `✉ ${ready.length} added to the email run`)} style={{ ...EMAIL_BTN, color: C.blue, borderColor: C.blue }}>
+                  ＋ Add {ready.length}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {rows.length === 0 && (
+        <div data-email-empty style={{ background: C.panel, border: `1px dashed ${C.panelEdge}`, borderRadius: 12, padding: "18px 14px", textAlign: "center", fontSize: 13, color: C.muted, lineHeight: 1.6, marginBottom: 10 }}>
+          {sent ? `✓ That's everyone for today — ${sent} sent.` : "Nobody's due an email today."} When an email follow-up, a nurture touch or an email someone asked for comes due, they show up here by themselves.
+          {!adding && (
+            <div style={{ marginTop: 8 }}>
+              <button type="button" onClick={() => setAdding(true)} style={{ ...EMAIL_BTN, color: C.amber, borderColor: C.amber }}>
+                ＋ Add people to write to
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {rows.map((r, i) => {
+        const d = cur(r);
+        const busy = !!work.busy[r.id];
+        const err = work.errors[r.id];
+        const hasDraft = !!(r.draft || edits[r.id]);
+        const expanded = open === r.id;
+        const tone = C[EMAIL_REASON_TONE[r.top?.key] || "amber"];
+        const href = gmailComposeUrl({ to: r.email, subject: d.subject || "", body: d.body || "" });
+        return (
+          <div key={r.id} data-email-row={r.id} data-email-reason={r.top?.key || "added"} data-email-pos={i + 1} style={{ background: C.panel, border: `1px solid ${opened[r.id] ? C.green : r.top?.key === "asked" ? C.amber : C.panelEdge}`, borderRadius: 10, padding: "9px 10px", marginBottom: 6 }}>
+            <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+              <div style={{ minWidth: 0, flex: 1, cursor: "pointer" }} onClick={() => onOpen(r)}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0 }}>
+                  <span style={{ fontSize: 14, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                    <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, marginRight: 6 }}>{i + 1}</span>
+                    {r.name}
+                  </span>
+                  {r.kind === "lead" && <span style={{ fontFamily: mono, fontSize: 9, color: C.muted, border: `1px solid ${C.panelEdge}`, borderRadius: 6, padding: "0 5px", flexShrink: 0 }}>lead</span>}
+                </div>
+                <div style={{ fontSize: 11, color: C.muted, marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{[r.position, r.company].filter(Boolean).join(" · ")}</div>
+                <div style={{ fontFamily: mono, fontSize: 10, color: C.muted, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.email}</div>
+                <div data-email-why style={{ fontSize: 11, color: tone, marginTop: 3, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                  {EMAIL_REASON_ICON[r.top?.key] || "＋"} {r.top ? emailReasonWords(r.top) : !r.rec.status ? "first email — added by you" : "added by you"}
+                  {r.reasons.length > 1 && <span style={{ color: C.muted }}> · +{r.reasons.length - 1} more due</span>}
+                  {r.top && r.added && <span style={{ color: C.muted }}> · added by you too</span>}
+                </div>
+              </div>
+              {r.added && !r.top && (
+                <button type="button" data-email-remove={r.id} aria-label={`Take ${r.name} out of the email run`} title="Take them out of the email run" onClick={() => onRemove(r.id)} style={{ ...EMAIL_BTN, padding: "2px 8px", fontSize: 14, flexShrink: 0 }}>
+                  ×
+                </button>
+              )}
+            </div>
+
+            {/* the draft: a line while folded, the editor when open */}
+            {hasDraft && !expanded && (
+              <button type="button" data-email-draft-peek onClick={() => setOpen(r.id)} style={{ display: "block", width: "100%", textAlign: "left", background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "6px 8px", marginTop: 7, cursor: "pointer", color: C.ink, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", boxSizing: "border-box" }}>
+                ✍ <strong>{d.subject || "(no subject)"}</strong> <span style={{ color: C.muted }}>— {String(d.body || "").replace(/\s+/g, " ").slice(0, 90)}</span>
+              </button>
+            )}
+            {expanded && (
+              <div data-email-editor style={{ marginTop: 7 }}>
+                <input data-email-subject value={d.subject || ""} onChange={(e) => setEdit(r, { subject: e.target.value })} onBlur={() => keep(r)} placeholder="Subject" style={{ ...inputStyle, fontSize: 16, padding: "7px 9px", fontWeight: 700, marginBottom: 5 }} />
+                <textarea data-email-body value={d.body || ""} onChange={(e) => setEdit(r, { body: e.target.value })} onBlur={() => keep(r)} placeholder="Write it here, or tap ✍ Draft" rows={Math.min(14, Math.max(6, String(d.body || "").split("\n").length + 2))} style={{ ...inputStyle, fontSize: 16, lineHeight: 1.5, padding: "7px 9px", resize: "vertical", fontFamily: sans }} />
+                {(d.basedOn || r.draft?.basedOn) && (
+                  <div data-email-based style={{ fontSize: 10, color: C.muted, marginTop: 3, lineHeight: 1.4 }}>
+                    From: {d.basedOn || r.draft?.basedOn}
+                  </div>
+                )}
+                {/* Gmail's web compose can be awkward on a phone — the mail
+                    app (Gmail too, if it's your default) is a tap away */}
+                {!isDesktop && (
+                  <a
+                    data-email-mailto
+                    href={`mailto:${encodeURIComponent(r.email)}?subject=${encodeURIComponent(d.subject || "")}&body=${encodeURIComponent(d.body || "")}`}
+                    onClick={() => {
+                      keep(r);
+                      setOpened((o) => ({ ...o, [r.id]: true }));
+                    }}
+                    style={{ display: "inline-block", fontSize: 11, color: C.blue, marginTop: 6, textDecoration: "none" }}
+                  >
+                    ✉ Or open it in your phone&apos;s mail app
+                  </a>
+                )}
+              </div>
+            )}
+            {busy && !allBusy && <div style={{ fontSize: 11, color: C.blue, marginTop: 6 }}>✍ Drafting…</div>}
+            {busy && allBusy && <div style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>✍ Waiting to be drafted…</div>}
+            {err && !busy && (
+              <div data-email-err style={{ fontSize: 11, color: C.red, marginTop: 6, lineHeight: 1.4 }}>
+                ⚠ {err}
+              </div>
+            )}
+
+            <div style={{ display: isDesktop ? "flex" : "grid", gridTemplateColumns: isDesktop ? undefined : "repeat(2, minmax(0, 1fr))", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                data-email-draft-btn
+                disabled={busy}
+                onClick={() => {
+                  if (hasDraft && !expanded) return setOpen(r.id);
+                  setOpen(r.id);
+                  setEdits((e) => {
+                    const n = { ...e };
+                    delete n[r.id];
+                    return n;
+                  });
+                  onDraft(r);
+                }}
+                style={{ ...EMAIL_BTN, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1, cursor: busy ? "default" : "pointer" }}
+              >
+                {busy ? "✍ Drafting…" : hasDraft && !expanded ? "✏ Open draft" : hasDraft ? "↻ Redraft" : "✍ Draft"}
+              </button>
+              <a
+                data-email-gmail
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => {
+                  keep(r);
+                  setOpened((o) => ({ ...o, [r.id]: true }));
+                }}
+                style={{ ...EMAIL_BTN, color: C.ink, borderColor: C.panelEdge }}
+              >
+                Gmail ↗
+              </a>
+              <button
+                type="button"
+                data-email-sent-btn
+                onClick={() => {
+                  onSent(r.id, d.subject || "");
+                  setOpen(null);
+                  setEdits((e) => {
+                    const n = { ...e };
+                    delete n[r.id];
+                    return n;
+                  });
+                }}
+                title="Sent it? Log it — a Cold email touch point, and the follow-ups it covered ticked"
+                style={{ ...EMAIL_BTN, color: opened[r.id] ? C.bg : C.green, background: opened[r.id] ? C.green : "transparent", borderColor: C.green }}
+              >
+                ✓ Sent
+              </button>
+              <button type="button" data-email-skip onClick={() => onSkip(r.id)} title="Not today — they're back tomorrow if still due" style={{ ...EMAIL_BTN }}>
+                Skip today
+              </button>
+              {expanded && (
+                <button type="button" data-email-fold onClick={() => (keep(r), setOpen(null))} style={{ ...EMAIL_BTN, gridColumn: isDesktop ? undefined : "1 / -1" }}>
+                  Fold draft
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })}
+
+      {run.noEmail.length > 0 && (
+        <div data-email-noemail={run.noEmail.length} style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "9px 10px", marginBottom: 6 }}>
+          <div style={{ fontSize: 12, color: C.amber, marginBottom: 4 }}>⚠ {run.noEmail.length} due an email with no address on file — open them to add one:</div>
+          {run.noEmail.map((r) => (
+            <button key={r.id} type="button" onClick={() => onOpen(r)} style={{ display: "block", width: "100%", textAlign: "left", background: "transparent", border: "none", padding: "3px 0", cursor: "pointer", fontSize: 12, color: C.ink }}>
+              {r.name} <span style={{ color: C.muted }}>· {r.company || "?"} · {r.top ? emailReasonWords(r.top) : "added by you"}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {run.skipped.length > 0 && (
+        <div data-email-skipped={run.skipped.length} style={{ marginBottom: 6 }}>
+          <button type="button" onClick={() => setShowSkipped((v) => !v)} aria-expanded={showSkipped} style={{ ...EMAIL_BTN, width: "100%", justifyContent: "flex-start" }}>
+            {showSkipped ? "▾" : "▸"} Skipped today ({run.skipped.length})
+          </button>
+          {showSkipped &&
+            run.skipped.map((r) => (
+              <div key={r.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 4px", borderBottom: `1px solid ${C.panelEdge}` }}>
+                <span style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {r.name} · {r.company || "?"}
+                </span>
+                <button type="button" data-email-unskip={r.id} onClick={() => onUnskip(r.id)} style={{ ...EMAIL_BTN, padding: "3px 9px", fontSize: 11, flexShrink: 0 }}>
+                  ↩ Put back
+                </button>
+              </div>
+            ))}
+        </div>
+      )}
+      {sent > 0 && (
+        <div data-email-sent-list={sent} style={{ marginBottom: 6 }}>
+          <button type="button" onClick={() => setShowSent((v) => !v)} aria-expanded={showSent} style={{ ...EMAIL_BTN, width: "100%", justifyContent: "flex-start", color: C.green }}>
+            {showSent ? "▾" : "▸"} Sent today ({sent})
+          </button>
+          {showSent &&
+            run.sent.map((x) => (
+              <div key={x.id} style={{ fontSize: 12, color: C.muted, padding: "5px 4px", borderBottom: `1px solid ${C.panelEdge}`, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                ✓ <span style={{ color: C.ink }}>{x.name}</span> · {x.company || "?"}
+                {x.note ? ` · ${x.note}` : ""}
+              </div>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, emailStatus, onEmailToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark, onCantReach, onGamePlan }) {
   const [pickingPlan, setPickingPlan] = useState(false);
+  /* the whole activity list, over the card */
+  const [activityAll, setActivityAll] = useState(false);
   const c = contact || {};
   const stale = liStaleDays(c);
   const nurture = nurtureState(c);
@@ -38857,7 +38790,7 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
         </div>
 
         {/* Graduating from here matters because this card is where you land
-            from the pool — having to open the whole account just to record
+            from a list — having to open the whole account just to record
             "I wrote to them" is the friction that leaves contacts sitting in
             Ready to write after you've already sent the message. Picking warm
             or cold stamps the date and moves them in one tap. */}
@@ -38873,44 +38806,56 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
               </Btn>
             </div>
             <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, marginTop: 5 }}>
-              Stamps today, starts the follow-up schedule, and graduates them out of the pool.
+              Stamps today and starts the follow-up schedule.
             </div>
           </div>
         )}
 
         {/* Recent activity, inline. The card used to answer "who is this" but
             not "what have I already done with them" — and that second question
-            is the one you have before writing anything. Five is enough to see
-            the shape; the full timeline is one tap away. */}
+            is the one you have before writing anything. The latest two show
+            the shape; "See all" opens the rest over the card. */}
         {(() => {
           const recent = contactTimeline(c).filter((e) => e.kind === "touch");
           const fusDone = (c.followUps || []).filter((x) => x.done).length;
           const fusTotal = (c.followUps || []).length;
           if (!recent.length && !fusTotal) return null;
+          const line = (e, dated) => (
+            <div key={e.id} data-activity-row style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: dated ? "6px 0" : "4px 0", borderBottom: dated ? `1px solid ${C.panelEdge}` : "none" }}>
+              <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0, width: 16, textAlign: "center", paddingTop: 2 }}>{LANE_ICON[e.lane] || "·"}</span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 12, color: C.ink, lineHeight: 1.4, overflowWrap: "anywhere" }}>{e.text}</div>
+                {e.memo && <TpMemoLine text={e.memo} />}
+              </div>
+              <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0, textAlign: "right" }}>
+                {dated && e.at ? `${String(e.at).slice(0, 10)} · ` : ""}
+                {daysSince(e.at)}d
+              </span>
+            </div>
+          );
+          const counts = `${recent.length} touch${recent.length === 1 ? "" : "es"}${fusTotal ? ` · follow-ups ${fusDone}/${fusTotal}` : ""}`;
           return (
             <div style={{ marginBottom: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 5 }}>
                 <span style={{ fontFamily: mono, fontSize: 10, color: C.muted }}>ACTIVITY</span>
-                <span style={{ fontFamily: mono, fontSize: 10, color: C.muted }}>
-                  {recent.length} touch{recent.length === 1 ? "" : "es"}
-                  {fusTotal ? ` · follow-ups ${fusDone}/${fusTotal}` : ""}
-                </span>
+                <span style={{ fontFamily: mono, fontSize: 10, color: C.muted }}>{counts}</span>
               </div>
-              {recent.length === 0 ? (
-                <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5 }}>Nothing sent yet.</div>
-              ) : (
-                recent.slice(0, 5).map((e) => (
-                  <div key={e.id} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "4px 0" }}>
-                    <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0, width: 16, textAlign: "center", paddingTop: 2 }}>{LANE_ICON[e.lane] || "·"}</span>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 12, color: C.ink, lineHeight: 1.4 }}>{e.text}</div>
-                      {e.memo && <TpMemoLine text={e.memo} />}
-                    </div>
-                    <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0 }}>{daysSince(e.at)}d</span>
-                  </div>
-                ))
+              {recent.length === 0 ? <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5 }}>Nothing sent yet.</div> : recent.slice(0, ACTIVITY_SHOWN).map((e) => line(e, false))}
+              {recent.length > ACTIVITY_SHOWN && (
+                <button
+                  type="button"
+                  data-activity-all-open
+                  onClick={() => setActivityAll(true)}
+                  style={{ background: "transparent", border: `1px solid ${C.blue}`, color: C.blue, fontSize: 11, fontWeight: 700, borderRadius: 10, padding: "5px 10px", cursor: "pointer", marginTop: 4 }}
+                >
+                  See all {recent.length} touches
+                </button>
               )}
-              {recent.length > 5 && <div style={{ fontSize: 11, color: C.muted, marginTop: 3 }}>+ {recent.length - 5} more in History</div>}
+              {activityAll && (
+                <StackedListModal attr="data-activity-all" title="All activity" sub={`${[c.name, company].filter(Boolean).join(" · ")}${c.name || company ? " · " : ""}${counts} · newest first`} label={`All activity — ${c.name || company || "contact"}`} onClose={() => setActivityAll(false)}>
+                  {recent.map((e) => line(e, true))}
+                </StackedListModal>
+              )}
             </div>
           );
         })()}
@@ -38979,6 +38924,12 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
         {onRunToggle && runRec && (inRun || ["", "dnc", "blocked", "baddata"].includes(runBlock(runRec.c, runRec.acc))) && (
           <div style={{ display: "flex", marginBottom: 8 }}>
             <RunToggle contact={runRec.c} account={runRec.acc} inRun={inRun} onToggle={onRunToggle} size="lg" style={{ flex: 1 }} />
+          </div>
+        )}
+        {/* and the email run: in it when they're due, or added by hand */}
+        {onEmailToggle && emailStatus && emailStatus.state !== "noemail" && (
+          <div style={{ display: "flex", marginBottom: 8 }}>
+            <EmailRunToggle id={(runRec?.c || c).id} status={emailStatus} onToggle={onEmailToggle} size="lg" style={{ flex: 1 }} />
           </div>
         )}
         {/* the assistant writes the plan for the next conversation with them */}
@@ -39238,313 +39189,6 @@ function CopyDraftCard({ draft, onGrade, onEdit, onDelete, onUsed }) {
           Delete
         </Btn>
       </div>
-    </div>
-  );
-}
-
-function DraftModal({ member, text, loading, error, onClose, onRegenerate, foundHook, searched, generic, onSaveHook, missing, echoWarnings, pickContacts, onPickContact, personMode, target }) {
-  const [copied, setCopied] = useState(false);
-  const [edited, setEdited] = useState(text || "");
-  useEffect(() => setEdited(text || ""), [text]);
-  return (
-    <div
-      onClick={onClose}
-      onTouchStart={(e) => e.stopPropagation()}
-      onTouchEnd={(e) => e.stopPropagation()}
-      style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 55, padding: 16 }}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        style={{ width: "100%", maxWidth: 480, background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box", maxHeight: "88vh", overflowY: "auto" }}
-      >
-        <div style={{ fontFamily: sans, fontSize: 16, fontWeight: 800, color: C.ink, marginBottom: 4 }}>✍ Draft — {member.company}</div>
-        <div style={{ fontSize: 12, color: C.amber, lineHeight: 1.45, marginBottom: 12 }}>
-          {personMode
-            ? `To ${target?.name || "a contact"}${target?.position ? ` · ${target.position}` : ""}`
-            : generic
-            ? searched
-              ? "Generic — AI searched for a hook"
-              : "Generic — no hook, no web access"
-            : member.hook}
-        </div>
-
-        {/* asked before any request goes out, so a wrong pick costs nothing */}
-        {pickContacts && (
-          <>
-            <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.55, marginBottom: 10 }}>Who is this going to?</div>
-            {pickContacts.map((c) => (
-              <button
-                key={c.id}
-                onClick={() => onPickContact(c)}
-                style={{
-                  width: "100%",
-                  boxSizing: "border-box",
-                  textAlign: "left",
-                  background: "transparent",
-                  border: `1px solid ${C.panelEdge}`,
-                  borderRadius: 10,
-                  padding: "10px 12px",
-                  marginBottom: 6,
-                  cursor: "pointer",
-                  color: C.ink,
-                  fontFamily: sans,
-                  fontSize: 13,
-                  fontWeight: 700,
-                }}
-              >
-                {c.name}
-                <div style={{ fontSize: 11, fontWeight: 400, color: c.position ? C.muted : C.amber, marginTop: 2 }}>{c.position || "no position set — the role line will be dropped"}</div>
-              </button>
-            ))}
-            <Btn ghost onClick={onClose} style={{ width: "100%", marginTop: 4 }}>
-              Cancel
-            </Btn>
-          </>
-        )}
-
-        {/* the model went looking and found something real — worth keeping */}
-        {foundHook && (
-          <div style={{ background: "rgba(74,222,128,0.08)", border: `1px solid ${C.green}`, borderRadius: 10, padding: "10px 12px", marginBottom: 12 }}>
-            <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 4 }}>HOOK FOUND</div>
-            <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.45 }}>{foundHook}</div>
-            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, margin: "6px 0 8px" }}>Verify it before sending — search results can be stale or about a different company with a similar name.</div>
-            <Btn color={C.green} onClick={() => onSaveHook(foundHook)} style={{ padding: "6px 11px", fontSize: 12 }}>
-              Save as this company&apos;s hook
-            </Btn>
-          </div>
-        )}
-
-        {generic && !personMode && !searched && !loading && !pickContacts && (
-          <div style={{ background: "rgba(245,185,66,0.08)", border: `1px solid ${C.amber}`, borderRadius: 10, padding: "10px 12px", marginBottom: 12, fontSize: 11, color: C.muted, lineHeight: 1.55 }}>
-            Written without research — this provider can&apos;t browse, so the model was told not to invent anything about {member.company}. That makes it honest but plain.
-            A real hook converts far better; five minutes on their site usually finds one. Anthropic + web search is the only setup here that can look things up for you.
-          </div>
-        )}
-
-        {loading && <div style={{ color: C.muted, fontSize: 13, padding: "18px 0", textAlign: "center" }}>Drafting…</div>}
-        {error && (
-          <div style={{ background: "rgba(248,113,113,0.08)", border: `1px solid ${C.red}`, borderRadius: 10, padding: "10px 12px", fontSize: 12, color: C.red, lineHeight: 1.5, marginBottom: 12 }}>
-            {error}
-          </div>
-        )}
-
-        {!pickContacts && !loading && !error && echoWarnings && echoWarnings.length > 0 && (
-          <div style={{ background: "rgba(245,185,66,0.08)", border: `1px solid ${C.amber}`, borderRadius: 10, padding: "10px 12px", marginBottom: 12, fontSize: 12, color: C.amber, lineHeight: 1.55 }}>
-            ⚠ <strong>{echoWarnings.join(", ")}</strong> may say the same thing as your fixed offer or ask. Near-identical sentences were removed automatically; these are close
-            enough to check but not to cut. Read the draft as a whole before sending.
-          </div>
-        )}
-        {!pickContacts && !loading && !error && missing && missing.length > 0 && (
-          <div style={{ background: "rgba(248,113,113,0.08)", border: `1px solid ${C.red}`, borderRadius: 10, padding: "10px 12px", marginBottom: 12, fontSize: 12, color: C.red, lineHeight: 1.55 }}>
-            ⚠ The model didn&apos;t return: <strong>{missing.join(", ")}</strong>. What&apos;s below is only your fixed sections. Hit Redraft — if it keeps happening, raise the
-            token limit in Settings or switch to a non-reasoning model.
-          </div>
-        )}
-        {!pickContacts && !loading && !error && (
-          <>
-            <textarea
-              value={edited}
-              onChange={(e) => setEdited(e.target.value)}
-              style={{ ...inputStyle, minHeight: 260, resize: "vertical", fontSize: 13, lineHeight: 1.6, fontFamily: sans }}
-            />
-            <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.5, margin: "6px 0 12px" }}>
-              A draft, not a send. Check every factual claim about the company before it goes out — a wrong detail in the first line is worse than no first line.
-            </div>
-          </>
-        )}
-
-        {!pickContacts && (
-        <div style={{ display: "flex", gap: 8 }}>
-          <Btn ghost onClick={onClose} style={{ flex: 1 }}>
-            Close
-          </Btn>
-          {!loading && (
-            <Btn ghost onClick={onRegenerate} style={{ flex: 1 }}>
-              ↻ Redraft
-            </Btn>
-          )}
-          {!loading && !error && (
-            <Btn
-              onClick={() => {
-                (navigator.clipboard?.writeText(edited) || Promise.reject()).then(
-                  () => {
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1600);
-                  },
-                  () => {}
-                );
-              }}
-              style={{ flex: 1 }}
-            >
-              {copied ? "✓ Copied" : "Copy"}
-            </Btn>
-          )}
-        </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function PoolAdd({ open, onAddApplication, onAddAccount, onPark }) {
-  const [name, setName] = useState("");
-  const park = () => {
-    if (!name.trim()) return;
-    onPark(name.trim());
-    setName("");
-  };
-  if (!open)
-    return (
-      <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "12px 14px", marginBottom: 14 }}>
-        <Label>Park on the bench</Label>
-        <div style={{ display: "flex", gap: 8 }}>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Company name" style={inputStyle} onKeyDown={(e) => e.key === "Enter" && park()} />
-          <Btn color={C.amber} onClick={park} disabled={!name.trim()} style={{ flexShrink: 0 }}>
-            Park
-          </Btn>
-        </div>
-        <div style={{ fontSize: 11, color: C.muted, marginTop: 6, lineHeight: 1.5 }}>
-          Pool is closed this week, so this waits on the bench until discovery reopens — that's intended, not a rejection.
-        </div>
-      </div>
-    );
-  return (
-    <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "12px 14px", marginBottom: 14 }}>
-      <Label>Add to pool</Label>
-      <div style={{ display: "flex", gap: 8 }}>
-        {[
-          ["📋", "Application", "chasing one role", onAddApplication],
-          ["🏢", "Account", "several contacts", onAddAccount],
-        ].map(([icon, label, sub, fn]) => (
-          <button
-            key={label}
-            onClick={fn}
-            style={{
-              flex: 1,
-              textAlign: "left",
-              fontFamily: sans,
-              fontSize: 13,
-              fontWeight: 700,
-              padding: "11px 12px",
-              borderRadius: 10,
-              cursor: "pointer",
-              border: `1px solid ${C.panelEdge}`,
-              background: "transparent",
-              color: C.ink,
-            }}
-          >
-            {icon} {label}
-            <div style={{ fontSize: 11, fontWeight: 400, color: C.muted, marginTop: 2 }}>{sub}</div>
-          </button>
-        ))}
-      </div>
-      <div style={{ fontSize: 11, color: C.muted, marginTop: 6, lineHeight: 1.5 }}>Opens the full form. Add the hook afterwards on the row — five minutes, not a dossier.</div>
-    </div>
-  );
-}
-
-/* one pool member. The hook is editable inline because writing it IS the
-   discovery event — making that a modal trip would be friction on the exact
-   action the whole cycle is built around. */
-/* Renders one WORK ITEM — a person, not a company. An account with three
-   contacts produces three of these rows, each with its own hook, so a hook
-   written for Ana can't end up addressed to Ben. */
-function PoolRow({ item, badge, onHook, onOpen, onRemove, onDraft, onCopy, polishing, onRepolish }) {
-  const [draft, setDraft] = useState(item.hook || "");
-  const dirty = draft !== (item.hook || "");
-  const ref = item.ref;
-  const save = () => ref && onHook(ref, draft);
-  return (
-    <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "10px 12px", marginBottom: 6 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
-        <span onClick={() => onOpen(item)} style={{ fontSize: 14, fontWeight: 700, cursor: "pointer", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          <span style={{ marginRight: 5, fontSize: 12 }} title={item.kind === "contact" ? "A contact inside an account" : item.kind === "account" ? "Account with no contacts yet" : "Tracked as an application"}>
-            {item.kind === "application" ? "📋" : "🏢"}
-          </span>
-          {/* the PERSON leads, because the hook is about them — the company is
-              context. On a company with no contacts yet it's the other way. */}
-          {item.contactName ? (
-            <>
-              <ConnDot contact={item.entry} />
-              {item.contactName}
-              <span style={{ fontSize: 11, color: C.muted, fontWeight: 400 }}>
-                {item.contactPosition ? ` · ${item.contactPosition}` : ""} · {item.company}
-              </span>
-            </>
-          ) : (
-            <>
-              {item.company || "Unnamed"}
-              <span style={{ fontSize: 11, color: C.amber, fontWeight: 400 }}> · no contact yet</span>
-            </>
-          )}
-        </span>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {badge}
-          {onRemove && (
-            <button
-              onClick={() => onRemove(item)}
-              title="Remove from the pool"
-              aria-label="Remove from the pool"
-              style={{ background: "transparent", border: "none", color: C.muted, fontSize: 17, lineHeight: 1, cursor: "pointer", padding: "0 2px" }}
-            >
-              ×
-            </button>
-          )}
-        </div>
-      </div>
-      <div style={{ display: "flex", gap: 6 }}>
-        <input
-          value={draft}
-          onChange={(e) => setDraft(e.target.value.slice(0, 120))}
-          placeholder='Hook — one line, "generic", or "generic person"' 
-          style={{ ...inputStyle, fontSize: 13, padding: "7px 10px" }}
-          onKeyDown={(e) => e.key === "Enter" && dirty && save()}
-        />
-        {dirty && (
-          <Btn onClick={save} style={{ padding: "7px 11px", fontSize: 12, flexShrink: 0 }}>
-            Save
-          </Btn>
-        )}
-        {/* pull a saved first-contact template rather than generating one —
-            cheaper, instant, and uses copy you've already graded */}
-        {!dirty && onCopy && (
-          <Btn
-            ghost
-            onClick={() => onCopy(item)}
-            title="Copy your saved First contact template, filled in for this company"
-            style={{ padding: "7px 10px", fontSize: 12, flexShrink: 0 }}
-          >
-            ⧉
-          </Btn>
-        )}
-        {/* drafting only makes sense once there's a hook to open with */}
-        {!dirty && onDraft && (item.hook || "").trim() && (
-          <Btn
-            ghost
-            onClick={() => onDraft(item)}
-            title={item.entry?.outreachDraft ? "View the saved draft" : "Draft an email from this hook"}
-            style={{ padding: "7px 10px", fontSize: 12, flexShrink: 0, color: item.entry?.outreachDraft ? C.blue : C.muted, borderColor: item.entry?.outreachDraft ? C.blue : C.panelEdge }}
-          >
-            {item.entry?.outreachDraft ? "✍ Draft ✓" : "✍ Draft"}
-          </Btn>
-        )}
-      </div>
-      {/* the polished opening, shown so it can be checked and corrected — an
-          AI sentence that goes straight to the clipboard unseen is exactly how
-          a wrong claim reaches a stranger */}
-      {item.hookPolished && item.hookPolishedFrom === (item.hook || "").trim() && (
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 6, marginTop: 6, background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "7px 9px" }}>
-          <span style={{ fontFamily: mono, fontSize: 9, color: C.blue, flexShrink: 0, paddingTop: 2 }}>AI</span>
-          <span style={{ fontSize: 12, color: C.ink, lineHeight: 1.45, flex: 1, minWidth: 0 }}>{item.hookPolished}</span>
-          {onRepolish && (
-            <button onClick={() => onRepolish(item)} title="Rewrite this opening line" style={{ background: "transparent", border: "none", color: C.muted, fontSize: 13, cursor: "pointer", padding: 0, flexShrink: 0 }}>
-              ↻
-            </button>
-          )}
-        </div>
-      )}
-      {polishing === item.key && <div style={{ fontSize: 11, color: C.blue, marginTop: 6 }}>Polishing the opening line…</div>}
-      {item.researchedAt && <div style={{ fontFamily: mono, fontSize: 10, color: C.muted, marginTop: 4 }}>researched {item.researchedAt}</div>}
     </div>
   );
 }
