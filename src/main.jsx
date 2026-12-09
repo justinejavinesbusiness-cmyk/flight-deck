@@ -65,7 +65,10 @@ const purposeForFollowUp = (i) => (i >= 3 ? "followup:4" : `followup:${i + 1}`);
 const normCopyDraft = (d) => ({
   id: d?.id || uid(),
   title: d?.title || "",
+  /* the subject line it goes out with — a first email in a sequence needs one */
+  subject: String(d?.subject || "").trim(),
   body: d?.body || "",
+  ...(d?.variantOf ? { variantOf: String(d.variantOf) } : {}),
   purpose: COPY_PURPOSES.some((p) => p.key === d?.purpose) ? d.purpose : "outreach",
   grade: Math.max(0, Math.min(5, +d?.grade || 0)),
   source: d?.source === "ai" ? "ai" : "user",
@@ -999,8 +1002,10 @@ function phoneKindOf(c, acc = null) {
     .filter(Boolean);
   const k = kinds.includes("mobile") ? "mobile" : kinds.includes("office") ? "office" : "unknown";
   if (k !== "unknown") return k;
-  /* what LeadOcean said it was, when the number itself can't tell */
-  const lo = String(c?.leadOcean?.phoneType || "").toLowerCase();
+  /* what LeadOcean said it was, when the number itself can't tell — on
+     someone added from it, or a number a lookup found for them */
+  const looked = c?.phoneLookup?.phone && samePhone(c.phoneLookup.phone, c.phone) ? c.phoneLookup.type : "";
+  const lo = String(c?.leadOcean?.phoneType || looked || "").toLowerCase();
   return /mobile|cell/.test(lo) ? "mobile" : /office|work|landline|direct|main|hq/.test(lo) ? "office" : "unknown";
 }
 
@@ -1976,8 +1981,11 @@ function cantReachOf(c, phoneKey = "phone") {
   const outcome = callInfo(last).outcome;
   /* a different number since: worth a try. Older logs don't say which number
      failed, but a wrong number was taken off the contact when it was logged,
-     so any number there now is a new one. */
-  if (last.dialed ? has && !samePhone(now, last.dialed) : kind === "bad" && outcome === "wrongnumber" && has) return null;
+     so any number there now is a new one — and so is one found for them
+     (LeadOcean, saved from the assistant's card) on or after that call. */
+  const found = c?.phoneLookup;
+  const since = has && !!found?.phone && !found.unchanged && samePhone(now, found.phone) && String(found.at || "") >= String(last.date || last.at || "").slice(0, 10);
+  if (last.dialed ? has && !samePhone(now, last.dialed) : (kind === "bad" && outcome === "wrongnumber" && has) || since) return null;
   return { kind, ...cantReachMeta(kind), outcome, date: last.date || "", at: last.at || "", dialed: last.dialed || (kind === "bad" ? "" : now), said: splitCallNote(last).typed, tpId: last.id || "" };
 }
 const isCallBlocked = (c) => isBlockedKind(cantReachOf(c)?.kind);
@@ -4478,6 +4486,8 @@ const DEFAULT_STATE = {
   emailDrafts: {},
   /* smart flows: the situation each was last planned for, by contact id ({off} when stopped) */
   flows: {},
+  /* email sequences: their steps (who's in one is on the contact) */
+  sequences: [],
   /* ---- call-run sessions ----
      The run is WHO to call; a session is WHEN you called them: started,
      paused, stopped. Only one is live at a time; ended ones keep their
@@ -4564,6 +4574,7 @@ function migrate(saved) {
   if (!s.emailSkips || typeof s.emailSkips !== "object" || Array.isArray(s.emailSkips)) s.emailSkips = {};
   if (!s.emailDrafts || typeof s.emailDrafts !== "object" || Array.isArray(s.emailDrafts)) s.emailDrafts = {};
   if (!s.flows || typeof s.flows !== "object" || Array.isArray(s.flows)) s.flows = {};
+  if (!Array.isArray(s.sequences)) s.sequences = [];
   /* email-run removals, like the call run's, only need to outlive a sync or two */
   s.deletedIds = s.deletedIds.filter((d) => !(typeof d.id === "string" && d.id.startsWith(EMAIL_RUN_TOMB)) || !d.at || d.at > addDays(today(), -30));
   {
@@ -4719,7 +4730,7 @@ const isIdItem = (x) => isPlainObj(x) && x.id != null && x.id !== "";
    unioned, even when just one side changed them, so a stale or partial copy
    can never shrink them. Every user-facing delete of one of these writes a
    tombstone (see tombstoneIds). Contacts, inside accounts, follow the same rule. */
-const TOMBSTONED_LISTS = ["applications", "accounts", "content", "funnel", "emotions", "decisions", "accomplishments", "poolBench", "supportSessions", "copyDrafts", "accountLists", "callRuns", "callHolds"];
+const TOMBSTONED_LISTS = ["applications", "accounts", "content", "funnel", "emotions", "decisions", "accomplishments", "poolBench", "supportSessions", "copyDrafts", "sequences", "accountLists", "callRuns", "callHolds"];
 const TOMBSTONED_SET = new Set(TOMBSTONED_LISTS);
 /* fingerprint of every field: the state's own fields, every plain object
    inside it (by path), and every record with an id (by id) */
@@ -4902,6 +4913,9 @@ function emailDueReasons(rec, kind, t = today()) {
   if (kind === "contact") {
     const n = cadenceNext(rec);
     if (n && n.ch === "email" && n.due <= t) out.push({ key: "cadence", date: n.due, label: n.label || "Email", breakup: !!n.breakup });
+    /* their sequence's next email */
+    const sq = seqStateOf(rec, null);
+    if (sq?.live && sq.next && sq.next <= t) out.push({ key: "sequence", date: sq.next, label: `${sq.name || "sequence"} · email ${sq.step + 1} of ${sq.of || "?"}`, seq: sq.id, step: sq.step });
   }
   return out.sort((a, b) => (a.key === "asked" ? 0 : 1) - (b.key === "asked" ? 0 : 1) || String(a.date).localeCompare(String(b.date)));
 }
@@ -4919,12 +4933,14 @@ function emailReasonWords(x, t = today()) {
       return `cadence: ${x.label}${x.breakup ? " (closing the loop)" : ""} · ${emailDueWhen(x.date, t)}`;
     case "flow":
       return `flow: ${x.label} · ${emailDueWhen(x.date, t)}`;
+    case "sequence":
+      return `sequence: ${x.label} · ${emailDueWhen(x.date, t)}`;
     default:
       return `email follow-up ${x.n} of ${x.of} · ${emailDueWhen(x.date, t)}`;
   }
 }
-const EMAIL_REASON_TONE = { asked: "amber", followup: "blue", nurture: "green", cadence: "blue", flow: "blue" };
-const EMAIL_REASON_ICON = { asked: "✉", followup: "⚑", nurture: "🌱", cadence: "🔁", flow: "⇢" };
+const EMAIL_REASON_TONE = { asked: "amber", followup: "blue", nurture: "green", cadence: "blue", flow: "blue", sequence: "amber" };
+const EMAIL_REASON_ICON = { asked: "✉", followup: "⚑", nurture: "🌱", cadence: "🔁", flow: "⇢", sequence: "⧉" };
 /* a saved draft that's still live — one sent or dropped leaves a marker
    ({removedAt}) so another device's copy doesn't bring it back */
 const liveEmailDraft = (d) => (d && typeof d === "object" && typeof d.body === "string" && !(d.removedAt && String(d.removedAt) >= String(d.at || "")) ? d : null);
@@ -5069,10 +5085,13 @@ function emailWhereIds(st, criteria, limit) {
 /* sending one email, on their record: a Cold email touch point; every
    email follow-up that's come due ticked (one email catches up a backlog);
    and someone never contacted marked contacted, their schedule started */
-function emailSentPure(rec, kind, { subject = "", t = today(), at = new Date().toISOString(), defaults = DEFAULT_FOLLOWUPS } = {}) {
+function emailSentPure(rec, kind, { subject = "", t = today(), at = new Date().toISOString(), defaults = DEFAULT_FOLLOWUPS, touch = null } = {}) {
   if (!rec) return rec;
   const sub = String(subject || "").trim();
-  let x = { ...rec, touchpoints: [...(rec.touchpoints || []), { id: uid(), date: t, at, channel: EMAIL_CHANNEL, note: sub ? `Emailed: ${clip(sub, 140)}` : "Emailed" }] };
+  /* touch: more on the touch point — the Copy email it used (copyId, for its
+     reply rate), a sequence step (seq), a note of its own */
+  const more = Object.fromEntries(Object.entries(touch || {}).filter(([, v]) => v !== undefined && v !== null && v !== ""));
+  let x = { ...rec, touchpoints: [...(rec.touchpoints || []), { id: uid(), date: t, at, channel: EMAIL_CHANNEL, note: sub ? `Emailed: ${clip(sub, 140)}` : "Emailed", ...more }] };
   const due = new Set(
     datedFollowUps(rec)
       .filter(({ f, date }) => !f.done && date && date <= t && laneOf(fuChannelOf(rec, f)) === "email")
@@ -5110,14 +5129,23 @@ function emailRunAfterSent(st, ids, at = new Date().toISOString()) {
   return { ...next, ...(dd ? { emailDrafts: drafts } : {}), ...(ds ? { emailSkips: skips } : {}) };
 }
 /* "Sent" from the Emails tab: the record, its pipeline row (reconcile), the run */
-function emailSentState(st, id, { subject = "", t = today(), at = new Date().toISOString() } = {}, reconcile = null) {
+function emailSentState(st, id, { subject = "", t = today(), at = new Date().toISOString(), copyId = "" } = {}, reconcile = null) {
   const r = locateRecord(st, id);
   if (!r || r.kind === "account") return st;
-  const opts = { subject, t, at, defaults: st.settings?.followUpDefaults || DEFAULT_FOLLOWUPS };
+  const opts = { subject, t, at, defaults: st.settings?.followUpDefaults || DEFAULT_FOLLOWUPS, touch: { copyId: copyId || undefined } };
   let next;
   if (r.kind === "contact") {
     const old = r.acc.contacts || [];
-    next = { ...st, accounts: (st.accounts || []).map((a) => (a.id !== r.acc.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === id ? emailSentPure(c, "contact", opts) : c)) })) };
+    /* a sequence email sent by hand: logged as its step, and on to the next —
+       no default follow-ups, the sequence has the rest */
+    const sq = seqStateOf(r.c, r.acc);
+    const seqDue = !!(sq?.live && sq.next && sq.next <= t);
+    const sent = (c) => {
+      if (!seqDue) return emailSentPure(c, "contact", opts);
+      const x = emailSentPure(c, "contact", { ...opts, defaults: [], touch: { ...opts.touch, seq: `${sq.id}:${sq.step}` } });
+      return seqSentByHand(st, x, r.acc, { t });
+    };
+    next = { ...st, accounts: (st.accounts || []).map((a) => (a.id !== r.acc.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === id ? sent(c) : c)) })) };
     if (reconcile) next = reconcile(next, r.acc.id, old);
   } else next = { ...st, applications: (st.applications || []).map((a) => (a.id === id ? emailSentPure(a, "lead", opts) : a)) };
   return emailRunAfterSent(next, [id], at);
@@ -5138,6 +5166,502 @@ const isAppleTouch = () => {
 /* what a "Gmail" link points at: the Gmail app on an iPhone or iPad, Gmail
    in a new tab everywhere else */
 const gmailLinkProps = (msg, apple = isAppleTouch()) => (apple ? { href: gmailAppUrl(msg), "data-gmail-app": "" } : { href: gmailComposeUrl(msg), target: "_blank", rel: "noopener noreferrer" });
+
+/* ============================================================
+   SEQUENCES
+
+   A sequence is a set of emails with waits between them — a first email,
+   then follow-ups — each a Copy library email or its own words. People are
+   added to it, and each day whoever's due gets their next one.
+
+   Flight Deck can't send email, so the sending is handed to an AI in Chrome
+   (Claude or ChatGPT): a brief with that day's emails, word for word, written
+   for an agent working in your Gmail. It checks each thread for a reply
+   before a follow-up, sends, and answers with a coded report; pasting that
+   back here logs each send on the contact and moves them on. The Email run
+   lists the same emails, so any can go by hand too.
+
+   Where someone is in a sequence lives on the contact (contact.sequence), so
+   Flows, the Email run and their card all see it; the sequence itself
+   (state.sequences) holds only its steps. While they're in one, it writes
+   their emails: their other email follow-ups are cleared when they join, and
+   a smart flow plans only calls, LinkedIn and texts. A reply, a call that
+   connects, closed, nurture, won or do-not-email ends it.
+   ============================================================ */
+const SEQ_MAX_STEPS = 8;
+/* emails from one sequence in a day's brief, unless it says otherwise */
+const SEQ_CAP = 20;
+/* "their morning": 9 AM where they are */
+const SEQ_HOUR = 9;
+const normSeqStep = (x, i) => ({
+  sid: String(x?.sid || uid()),
+  copyId: String(x?.copyId || ""),
+  subject: String(x?.subject || ""),
+  body: String(x?.body || ""),
+  wait: i === 0 ? 0 : Math.max(1, Math.min(60, Math.round(+x?.wait || 3))),
+  thread: i > 0 && x?.thread !== "new" ? "reply" : "new",
+});
+function normSequence(q) {
+  const steps = (Array.isArray(q?.steps) ? q.steps : []).filter(Boolean).slice(0, SEQ_MAX_STEPS);
+  return {
+    ...(q && typeof q === "object" ? q : {}),
+    id: String(q?.id || uid()),
+    name: String(q?.name || "").trim() || "Untitled sequence",
+    steps: steps.map(normSeqStep),
+    cap: Math.max(1, Math.min(100, Math.round(+q?.cap || SEQ_CAP))),
+    when: q?.when === "morning" ? "morning" : "now",
+    createdAt: q?.createdAt || today(),
+  };
+}
+const liveSequences = (st) => (Array.isArray(st?.sequences) ? st.sequences : []).filter((q) => q && q.id && !q.archivedAt).map(normSequence);
+/* a new sequence: your best Copy email for each step it has one for — a
+   first email, then follow-ups 3, 4 and 7 days apart, as replies */
+function newSequenceFrom(st, name = "") {
+  const plan = [
+    ["outreach", 0],
+    ["followup:1", 3],
+    ["followup:2", 4],
+    ["followup:3", 7],
+  ];
+  const steps = plan.map(([purpose, wait], i) => {
+    const best = bestCopyFor(st?.copyDrafts || [], purpose);
+    return normSeqStep({ copyId: best?.id || "", subject: i === 0 ? best?.subject || "" : "", wait, thread: i ? "reply" : "new" }, i);
+  });
+  return normSequence({ name: name || `Sequence ${(liveSequences(st).length || 0) + 1}`, steps, createdAt: today() });
+}
+/* a step's email as written: the Copy email it uses — its live text, so
+   improving the email improves the sequence — or its own; the step's
+   subject wins over the email's */
+function seqStepText(st, step) {
+  const copy = step?.copyId ? (st?.copyDrafts || []).find((d) => d && d.id === step.copyId) || null : null;
+  return { subject: String(step?.subject || copy?.subject || "").trim(), body: String((copy ? copy.body : step?.body) || "").trim(), copy };
+}
+const seqVarsFor = (st, c, acc) => ({
+  company: String(acc?.company || "").trim(),
+  "first name": firstNameOf(c?.name || ""),
+  name: String(c?.name || "").trim(),
+  position: String(c?.position || "").trim(),
+  role: "",
+  hook: String(c?.hook || "").trim(),
+  industry: String(acc?.industry || "").trim(),
+  me: String(st?.settings?.aiSenderName || "").trim(),
+});
+/* placeholders left in the text — an email with one in it doesn't go */
+const unfilledTokensIn = (text) => Array.from(new Set(String(text || "").match(/\[[A-Za-z][A-Za-z ]{0,22}\]/g) || []));
+/* the code an email goes by in the brief and the report: one per person and step */
+const seqCode = (seqId, cid, k) => "FD-" + hashStr(`${seqId}|${cid}|${k}`).replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 5);
+/* why someone's sequence ended */
+const SEQ_END_WORDS = { done: "finished", replied: "replied", spoke: "spoke on a call", closed: "closed", nurture: "on nurture", won: "won", dne: "do not email", noemail: "no email address", stopped: "taken out", bounced: "bounced" };
+/* where they are in their sequence — the record, unless something since has
+   ended it: a reply, a call that connected, closed, nurture, won,
+   do-not-email or no address */
+function seqStateOf(c, acc) {
+  const s = c?.sequence;
+  if (!s || typeof s !== "object" || !s.id) return null;
+  const base = { ...s, step: Math.max(0, Math.round(+s.step || 0)), sent: Array.isArray(s.sent) ? s.sent.filter(Boolean) : [], edits: s.edits && typeof s.edits === "object" ? s.edits : {} };
+  if (s.status && s.status !== "active") return { ...base, live: false, end: s.status };
+  const since = String(s.atTs || s.at || "");
+  const end = tagsOf(c).map(normTag).includes(CLIENT_TAG)
+    ? "won"
+    : ["replied", "discovery call", "ongoing"].includes(c.status)
+    ? "replied"
+    : c.status === "closed" || acc?.status === "closed" || acc?.status === "bad fit"
+    ? "closed"
+    : c.status === "nurture"
+    ? "nurture"
+    : isDne(c, acc)
+    ? "dne"
+    : !emailAddrOk(c.email)
+    ? "noemail"
+    : (c.touchpoints || []).some((x) => x && isCallTouch(x) && callConnected(x) && String(x.at || x.date || "") > since)
+    ? "spoke"
+    : "";
+  return end ? { ...base, live: false, end } : { ...base, live: true, end: "" };
+}
+/* who of these can join: a contact with an address — not closed, on
+   nurture, won, already replied or do-not-email — and not in a sequence */
+function seqEnrolPlan(st, seqId, ids) {
+  const out = { add: [], already: [], other: [], noEmail: [], no: [] };
+  const seen = new Set();
+  (ids || []).forEach((id) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const r = locateRecord(st, id);
+    if (!r || r.kind !== "contact") return;
+    const { c, acc } = r;
+    const s = seqStateOf(c, acc);
+    if (s?.live) return void (s.id === seqId ? out.already : out.other).push(r);
+    if (c.archivedAt || c.tombstoned || acc?.archivedAt || ["closed", "nurture", "replied", "discovery call", "ongoing"].includes(c.status) || acc?.status === "closed" || acc?.status === "bad fit" || tagsOf(c).map(normTag).includes(CLIENT_TAG) || isDne(c, acc))
+      return void out.no.push(r);
+    if (!emailAddrOk(c.email)) return void out.noEmail.push(r);
+    out.add.push(r);
+  });
+  return out;
+}
+/* joining: the first email due on the start day; their other pending emails
+   go — the sequence writes their emails now. Calls, LinkedIn and texts stay. */
+function withSeqJoined(c, q, { t = today(), atTs = new Date().toISOString() } = {}) {
+  const dated = datedFollowUps(c);
+  const kept = dated.filter(({ f }) => f.done || laneOf(fuChannelOf(c, f)) !== "email");
+  const next = { ...c, sequence: { id: q.id, name: q.name, of: q.steps.length, status: "active", step: 0, next: t, at: t, atTs, sent: [], edits: {} } };
+  if (kept.length !== dated.length) next.followUps = regapFollowUps(c, kept);
+  return next;
+}
+/* a weekend day moves to the Monday — no sequence email lands on a Saturday */
+const seqWeekday = (d) => {
+  const wd = new Date(`${d}T12:00:00Z`).getUTCDay();
+  return wd === 6 ? addDays(d, 2) : wd === 0 ? addDays(d, 1) : d;
+};
+const withSeqEnded = (c, end, t = today()) => (c?.sequence ? { ...c, sequence: { ...c.sequence, status: end, endedAt: t } } : c);
+/* sent: on to the next step after its wait, or finished */
+function withSeqSent(c, q, k, { t = today(), subject = "", code = "" } = {}) {
+  const s = c?.sequence;
+  if (!s) return c;
+  const nk = k + 1;
+  const done = nk >= q.steps.length;
+  const sent = [...(Array.isArray(s.sent) ? s.sent : []), { step: k, sid: q.steps[k]?.sid || "", date: t, subject, code }];
+  return { ...c, sequence: { ...s, name: q.name, of: q.steps.length, step: nk, next: done ? "" : seqWeekday(addDays(t, q.steps[nk].wait)), sent, status: done ? "done" : "active", ...(done ? { endedAt: t } : {}), skip: null } };
+}
+/* one person's email for the step they're on, filled in — with what stops it
+   going (no subject, no email for the step, a placeholder left) */
+function seqItem(st, q, c, acc, s = seqStateOf(c, acc)) {
+  const k = s.step;
+  const step = q.steps[k];
+  const base = seqStepText(st, step);
+  const vars = seqVarsFor(st, c, acc);
+  const ed = (s.edits || {})[step.sid] || null;
+  const reply = k > 0 && step.thread === "reply";
+  const lastSent = (s.sent || []).filter((x) => x && x.subject).slice(-1)[0];
+  const thread = reply ? String(lastSent?.subject || fillTokens(seqStepText(st, q.steps[0]).subject, vars) || "").replace(/^(re:\s*)+/i, "").trim() : "";
+  const subject = reply ? "" : String(ed?.subject ?? fillTokens(base.subject, vars)).trim();
+  const body = String(ed?.body ?? fillTokens(base.body, vars)).trim();
+  const missing = Array.from(new Set([...unfilledTokensIn(subject), ...unfilledTokensIn(body)]));
+  const problems = [!body && "no email written for this step", !reply && !subject && "no subject line", missing.length && `fill in ${missing.join(", ")}`].filter(Boolean);
+  return { id: c.id, c, acc, q, k, step, name: c.name || "Unnamed", company: acc?.company || "", email: String(c.email || "").trim(), date: s.next || "", reply, thread, subject, body, copyId: base.copy?.id || "", missing, problems, code: seqCode(q.id, c.id, k), edited: !!ed, skip: s.skip || null, tplHook: /\[hook\]/i.test(`${base.subject}\n${base.body}`) };
+}
+/* everyone due their next sequence email on a day — oldest first */
+function seqDue(st, t = today(), only = "") {
+  const seqs = new Map(liveSequences(st).map((q) => [q.id, q]));
+  const out = [];
+  (st?.accounts || []).forEach((acc) => {
+    if (!acc || acc.archivedAt || acc.tombstoned) return;
+    (acc.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned) return;
+      const s = seqStateOf(c, acc);
+      if (!s?.live || (only && s.id !== only)) return;
+      const q = seqs.get(s.id);
+      if (!q || !q.steps[s.step] || !s.next || s.next > t) return;
+      out.push(seqItem(st, q, c, acc, s));
+    });
+  });
+  return out.sort((a, b) => String(a.date).localeCompare(String(b.date)) || a.k - b.k || String(a.name).localeCompare(String(b.name)));
+}
+/* the day's batch: each sequence's own limit, the ones that can't go set aside */
+function seqBatch(st, t = today()) {
+  const due = seqDue(st, t);
+  const per = {};
+  const ready = [];
+  const fix = [];
+  const later = [];
+  due.forEach((x) => {
+    if (x.problems.length) return void fix.push(x);
+    per[x.q.id] = (per[x.q.id] || 0) + 1;
+    (per[x.q.id] <= x.q.cap ? ready : later).push(x);
+  });
+  return { due, ready, fix, later };
+}
+/* everyone who's been in a sequence, with where they stand */
+function seqPeople(st, seqId) {
+  const out = [];
+  (st?.accounts || []).forEach((acc) => {
+    if (!acc || acc.archivedAt || acc.tombstoned) return;
+    (acc.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned || c?.sequence?.id !== seqId) return;
+      out.push({ c, acc, s: seqStateOf(c, acc) });
+    });
+  });
+  const rank = (p) => (p.s.live ? (p.s.next && p.s.next <= today() ? 0 : 1) : 2);
+  return out.sort((a, b) => rank(a) - rank(b) || String(a.s.next || "9").localeCompare(String(b.s.next || "9")) || String(a.c.name).localeCompare(String(b.c.name)));
+}
+/* a sequence at a glance */
+function seqStats(st, seqId, t = today()) {
+  const ppl = seqPeople(st, seqId);
+  const n = { people: ppl.length, active: 0, due: 0, sent: 0, replied: 0, done: 0, ended: 0 };
+  ppl.forEach(({ s }) => {
+    n.sent += s.sent.length;
+    if (s.live) {
+      n.active++;
+      if (s.next && s.next <= t) n.due++;
+    } else if (s.end === "replied") n.replied++;
+    else if (s.end === "done") n.done++;
+    else n.ended++;
+  });
+  return n;
+}
+
+/* ---- their morning ----
+   "9 AM where they are", as a time in your own zone — Gmail's Schedule send
+   takes your time. Weekdays only; never sooner than 15 minutes from now. */
+function tzWall(tz, d) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).formatToParts(d).map((x) => [x.type, x.value]));
+  return { y: +p.year, mo: +p.month, d: +p.day, h: +p.hour % 24, mi: +p.minute };
+}
+function zonedToUtc(tz, y, mo, d, h, mi) {
+  const want = Date.UTC(y, mo - 1, d, h, mi);
+  let guess = want;
+  for (let i = 0; i < 3; i++) {
+    const w = tzWall(tz, new Date(guess));
+    const diff = want - Date.UTC(w.y, w.mo - 1, w.d, w.h, w.mi);
+    if (!diff) break;
+    guess += diff;
+  }
+  return new Date(guess);
+}
+function nextMorningIn(tz, hour = SEQ_HOUR, now = new Date()) {
+  if (!validTz(tz)) return null;
+  const w = tzWall(tz, now);
+  for (let add = 0; add < 8; add++) {
+    const day = new Date(Date.UTC(w.y, w.mo - 1, w.d + add));
+    const wd = day.getUTCDay();
+    if (wd === 0 || wd === 6) continue;
+    const at = zonedToUtc(tz, day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hour, 0);
+    if (at.getTime() > now.getTime() + 15 * 60000) return at;
+  }
+  return null;
+}
+const myTz = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch (e) {
+    return "UTC";
+  }
+};
+const fmtAt = (d, tz) => new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }).format(d);
+/* when each email goes: now, or 9 AM their time where their zone is known */
+function seqWhen(x, when, now = new Date(), mine = myTz()) {
+  if (when !== "morning") return { now: true, label: "SEND NOW" };
+  const z = tzOf(x.c, x.acc);
+  const at = z ? nextMorningIn(z.tz, SEQ_HOUR, now) : null;
+  if (!at) return { now: true, label: "SEND NOW (their time zone isn't known)" };
+  return { now: false, at, label: `SCHEDULE for ${fmtAt(at, mine)} (my time) — ${SEQ_HOUR}:00 AM their time, ${z.tz.replace(/_/g, " ")}`, mine: fmtAt(at, mine) };
+}
+
+/* ---- the brief ----
+   Written for an agent: what it may and mustn't do, each email word for word,
+   and the exact report to answer with. Plain text, so it reads the same pasted
+   into Claude or ChatGPT, or read off this page. */
+const SEQ_REPORT_HEAD = "FD-REPORT";
+const SEQ_REPORT_END = "FD-END";
+function seqBrief(items, { t = today(), when = {}, now = new Date(), mine = myTz(), me = "" } = {}) {
+  const id = "FDB-" + hashStr(items.map((x) => x.code).join(",") + t).replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 4);
+  const lines = [];
+  lines.push(`FLIGHT DECK · EMAIL SEQUENCE BRIEF ${id} · ${t} · ${items.length} ${items.length === 1 ? "email" : "emails"}`);
+  lines.push("");
+  lines.push(`You're helping me${me ? ` (${me})` : ""} send emails from my own Gmail, open and signed in at mail.google.com. Send the emails below, in order, exactly as written.`);
+  lines.push("");
+  lines.push("RULES");
+  lines.push("1. Send ONLY these emails, only to these addresses, word for word. Don't add to, reword, translate or sign them — Gmail adds my signature if I have one.");
+  lines.push("2. NEW EMAIL: Compose, put the address in To, type the subject, paste the body.");
+  lines.push('3. REPLY IN THREAD: search Gmail for  in:sent to:ADDRESS  and open my newest thread with them (the subject is given). If they\'ve replied anywhere in it since my last email, DON\'T send — mark it REPLIED. Otherwise press Reply (not Reply all) and paste the body above the quoted text. If there\'s no earlier thread, don\'t send — mark it SKIPPED.');
+  lines.push("4. Before ANY email: if there's a reply from that person in my inbox since my last email to them, don't send — mark it REPLIED.");
+  lines.push("5. SEND NOW: press Send. SCHEDULE: open the arrow next to Send → Schedule send → Pick date & time, and enter exactly the date and time given (it's in my time zone).");
+  lines.push("6. If something's wrong — a bounce from that address, the address is refused, anything you're unsure of — don't send; mark it SKIPPED with a few words why. A bounce notice for that address: mark it BOUNCED.");
+  lines.push("7. Never email anyone who isn't on this list. Don't reply to other emails, and don't delete, archive, label or change anything else.");
+  lines.push("");
+  lines.push("WHEN YOU'RE DONE, answer with this report — one line per email, its code, then SENT, SCHEDULED, REPLIED, SKIPPED or BOUNCED (with a few words why for SKIPPED):");
+  lines.push(`${SEQ_REPORT_HEAD} ${id}`);
+  items.forEach((x) => lines.push(`${x.code} | <SENT / SCHEDULED / REPLIED / SKIPPED / BOUNCED>`));
+  lines.push(SEQ_REPORT_END);
+  lines.push("");
+  lines.push("THE EMAILS");
+  items.forEach((x, i) => {
+    const w = when[x.code] || seqWhen(x, "now", now, mine);
+    lines.push("");
+    lines.push(`[${i + 1} of ${items.length}] ${x.code} · ${x.reply ? `REPLY IN THREAD "${x.thread}"` : "NEW EMAIL"} · ${w.label}`);
+    lines.push(`To: ${x.name} <${x.email}>${x.company ? ` (${x.company})` : ""}`);
+    if (!x.reply) lines.push(`Subject: ${x.subject}`);
+    lines.push("--- body ---");
+    lines.push(x.body);
+    lines.push("--- end ---");
+  });
+  return { id, text: lines.join("\n") };
+}
+
+/* ---- the report back ----
+   One line per email, as the brief asks: a code, then what happened. Read
+   loosely — bullets, bold, a name in brackets, lowercase — since agents
+   decorate. Pasted with the brief above it, only what follows the last
+   FD-REPORT counts, and the brief's own template lines never do. */
+const SEQ_REPORT_WORDS = /\b(SENT|SCHEDULED|REPLIED|SKIPPED|SKIP|BOUNCED|BOUNCE)\b/gi;
+function parseSeqReport(text) {
+  let src = String(text || "");
+  const head = src.toUpperCase().lastIndexOf(SEQ_REPORT_HEAD);
+  if (head >= 0) src = src.slice(head);
+  const out = [];
+  const seen = new Set();
+  src.split(/\r?\n/).forEach((line) => {
+    const m = line.match(/\b(FD-[A-Z0-9]{4,6})\b/i);
+    if (!m || /SENT\s*\/\s*SCHEDULED/i.test(line)) return;
+    const code = m[1].toUpperCase();
+    if (seen.has(code)) return;
+    const rest = line.slice(m.index + m[0].length);
+    let hit = null;
+    for (const w of rest.matchAll(SEQ_REPORT_WORDS)) {
+      const before = rest.slice(Math.max(0, w.index - 6), w.index).toLowerCase();
+      /* "not sent", "unsent", "wasn't sent" aren't a send */
+      if (/^sent$/i.test(w[1]) && /(not\s*|n't\s*|un)$/.test(before)) continue;
+      hit = w;
+      break;
+    }
+    if (!hit || hit.index > 90) return;
+    seen.add(code);
+    const word = hit[1].toUpperCase();
+    const status = word === "SCHEDULED" ? "sent" : word === "SKIP" ? "skipped" : word === "BOUNCE" ? "bounced" : word.toLowerCase();
+    const note = rest
+      .slice(hit.index + hit[0].length)
+      .replace(/[*_`]+/g, "")
+      .replace(/^[\s|:\-–—.,)]+/, "")
+      .trim()
+      .slice(0, 200);
+    out.push({ code, status, scheduled: word === "SCHEDULED", note });
+  });
+  return out;
+}
+/* one contact changed, in place, its pipeline row kept in step */
+function seqPatchContact(st, id, fn, reconcile = null) {
+  const r = locateRecord(st, id);
+  if (!r || r.kind !== "contact") return st;
+  const old = r.acc.contacts || [];
+  let next = { ...st, accounts: (st.accounts || []).map((a) => (a.id !== r.acc.id ? a : { ...a, contacts: (a.contacts || []).map((c) => (c.id === id ? fn(c, a) : c)) })) };
+  if (reconcile) next = reconcile(next, r.acc.id, old);
+  return next;
+}
+/* the report applied: SENT logged on their record and on to the next step;
+   REPLIED marks them replied and ends it; SKIPPED stays due, with why;
+   BOUNCED ends it. A code already logged, or unknown, changes nothing. */
+function seqApplyReport(st, entries, { t = today(), at = new Date().toISOString() } = {}, reconcile = null) {
+  const live = new Map();
+  const done = new Map();
+  (st?.accounts || []).forEach((acc) =>
+    (acc?.contacts || []).forEach((c) => {
+      const s = seqStateOf(c, acc);
+      if (!s) return;
+      s.sent.forEach((x) => x?.code && done.set(x.code, c));
+      if (s.live) live.set(seqCode(s.id, c.id, s.step), c.id);
+    })
+  );
+  const seqs = new Map(liveSequences(st).map((q) => [q.id, q]));
+  let next = st;
+  const results = [];
+  (entries || []).forEach((e) => {
+    const cid = live.get(e.code);
+    if (!cid) {
+      const c = done.get(e.code);
+      return void results.push({ ...e, ok: false, name: c?.name || "", msg: c ? "already logged" : "not one of yours" });
+    }
+    const r = locateRecord(next, cid);
+    const s = r ? seqStateOf(r.c, r.acc) : null;
+    const q = s ? seqs.get(s.id) : null;
+    if (!r || !s?.live || !q || !q.steps[s.step]) return void results.push({ ...e, ok: false, name: r?.c?.name || "", msg: "not due any more" });
+    const x = seqItem(next, q, r.c, r.acc, s);
+    if (e.status === "sent") {
+      const subject = x.reply ? `Re: ${x.thread}` : x.subject;
+      next = seqPatchContact(
+        next,
+        cid,
+        (c) =>
+          withSeqSent(
+            emailSentPure(c, "contact", { subject, t, at, defaults: [], touch: { note: `Emailed: ${clip(subject || "(no subject)", 120)} · ${q.name}, email ${x.k + 1} of ${q.steps.length}${e.scheduled ? " (scheduled)" : ""}`, copyId: x.copyId || undefined, seq: `${q.id}:${x.k}` } }),
+            q,
+            x.k,
+            { t, subject, code: x.code }
+          ),
+        reconcile
+      );
+      results.push({ ...e, ok: true, name: x.name, msg: `${e.scheduled ? "scheduled" : "sent"} — email ${x.k + 1} of ${q.steps.length}` });
+    } else if (e.status === "replied") {
+      next = seqPatchContact(
+        next,
+        cid,
+        (c) => {
+          const was = c.status || "";
+          const moved = !was || was === "outreach";
+          const c2 = moved ? { ...c, status: "replied", history: withLog(c, [logEntry("status", `Status: ${was || "—"} → replied (seen by the AI in Chrome)`)]).history } : c;
+          return withSeqEnded(c2, "replied", t);
+        },
+        reconcile
+      );
+      results.push({ ...e, ok: true, name: x.name, msg: "replied — sequence ended, marked replied" });
+    } else if (e.status === "bounced") {
+      next = seqPatchContact(next, cid, (c) => withSeqEnded({ ...c, history: withLog(c, [logEntry("note", `Email bounced: ${c.email || ""} (seen by the AI in Chrome)`)]).history }, "bounced", t), reconcile);
+      results.push({ ...e, ok: true, name: x.name, msg: "bounced — sequence ended" });
+    } else {
+      next = seqPatchContact(next, cid, (c) => ({ ...c, sequence: { ...c.sequence, skip: { date: t, why: e.note || "skipped" } } }), reconcile);
+      results.push({ ...e, ok: true, name: x.name, msg: `skipped${e.note ? ` — ${e.note}` : ""} · still due` });
+    }
+  });
+  return { st: next, results };
+}
+/* sent by hand from the Email run: the step they were due, logged the same way */
+function seqSentByHand(st, c, acc, { t = today() } = {}) {
+  const s = seqStateOf(c, acc);
+  if (!s?.live || !s.next || s.next > t) return c;
+  const q = liveSequences(st).find((x) => x.id === s.id);
+  if (!q || !q.steps[s.step]) return c;
+  const x = seqItem(st, q, c, acc, s);
+  return withSeqSent(c, q, s.step, { t, subject: x.reply ? `Re: ${x.thread}` : x.subject, code: x.code });
+}
+/* a person's email for a step, changed by hand — kept for them only */
+const withSeqEdit = (c, sid, patch) => (c?.sequence ? { ...c, sequence: { ...c.sequence, edits: { ...(c.sequence.edits || {}), [sid]: { ...((c.sequence.edits || {})[sid] || {}), ...patch } } } } : c);
+/* ---- personal lines ----
+   [Hook] in a sequence email is one line written for that person. Flight
+   Deck's AI writes it from what's on their record — notes, calls, role,
+   company — into their hook (the same one a first email uses), for you to
+   read before anything goes. */
+const SEQ_HOOK_SYSTEM = "You write one-sentence personal opening lines for sales emails, from a salesperson's own CRM notes. Never invent facts, news, metrics or compliments that aren't in the notes.";
+function seqHookPrompt(st, people) {
+  return `FROM: ${st.settings?.aiSenderName || "the user"} — ${st.settings?.aiPitch || "a designer offering design and creative services"}
+
+For each person, write the [Hook]: ONE sentence that opens a cold email to them, specific to them.
+- Use what's in their details: their role, company, industry, notes, calls. If there's nothing specific, tie it to their role or industry plainly — no made-up facts, no "I saw your recent post", no flattery.
+- 12–28 words. No greeting (the email already says "Hi …"), no sign-off, no quotation marks, no placeholders.
+
+${people
+  .map((x) => {
+    const acc = x.acc || {};
+    const c = x.c || {};
+    const notes = [c.notes, acc.notes].filter(Boolean).join(" · ");
+    const calls = (c.touchpoints || [])
+      .filter((t) => t && t.note)
+      .slice(-3)
+      .map((t) => `${t.date} ${t.channel}: ${t.note}`)
+      .join(" | ");
+    return `### ${c.id} | ${c.name || "?"} | ${c.position || "-"} at ${acc.company || "?"} | industry: ${acc.industry || "-"}${acc.website ? ` | site: ${acc.website}` : ""}${notes ? `\nnotes: ${clip(notes, 500)}` : ""}${calls ? `\nrecent: ${clip(calls, 400)}` : ""}`;
+  })
+  .join("\n\n")}
+
+Reply with ONE JSON object: {"hooks":[{"id":"<the ### id>","hook":"<the sentence>"}]}`;
+}
+function parseSeqHooks(raw, ids) {
+  const want = new Set(ids);
+  let j = null;
+  try {
+    const m = String(raw || "").match(/\{[\s\S]*\}/);
+    j = m ? JSON.parse(m[0]) : null;
+  } catch (e) {
+    j = null;
+  }
+  const out = {};
+  (Array.isArray(j?.hooks) ? j.hooks : []).forEach((h) => {
+    const id = String(h?.id || "").trim();
+    const hook = String(h?.hook || "")
+      .replace(/^["“”']+|["“”']+$/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (want.has(id) && hook && !/\[[A-Za-z ]+\]/.test(hook)) out[id] = clip(hook, 240);
+  });
+  return out;
+}
 /* which Copy library email to model a draft on: "best" picks per purpose —
    follow-up 2 → a "follow-up 2" email — and nothing for an email they asked
    for, which is written from the call */
@@ -5373,20 +5897,23 @@ function flowSig(c, acc, t = today()) {
   const s = flowSituation(c, acc, t);
   const ch = flowChannels(c, acc);
   const calls = flowTouches(c).filter((x) => laneOf(x.channel) === "call");
-  return flowHash([s.key, s.kw?.key || "", s.kw?.days ?? "", calls[calls.length - 1]?.id || "", c?.status || "", +ch.call, +ch.email, +ch.linkedin, +ch.text, c?.meetingAt || ""].join("|"));
+  return flowHash([s.key, s.kw?.key || "", s.kw?.days ?? "", calls[calls.length - 1]?.id || "", c?.status || "", +ch.call, +ch.email, +ch.linkedin, +ch.text, c?.meetingAt || "", seqStateOf(c, acc)?.live ? "q" : ""].join("|"));
 }
 /* the steps a smart flow wants from here, dated — before anything's written */
 function flowPlanFor(c, acc, t = today()) {
   const sit = flowSituation(c, acc, t);
   const tpl = FLOW_TEMPLATES[sit.key] || FLOW_TEMPLATES.start;
   const ch = flowChannels(c, acc);
+  /* in a sequence, it writes their emails — the flow plans the rest */
+  const inSeq = !!seqStateOf(c, acc)?.live;
+  const can = (lane) => ch[lane] && !(inSeq && lane === "email");
   let raw = tpl.steps;
   /* an explicit day in the note moves the first step to it */
   if (sit.kw?.days != null && raw.length) raw = raw.map((s, i) => (i === 0 ? [s[0], sit.kw.days, s[2]] : [s[0], s[1] - raw[0][1] + sit.kw.days, s[2]]));
-  let steps = raw.filter(([lane]) => ch[lane]);
+  let steps = raw.filter(([lane]) => can(lane));
   let fell = false;
   if (!steps.length && raw.length) {
-    const lane = ["call", "email", "linkedin", "text"].find((l) => ch[l]);
+    const lane = ["call", "email", "linkedin", "text"].find((l) => can(l));
     if (lane) {
       steps = FLOW_FALLBACK[lane];
       fell = true;
@@ -5559,6 +6086,14 @@ function flowNodes(c, acc, t = today(), { maxDone = 4 } = {}) {
       const lane = laneOf(fuChannelOf(c, f));
       nodes.push({ kind: "step", tone: date && date <= t ? "due" : "next", lane, icon: FLOW_CH[lane]?.icon || "•", label: flowStepLabel(f), date: date || "", index: i, smart: isFlowStep(f), manual: f.fromFlow === "manual", nurture: !!f.fromNurture });
     });
+  /* their sequence's next email, in date order among the steps */
+  const sq = over ? null : seqStateOf(c, acc);
+  if (sq?.live && sq.next) {
+    const node = { kind: "seq", tone: sq.next <= t ? "due" : "next", lane: "email", icon: FLOW_CH.email.icon, label: `${sq.name || "Sequence"} · email ${sq.step + 1}/${sq.of || "?"}`, date: sq.next, seqId: sq.id };
+    const at = nodes.findIndex((n) => n.kind === "step" && n.date && n.date > sq.next);
+    if (at >= 0) nodes.splice(at, 0, node);
+    else nodes.push(node);
+  }
   /* a call cadence: its next step */
   const cad = over ? null : cadenceNext(c);
   if (cad) nodes.push({ kind: "cadence", tone: cad.due <= t ? "due" : "next", lane: cad.ch === "email" ? "email" : cad.ch === "linkedin" ? "linkedin" : "call", icon: FLOW_CH[cad.ch === "email" ? "email" : cad.ch === "linkedin" ? "linkedin" : "call"].icon, label: cad.label || "Cadence step", date: cad.due || "" });
@@ -5568,7 +6103,7 @@ function flowNodes(c, acc, t = today(), { maxDone = 4 } = {}) {
   if (!c.status && !cad && !nodes.some((n) => n.kind === "step")) plan.steps.forEach((p) => nodes.push({ kind: "plan", tone: "plan", lane: p.lane, icon: FLOW_CH[p.lane].icon, label: p.label, date: p.date }));
   if (plan.suggest === "nurture") nodes.push({ kind: "suggest", tone: "next", icon: "🌱", label: "Nurture?", act: "nurture" });
   if (plan.suggest === "close") nodes.push({ kind: "suggest", tone: "next", icon: "✗", label: "Close?", act: "close" });
-  if (!nodes.some((n) => n.kind === "step" || n.kind === "cadence" || n.kind === "plan" || n.kind === "suggest") && !discPending && !["won", "closed"].includes(s)) {
+  if (!nodes.some((n) => n.kind === "step" || n.kind === "seq" || n.kind === "cadence" || n.kind === "plan" || n.kind === "suggest") && !discPending && !["won", "closed"].includes(s)) {
     nodes.push({ kind: "gap", tone: "due", icon: "!", label: Object.values(plan.channels).some(Boolean) ? "No next step" : "No way to reach them" });
   }
   /* the deal, as far as it's got — nothing assumed */
@@ -5612,7 +6147,8 @@ function flowLeads(st, t = today()) {
     (acc.contacts || []).forEach((c) => {
       if (!c || c.archivedAt || c.tombstoned) return;
       const touched = flowTouches(c).length > 0;
-      if (!c.status && !touched && !cadenceActive(c)) return;
+      /* someone in a sequence is being worked, first email or not */
+      if (!c.status && !touched && !cadenceActive(c) && !c.sequence?.id) return;
       const sg = flowStage(c, acc, t);
       /* won or closed, the flow's over: what's left on the schedule isn't due */
       const over = sg.won || sg.closed;
@@ -5623,7 +6159,11 @@ function flowLeads(st, t = today()) {
          if it isn't already a call on the schedule */
       const md = sg.booked && !sg.held && !over && c.status !== "nurture" ? sg.meetingAt : "";
       if (md && md <= t && !pend.some(({ f, date }) => date === md && laneOf(fuChannelOf(c, f)) === "call")) due.push({ date: md });
-      const next = [...pend.map((x) => x.date), ...(md ? [md] : [])].sort()[0] || (cad ? cad.due : "");
+      /* their sequence's next email */
+      const sq = over ? null : seqStateOf(c, acc);
+      const sqd = sq?.live ? sq.next || "" : "";
+      if (sqd && sqd <= t) due.push({ date: sqd });
+      const next = [...pend.map((x) => x.date), ...(md ? [md] : []), ...(sqd ? [sqd] : [])].sort()[0] || (cad ? cad.due : "");
       const group = sg.won ? "won" : sg.closed ? "closed" : c.status === "nurture" ? "nurture" : "active";
       const fl = (st.flows || {})[c.id];
       out.push({ id: c.id, c, acc, name: c.name || "Unnamed", company: acc.company || "", group, due: due.length + (cad && cad.due <= t ? 1 : 0), firstDue: due.map((x) => x.date).sort()[0] || (cad && cad.due <= t ? cad.due : ""), next, smart: !!fl && !fl.off, off: !!fl?.off });
@@ -5767,6 +6307,7 @@ function mergeStates(localS, remoteS, base = null) {
     cycleCount: Math.max(localS.cycleCount || 0, remoteS.cycleCount || 0),
     runway: m.runway,
     copyDrafts: alive(m.copyDrafts),
+    sequences: alive(m.sequences),
     accountLists: alive(m.accountLists),
     callRuns: alive(m.callRuns)
       .slice()
@@ -8740,6 +9281,19 @@ export default function FlightDeck() {
      expanded. Defaults collapsed so the tab opens as a doable list. */
   const [showQueuedDue, setShowQueuedDue] = useState(false);
   const [copyFilter, setCopyFilter] = useState("all");
+  /* Copy: emails or sequences, and the emails' search and order */
+  const [copyTab, setCopyTab] = useState("emails");
+  const [copySearch, setCopySearch] = useState("");
+  const [copySort, setCopySort] = useState("best");
+  const [seqOpen, setSeqOpen] = useState(null);
+  const [hookBusy, setHookBusy] = useState(false);
+  /* the Copy editor's AI: which edit is running, and what to go back to */
+  const [copyAi, setCopyAi] = useState({ busy: "", undo: null });
+  const [variantBusy, setVariantBusy] = useState("");
+  const copyModalKey = modal?.kind === "copyDraft" ? `${modal.entry?.id || "new"}` : "";
+  useEffect(() => {
+    setCopyAi((x) => (x.busy || x.undo ? { busy: "", undo: null } : x));
+  }, [copyModalKey]);
   const [callSearch, setCallSearch] = useState("");
   /* the email run's drafting: who's being written, what failed, Draft all's progress */
   const [emailWork, setEmailWork] = useState({ busy: {}, errors: {}, all: null });
@@ -11214,6 +11768,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
       /* the key is deliberately kept OUT of the synced state object */
       if (typeof data.aiKey === "string") writeAiKey(data.aiKey.trim());
       if (typeof data.loKey === "string") writeLoKey(data.loKey.trim());
+      if (typeof data.tregKey === "string") writeTregKey(data.tregKey.trim());
       mutate(
         (s) => ({
           ...s,
@@ -11233,6 +11788,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
             aiSenderName: data.aiSenderName || "",
             aiWebSearch: data.aiWebSearch !== false,
             aiMaxTokens: clampTokens(data.aiMaxTokens),
+            ...(data.tregPhoneCap !== undefined ? { treg: { phoneCap: tregCapOf(data.tregPhoneCap, "phone"), emailCap: tregCapOf(data.tregEmailCap, "email"), searchCap: tregCapOf(data.tregSearchCap, "search") } } : {}),
             defaultTouchChannel: data.defaultTouchChannel || DEFAULT_TOUCH_CHANNEL,
             draftSections: normDraftSections(data.draftSections),
             autoArchiveStale: data.autoArchiveStale !== false,
@@ -15192,6 +15748,117 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
     mutate((st) => ({ ...st, copyDrafts: (st.copyDrafts || []).map((x) => (x.id === id ? { ...x, timesUsed: (x.timesUsed || 0) + 1, lastUsedAt: today() } : x)) }));
 
   const [copyBusy, setCopyBusy] = useState("");
+  /* ---- AI edits in the Copy editor: shorten, a new angle, an A/B variant ---- */
+  const aiCopyEdit = async (mode, f) => {
+    const raw = await callAI({ provider: state.settings?.aiProvider, model: state.settings?.aiModel, baseUrl: state.settings?.aiBaseUrl, key: readAiKey(), maxTokens: state.settings?.aiMaxTokens, system: COPY_EDIT_SYSTEM, user: copyEditPrompt(mode, f, state) });
+    const out = splitSubjectBody(raw);
+    if (!out.body) throw new Error("Nothing came back — try again");
+    return out;
+  };
+  const copyEditWith = async (mode, f, set) => {
+    if (copyAi.busy) return;
+    setCopyAi((x) => ({ ...x, busy: mode }));
+    try {
+      const out = await aiCopyEdit(mode, f);
+      if (mode === "variant") {
+        saveCopyDraft({ title: `${f.title || copyPurposeLabel(f.purpose)} (B)`, subject: out.subject || f.subject || "", body: out.body, purpose: f.purpose, source: "ai", variantOf: f.id });
+        flash("⎘ B version saved beside it — send both, and their replies show which works");
+        setCopyAi({ busy: "", undo: null });
+      } else {
+        setCopyAi({ busy: "", undo: { subject: f.subject || "", body: f.body || "" } });
+        set("subject")(out.subject || f.subject || "");
+        set("body")(out.body);
+      }
+    } catch (e) {
+      flash(e?.message || "Couldn't do that");
+      setCopyAi((x) => ({ ...x, busy: "" }));
+    }
+  };
+  /* A/B from a card: a B version of a saved email, saved beside it */
+  const copyVariant = async (d) => {
+    if (variantBusy) return;
+    setVariantBusy(d.id);
+    try {
+      const out = await aiCopyEdit("variant", d);
+      saveCopyDraft({ title: `${d.title || copyPurposeLabel(d.purpose)} (B)`, subject: out.subject || d.subject || "", body: out.body, purpose: d.purpose, source: "ai", variantOf: d.id });
+      flash("⎘ B version saved beside it — send both, and their replies show which works");
+    } catch (e) {
+      flash(e?.message || "Couldn't write a variant");
+    }
+    setVariantBusy("");
+  };
+
+  /* ---- sequences ---- */
+  const createSequence = () => {
+    const q = newSequenceFrom(state);
+    mutate((st) => ({ ...st, sequences: [q, ...(st.sequences || [])] }), "⧉ Sequence added — check its emails, then add people");
+    setSeqOpen(q.id);
+  };
+  const saveSequence = (q) => mutate((st) => ({ ...st, sequences: (st.sequences || []).map((x) => (x && x.id === q.id ? normSequence({ ...x, ...q }) : x)) }));
+  const deleteSequence = (id) =>
+    mutate((st) => {
+      let next = { ...st, sequences: (st.sequences || []).filter((x) => x && x.id !== id), deletedIds: tombstones(st, [id]) };
+      seqPeople(st, id)
+        .filter((p) => p.s.live)
+        .forEach((p) => {
+          next = seqPatchContact(next, p.c.id, (c) => withSeqEnded(c, "stopped"));
+        });
+      return next;
+    }, "Sequence deleted — the people in it are out");
+  /* a big batch starts a day's worth at a time, on weekdays */
+  const enrolSequence = (seqId, ids) => {
+    const q = liveSequences(state).find((x) => x.id === seqId);
+    if (!q) return;
+    const plan = seqEnrolPlan(state, seqId, ids);
+    if (!plan.add.length) return flash("Nobody there can join — no address, closed, replied, do-not-email or in a sequence already");
+    const days = weekdaysFrom(today(), Math.ceil(plan.add.length / q.cap));
+    const atTs = new Date().toISOString();
+    mutate(
+      (st) => plan.add.reduce((next, r, i) => seqPatchContact(next, r.c.id, (c) => withSeqJoined(c, q, { t: days[Math.floor(i / q.cap)] || days[days.length - 1], atTs }), reconcileAccountApplications), st),
+      `⧉ ${plan.add.length} added to ${q.name}${days.length > 1 ? ` — ${q.cap} a day start, from ${days[0] === today() ? "today" : days[0]}` : days[0] === today() ? " — their first email is due today" : ` — their first email is due ${days[0]}`}`
+    );
+  };
+  const stopSequence = (cid) => mutate((st) => seqPatchContact(st, cid, (c) => withSeqEnded(c, "stopped"), reconcileAccountApplications), "Taken out of the sequence");
+  const editSeqEmail = (cid, sid, patch) =>
+    mutate((st) => seqPatchContact(st, cid, (c) => (patch ? withSeqEdit(c, sid, patch) : c?.sequence ? { ...c, sequence: { ...c.sequence, edits: { ...(c.sequence.edits || {}), [sid]: null } } } : c)), patch ? "✓ Saved — this email goes as you wrote it, for them only" : "↩ Back to the sequence's email");
+  const setSeqHook = (cid, hook) => mutate((st) => seqPatchContact(st, cid, (c) => ({ ...c, hook: String(hook || "").trim() })), "✓ Personal line saved");
+  const writeSeqHooks = async (items) => {
+    if (!items.length || hookBusy) return;
+    setHookBusy(true);
+    let n = 0;
+    try {
+      for (let k = 0; k < items.length; k += 8) {
+        const part = items.slice(k, k + 8);
+        const raw = await withRetry(() => callAI({ provider: state.settings?.aiProvider, model: state.settings?.aiModel, baseUrl: state.settings?.aiBaseUrl, key: readAiKey(), maxTokens: state.settings?.aiMaxTokens, system: SEQ_HOOK_SYSTEM, user: seqHookPrompt(state, part) }), { tries: 2 });
+        const hooks = parseSeqHooks(raw, part.map((x) => x.id));
+        const ids = Object.keys(hooks);
+        if (ids.length) mutate((st) => ids.reduce((next, id) => seqPatchContact(next, id, (c) => ({ ...c, hook: hooks[id] })), st));
+        n += ids.length;
+      }
+      flash(n ? `✍ ${n} personal ${n === 1 ? "line" : "lines"} written — open each email to read it before it goes` : "No lines came back — try again");
+    } catch (e) {
+      flash(e?.message || "Couldn't write them");
+    }
+    setHookBusy(false);
+  };
+  const logSeqReport = (text) => {
+    const entries = parseSeqReport(text);
+    if (!entries.length) {
+      flash(`No report lines in that — paste what the AI answered, from ${SEQ_REPORT_HEAD} down`);
+      return null;
+    }
+    const out = seqApplyReport(state, entries, {}, reconcileAccountApplications);
+    const sent = out.results.filter((r) => r.ok && r.status === "sent").length;
+    const replied = out.results.filter((r) => r.ok && r.status === "replied").length;
+    mutate((st) => seqApplyReport(st, entries, {}, reconcileAccountApplications).st, `⧉ Report logged — ${sent} sent${replied ? `, ${replied} replied` : ""}`);
+    return out.results;
+  };
+  const copyText = (text, msg) => copyToClipboard(text).then((ok) => flash(ok === false ? "Couldn't reach the clipboard — use “Show it on this page”" : msg));
+  const openSequence = (id) => {
+    setMode(MODES.indexOf("COPY"));
+    setCopyTab("sequences");
+    setSeqOpen(id || null);
+  };
   /* fills a library draft with THIS lead's details and puts it on the
      clipboard. Falls back to a clear message rather than copying an empty
      string, which would look like it worked. */
@@ -15264,7 +15931,8 @@ About the sender: ${state.settings?.aiPitch || "A graphic designer looking for i
 ${purpose.startsWith("followup") ? "This is a follow-up to an earlier unanswered message. Do not repeat the original pitch — change the angle and keep it shorter than a first contact." : ""}
 ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fresh, low-pressure restart rather than another chase." : ""}`,
       });
-      saveCopyDraft({ title: `${p?.label} draft`, body: text, purpose, source: "ai" });
+      const sb = splitSubjectBody(text);
+      saveCopyDraft({ title: `${p?.label} draft`, subject: sb.subject, body: sb.body || text, purpose, source: "ai" });
     } catch (e) {
       flash(e?.message || "Couldn't write that");
     }
@@ -15950,9 +16618,23 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
   const emailAsk = (o) => callAI({ provider: state.settings?.aiProvider, model: state.settings?.aiModel, baseUrl: state.settings?.aiBaseUrl, key: readAiKey(), ...o });
   /* drafts aren't changes to undo — they're kept, and synced, as they're written */
   const saveEmailDraft = (id, d) =>
-    setState((st) => ({ ...st, emailDrafts: { ...(st.emailDrafts || {}), [id]: { subject: d.subject || "", body: d.body || "", basedOn: d.basedOn || "", purpose: d.purpose || "", at: new Date().toISOString() } } }));
-  const draftEmails = async (rows, all = false) => {
-    if (!rows.length) return;
+    setState((st) => ({ ...st, emailDrafts: { ...(st.emailDrafts || {}), [id]: { subject: d.subject || "", body: d.body || "", basedOn: d.basedOn || "", purpose: d.purpose || "", ...(d.copyId ? { copyId: d.copyId } : {}), at: new Date().toISOString() } } }));
+  const draftEmails = async (rows0, all = false) => {
+    /* a sequence email is already written: its step, filled in for them */
+    const seqRows = rows0.filter((r) => r.top?.key === "sequence");
+    seqRows.forEach((r) => {
+      const loc = locateRecord(state, r.id);
+      const sq = loc?.kind === "contact" ? seqStateOf(loc.c, loc.acc) : null;
+      const q = sq ? liveSequences(state).find((x) => x.id === sq.id) : null;
+      if (!q || !q.steps[sq.step]) return;
+      const x = seqItem(state, q, loc.c, loc.acc, sq);
+      saveEmailDraft(r.id, { subject: x.reply ? `Re: ${x.thread}` : x.subject, body: x.body, basedOn: `${q.name} · email ${x.k + 1} of ${q.steps.length}${x.missing.length ? ` · fill in ${x.missing.join(", ")}` : ""}`, purpose: "sequence", copyId: x.copyId });
+    });
+    const rows = rows0.filter((r) => r.top?.key !== "sequence");
+    if (!rows.length) {
+      if (all && seqRows.length) flash("✍ Drafts ready — open each to check it before it goes");
+      return;
+    }
     const ids = rows.map((r) => r.id);
     emailStop.current = false;
     setEmailWork((w) => ({
@@ -16015,9 +16697,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
         emailStop.current = true;
       }}
       onSaveDraft={saveEmailDraft}
-      onSent={(id, subject) => {
+      onSent={(id, subject, copyId) => {
         const r = emailRun.rows.find((x) => x.id === id);
-        mutate((st) => emailSentState(st, id, { subject }, reconcileAccountApplications), `✉ ${r?.name || "Email"} — logged as sent`);
+        mutate((st) => emailSentState(st, id, { subject, copyId }, reconcileAccountApplications), `✉ ${r?.name || "Email"} — logged as sent`);
       }}
       onSkip={(id) => mutate((st) => ({ ...st, emailSkips: { ...(st.emailSkips || {}), [id]: today() } }), "Skipped for today — back tomorrow if still due")}
       onUnskip={(id) => mutate((st) => ({ ...st, emailSkips: { ...(st.emailSkips || {}), [id]: "" } }), "✉ Back in today's email run")}
@@ -16052,6 +16734,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       onHeld={(l) => mutate((st) => patchContactState(st, l.id, (c, a) => withDiscoveryHeld(c, a), reconcileAccountApplications), "✓ Discovery call held — now in talks")}
       onMoveMeeting={(l, date) => mutate((st) => patchContactState(st, l.id, (c, a) => withDiscoveryMoved(c, a, date), reconcileAccountApplications), `📅 Discovery call moved to ${date === today() ? "today" : date}`)}
       onProposal={(l) => markDeal(l.acc.id, l.id, PROPOSAL_TAG)}
+      onOpenSequence={openSequence}
     />
   );
 
@@ -17093,29 +17776,100 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     );
   };
 
+  const copyRes = useMemo(() => copyResults(state), [state.accounts]);
   const renderCopy = () => {
-    const drafts = (state.copyDrafts || []).slice().sort(rankCopy);
+    const all = state.copyDrafts || [];
+    const seqs = liveSequences(state);
+    const tabs = (
+      <div data-copy-tabs style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+        {[
+          ["emails", `✉ Emails (${all.length})`],
+          ["sequences", `⧉ Sequences (${seqs.length})`],
+        ].map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            data-copy-tab={k}
+            aria-pressed={copyTab === k}
+            onClick={() => setCopyTab(k)}
+            style={{ fontFamily: sans, fontSize: 13, fontWeight: 800, padding: "8px 14px", borderRadius: 10, cursor: "pointer", border: `1px solid ${copyTab === k ? C.amber : C.panelEdge}`, background: copyTab === k ? "rgba(245,185,66,0.12)" : "transparent", color: copyTab === k ? C.amber : C.muted }}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    );
+    if (copyTab === "sequences")
+      return (
+        <>
+          {tabs}
+          <SequencesPanel
+            st={state}
+            isDesktop={isDesktop}
+            openId={seqOpen}
+            onOpenSeq={setSeqOpen}
+            onCreate={createSequence}
+            onSave={saveSequence}
+            onDelete={deleteSequence}
+            onEnrol={enrolSequence}
+            onStop={stopSequence}
+            onEditEmail={editSeqEmail}
+            onSetHook={setSeqHook}
+            onWriteHooks={writeSeqHooks}
+            hookBusy={hookBusy}
+            when={state.settings?.seqWhen === "morning" ? "morning" : "now"}
+            onWhen={(v) => mutate((st) => ({ ...st, settings: { ...(st.settings || {}), seqWhen: v } }))}
+            onReport={logSeqReport}
+            onOpenCard={(c, acc) => setContactCard({ contact: c, company: acc?.company || "", accountId: acc?.id })}
+            onEditCopy={(d) => setModal({ kind: "copyDraft", entry: d })}
+            onCopy={copyText}
+          />
+        </>
+      );
+    const q = copySearch.trim().toLowerCase();
+    const sent = (d) => copyRes[d.id]?.sent || 0;
+    const rate = (d) => (sent(d) ? (copyRes[d.id].replied || 0) / sent(d) : -1);
+    const sorters = {
+      best: rankCopy,
+      replies: (a, b) => rate(b) - rate(a) || sent(b) - sent(a) || rankCopy(a, b),
+      used: (a, b) => (b.timesUsed || 0) + sent(b) - ((a.timesUsed || 0) + sent(a)) || rankCopy(a, b),
+      newest: (a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")) || rankCopy(a, b),
+    };
+    const drafts = all.filter((d) => !q || `${d.title || ""}\n${d.subject || ""}\n${d.body || ""}`.toLowerCase().includes(q)).sort(sorters[copySort] || rankCopy);
     const byPurpose = COPY_PURPOSES.map((p) => ({ ...p, items: drafts.filter((d) => d.purpose === p.key) }));
-    const shown = copyFilter === "all" ? byPurpose : byPurpose.filter((g) => g.key === copyFilter);
+    const shown = (copyFilter === "all" ? byPurpose : byPurpose.filter((g) => g.key === copyFilter)).filter((g) => !q || g.items.length);
     return (
       <>
-        <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 12 }}>
-          Reusable email copy, graded by how it performs. Follow-up rows in the CRM pull from here, so grading a draft actually changes what you send next.
-          Placeholders like <span style={{ fontFamily: mono, color: C.blue }}>[Company]</span> are filled in when you use one.
+        {tabs}
+        <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 10 }}>
+          Reusable emails, graded by how they do. Follow-ups and sequences pull from here, and an email sent from Flight Deck counts its replies. Placeholders like <span style={{ fontFamily: mono, color: C.blue }}>[Company]</span> fill in when one&apos;s used.
         </div>
-
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
-          {[["all", `All (${drafts.length})`], ...COPY_PURPOSES.map((p) => [p.key, `${p.label} (${drafts.filter((d) => d.purpose === p.key).length})`])].map(([k, label]) => (
+        <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
+          <input data-copy-q value={copySearch} onChange={(e) => setCopySearch(e.target.value)} placeholder="Search the emails" style={{ ...inputStyle, flex: "1 1 200px", width: "auto", fontSize: isDesktop ? 13 : 16, padding: "7px 10px" }} />
+          <select data-copy-sort value={copySort} onChange={(e) => setCopySort(e.target.value)} style={{ ...selectStyle, width: "auto", flex: "0 1 160px", fontSize: isDesktop ? 13 : 16, padding: "7px 10px" }}>
+            {COPY_SORTS.map(([k, label]) => (
+              <option key={k} value={k}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: isDesktop ? "wrap" : "nowrap", overflowX: isDesktop ? "visible" : "auto", marginBottom: 12, paddingBottom: isDesktop ? 0 : 2 }}>
+          {[["all", `All (${all.length})`], ...COPY_PURPOSES.map((p) => [p.key, `${p.label} (${all.filter((d) => d.purpose === p.key).length})`])].map(([k, label]) => (
             <button
               key={k}
+              type="button"
+              data-copy-filter={k}
               onClick={() => setCopyFilter(k)}
               style={{
                 fontFamily: sans,
                 fontSize: 11,
                 fontWeight: 700,
-                padding: "6px 10px",
+                padding: "5px 10px",
                 borderRadius: 20,
                 cursor: "pointer",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
                 border: `1px solid ${copyFilter === k ? C.amber : C.panelEdge}`,
                 background: copyFilter === k ? "rgba(245,185,66,0.12)" : "transparent",
                 color: copyFilter === k ? C.amber : C.muted,
@@ -17125,11 +17879,12 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             </button>
           ))}
         </div>
+        {q && !drafts.length && <div style={{ fontSize: 12, color: C.muted, padding: "6px 2px 14px" }}>No email matches “{copySearch}”.</div>}
 
         {shown.map((g) => (
-          <div key={g.key} style={{ marginBottom: 18 }}>
+          <div key={g.key} data-copy-group={g.key} style={{ marginBottom: 16 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
-              <div>
+              <div style={{ minWidth: 0 }}>
                 <Label>{g.label}</Label>
                 <div style={{ fontSize: 11, color: C.muted, marginTop: -2 }}>{g.hint}</div>
               </div>
@@ -17144,18 +17899,23 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             </div>
 
             {g.items.length === 0 ? (
-              <div style={{ fontSize: 12, color: C.muted, padding: "10px 2px", lineHeight: 1.5 }}>Nothing saved yet.</div>
+              <div style={{ fontSize: 12, color: C.muted, padding: "8px 2px", lineHeight: 1.5 }}>Nothing saved yet.</div>
             ) : (
-              g.items.map((d) => (
-                <CopyDraftCard
-                  key={d.id}
-                  draft={d}
-                  onGrade={gradeCopyDraft}
-                  onEdit={() => setModal({ kind: "copyDraft", entry: d })}
-                  onDelete={() => deleteCopyDraft(d.id)}
-                  onUsed={() => markCopyUsed(d.id)}
-                />
-              ))
+              <div style={{ display: "grid", gridTemplateColumns: isDesktop ? "repeat(2, minmax(0, 1fr))" : "minmax(0, 1fr)", gap: 6 }}>
+                {g.items.map((d) => (
+                  <CopyDraftCard
+                    key={d.id}
+                    draft={d}
+                    res={copyRes[d.id]}
+                    onGrade={gradeCopyDraft}
+                    onEdit={() => setModal({ kind: "copyDraft", entry: d })}
+                    onDelete={() => deleteCopyDraft(d.id)}
+                    onUsed={() => markCopyUsed(d.id)}
+                    onVariant={() => copyVariant(d)}
+                    variantBusy={variantBusy === d.id}
+                  />
+                ))}
+              </div>
             )}
           </div>
         ))}
@@ -17575,7 +18335,7 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       {modal && modal.kind !== "parseJobPost" && (
         <Modal
           key={modal.kind + "-" + (modal.entry?.id || "new")}
-          modal={{ ...modal, accountLists: state.accountLists || [], followUpDefaults: state.settings?.followUpDefaults, followUpDailyCap: state.settings?.followUpDailyCap, autoArchiveStale: state.settings?.autoArchiveStale, autoArchiveDays: state.settings?.autoArchiveDays, aiProvider: state.settings?.aiProvider, aiModel: state.settings?.aiModel, aiBaseUrl: state.settings?.aiBaseUrl, aiPitch: state.settings?.aiPitch, aiSenderName: state.settings?.aiSenderName, aiWebSearch: state.settings?.aiWebSearch, aiMaxTokens: state.settings?.aiMaxTokens, defaultTouchChannel: state.settings?.defaultTouchChannel, draftSections: state.settings?.draftSections, contentBufferTarget: state.contentGoal?.bufferTarget, contentIdeaFloor: state.contentGoal?.ideaFloor, goalMode: state.settings?.goalMode, poolWeeklyWrite: state.settings?.poolWeeklyWrite, cycleWeeks: state.settings?.cycleWeeks, discoveryWeeks: state.settings?.discoveryWeeks, cycleStart: state.settings?.cycleStart, syncKey: syncKeyRef.current, archivedCsvCount: state.archivedCsvRows.length }}
+          modal={{ ...modal, accountLists: state.accountLists || [], followUpDefaults: state.settings?.followUpDefaults, followUpDailyCap: state.settings?.followUpDailyCap, autoArchiveStale: state.settings?.autoArchiveStale, autoArchiveDays: state.settings?.autoArchiveDays, aiProvider: state.settings?.aiProvider, aiModel: state.settings?.aiModel, aiBaseUrl: state.settings?.aiBaseUrl, aiPitch: state.settings?.aiPitch, aiSenderName: state.settings?.aiSenderName, aiWebSearch: state.settings?.aiWebSearch, aiMaxTokens: state.settings?.aiMaxTokens, treg: state.settings?.treg, defaultTouchChannel: state.settings?.defaultTouchChannel, draftSections: state.settings?.draftSections, contentBufferTarget: state.contentGoal?.bufferTarget, contentIdeaFloor: state.contentGoal?.ideaFloor, goalMode: state.settings?.goalMode, poolWeeklyWrite: state.settings?.poolWeeklyWrite, cycleWeeks: state.settings?.cycleWeeks, discoveryWeeks: state.settings?.discoveryWeeks, cycleStart: state.settings?.cycleStart, syncKey: syncKeyRef.current, archivedCsvCount: state.archivedCsvRows.length }}
           onClose={() => setModal(null)}
           onSave={saveModal}
           totals={totals}
@@ -17601,6 +18361,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           emailStatusOf={(id) => emailRunStatusOf(state, emailRun, id)}
           onEmailToggle={toggleEmailRun}
           onImportBackup={importBackupFile}
+          copyAi={copyAi}
+          onCopyAi={copyEditWith}
+          onCopyAiDone={() => setCopyAi({ busy: "", undo: null })}
           onDeleteSnapshot={(d) => deleteSnapshot(d)}
           syncKey={syncKeyRef.current}
           onRestoreVersion={restoreServerVersion}
@@ -17723,6 +18486,11 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           onRunToggle={toggleContactRun}
           emailStatus={emailRunStatusOf(state, emailRun, contactCard.contact?.id)}
           onEmailToggle={toggleEmailRun}
+          onOpenSequence={(id) => {
+            setContactCard(null);
+            openSequence(id);
+          }}
+          onSeqStop={stopSequence}
           onClose={() => setContactCard(null)}
           onOpenAccount={(id) => {
             const acc = (state.accounts || []).find((a) => a.id === id);
@@ -18024,7 +18792,7 @@ function VersionHistory({ syncKey, onRestore }) {
   );
 }
 
-function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCsvRows, onOpenApplication, onCopyDraft, isDesktop, snapshots, onRestoreSnapshot, onExportSnapshot, onDeleteSnapshot, onExportCurrent, onImportBackup, onCallLogged, syncKey, onRestoreVersion, callSession, onRunToggle, emailStatusOf, onEmailToggle }) {
+function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCsvRows, onOpenApplication, onCopyDraft, isDesktop, snapshots, onRestoreSnapshot, onExportSnapshot, onDeleteSnapshot, onExportCurrent, onImportBackup, onCallLogged, syncKey, onRestoreVersion, callSession, onRunToggle, emailStatusOf, onEmailToggle, copyAi = { busy: "", undo: null }, onCopyAi = () => {}, onCopyAiDone = () => {} }) {
   const { kind, entry } = modal;
   const [f, setF] = useState(() => {
     if (kind === "application") {
@@ -18099,6 +18867,10 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
         aiSenderName: modal.aiSenderName || "",
         aiKey: readAiKey(),
         loKey: readLoKey(),
+        tregKey: readTregKey(),
+        tregPhoneCap: String(tregCapOf(modal.treg?.phoneCap, "phone")),
+        tregEmailCap: String(tregCapOf(modal.treg?.emailCap, "email")),
+        tregSearchCap: String(tregCapOf(modal.treg?.searchCap, "search")),
         aiWebSearch: modal.aiWebSearch !== false,
         aiMaxTokens: String(modal.aiMaxTokens ?? AI_MAX_TOKENS_DEFAULT),
         defaultTouchChannel: modal.defaultTouchChannel || DEFAULT_TOUCH_CHANNEL,
@@ -18187,6 +18959,8 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
       return {
         id: entry?.id || uid(),
         title: entry?.title || "",
+        subject: entry?.subject || "",
+        ...(entry?.variantOf ? { variantOf: entry.variantOf } : {}),
         body: entry?.body || "",
         purpose: entry?.purpose || modal.prefill?.purpose || "outreach",
         grade: entry?.grade || 0,
@@ -19678,6 +20452,7 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
               <input value={f.aiSenderName} onChange={(e) => set("aiSenderName")(e.target.value)} placeholder="Justine Javines" style={{ ...inputStyle, marginBottom: 16 }} />
 
               <LeadOceanKeyField value={f.loKey} onChange={set("loKey")} />
+              <TregKeyField value={f.tregKey} onChange={set("tregKey")} caps={{ phone: f.tregPhoneCap, email: f.tregEmailCap, search: f.tregSearchCap }} onCap={(k) => set(`treg${k}Cap`)} />
             </div>
 
             <Label>Default follow-up channel</Label>
@@ -21090,13 +21865,50 @@ function Modal({ modal, onClose, onSave, totals, apps, onDownloadCsv, onDeleteCs
                 </option>
               ))}
             </select>
-            <Label>The copy</Label>
+            <Label>Subject line</Label>
+            <input data-copy-subject value={f.subject || ""} onChange={(e) => set("subject")(e.target.value)} placeholder="e.g. A quick idea for [Company]" style={{ ...inputStyle, marginBottom: 12, fontSize: 16 }} />
+            <Label>The email</Label>
             <textarea
+              data-copy-body
               value={f.body}
               onChange={(e) => set("body")(e.target.value)}
-              placeholder={"Subject: …\n\nHi [First name], …"}
+              placeholder={"Hi [First name], …"}
               style={{ ...inputStyle, minHeight: 220, resize: "vertical", fontSize: 13, lineHeight: 1.6 }}
             />
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
+              <span style={{ fontSize: 11, color: C.muted }}>AI:</span>
+              {[
+                ["shorten", "✂ Shorten"],
+                ["angle", "↻ New angle"],
+                ["variant", "⎘ A/B variant"],
+              ].map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  data-copy-ai={k}
+                  disabled={!!copyAi.busy || !(f.body || "").trim()}
+                  onClick={() => onCopyAi(k, f, set)}
+                  title={k === "variant" ? "A B version, saved beside this one, to test against it" : k === "shorten" ? "About half the words, the same ask" : "A new reason to reply, a different opening"}
+                  style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "5px 10px", borderRadius: 8, cursor: copyAi.busy ? "default" : "pointer", border: `1px solid ${C.blue}`, background: "transparent", color: C.blue, opacity: copyAi.busy && copyAi.busy !== k ? 0.5 : 1 }}
+                >
+                  {copyAi.busy === k ? "…" : label}
+                </button>
+              ))}
+              {copyAi.undo && !copyAi.busy && (
+                <button
+                  type="button"
+                  data-copy-ai-undo
+                  onClick={() => {
+                    set("subject")(copyAi.undo.subject);
+                    set("body")(copyAi.undo.body);
+                    onCopyAiDone();
+                  }}
+                  style={{ fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "5px 10px", borderRadius: 8, cursor: "pointer", border: `1px solid ${C.panelEdge}`, background: "transparent", color: C.muted }}
+                >
+                  ↩ Undo the AI&apos;s change
+                </button>
+              )}
+            </div>
             <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.55, marginTop: 6 }}>
               Write it as a template, not a one-off. These are swapped in when you use it:{" "}
               {DRAFT_TOKENS.map((t) => (
@@ -26636,6 +27448,21 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
       if (liveContacts(acc).some((c) => (c.name || "").trim().toLowerCase() === String(a.name).trim().toLowerCase())) return bad(`${a.name} is already at ${acc.company}`);
       return { ok: true, text: `Add ${String(a.name).trim()}${a.position ? ` (${a.position})` : ""} to ${acc.company}${a.phone ? ` · ${a.phone}` : ""}${a.email ? ` · ${a.email}` : ""}` };
     }
+    case "save_phones": {
+      const ph = (Array.isArray(a.phones) ? a.phones : []).filter((x) => x && locateRecord(st, x.id)?.kind === "contact" && dialableDigits(x.phone) >= 7);
+      const looked = (Array.isArray(a.looked) ? a.looked : []).map((x) => (x && typeof x === "object" ? x.id : x)).filter((id) => locateRecord(st, id)?.kind === "contact");
+      if (!ph.length && !looked.length) return bad("Numbers: nobody to save them on");
+      const mob = ph.filter((x) => (x.kind || "mobile") === "mobile").length;
+      const names = ph.slice(0, 4).map((x) => locateRecord(st, x.id).c.name || "Unnamed");
+      return { ok: true, text: ph.length ? `Save ${ph.length} ${ph.length === 1 ? "number" : "numbers"} from ${a.source === "Treg" ? "Treg" : "LeadOcean"}${mob === ph.length ? " (mobile)" : mob ? ` (${mob} mobile)` : ""}: ${names.join(", ")}${ph.length > 4 ? ` +${ph.length - 4} more` : ""}` : `Mark ${looked.length} looked up — no number to save` };
+    }
+    case "save_emails": {
+      const em = (Array.isArray(a.emails) ? a.emails : []).filter((x) => x && locateRecord(st, x.id)?.kind === "contact" && loEmailOf(x.email));
+      const looked = (Array.isArray(a.looked) ? a.looked : []).map((x) => (x && typeof x === "object" ? x.id : x)).filter((id) => locateRecord(st, id)?.kind === "contact");
+      if (!em.length && !looked.length) return bad("Emails: nobody to save them on");
+      const names = em.slice(0, 4).map((x) => locateRecord(st, x.id).c.name || "Unnamed");
+      return { ok: true, text: em.length ? `Save ${em.length} ${em.length === 1 ? "email" : "emails"} from Treg: ${names.join(", ")}${em.length > 4 ? ` +${em.length - 4} more` : ""}` : `Mark ${looked.length} looked up — no email to save` };
+    }
     case "update_contact": {
       const r = locateRecord(st, a.id);
       if (r?.kind !== "contact") return bad(`Update: no contact with id ${a.id}`);
@@ -26672,20 +27499,21 @@ function describeAgentAction(st, a, plannedLists = new Set()) {
     }
     case "import_leads": {
       const leads = loImportable(a.leads);
-      if (!leads.length) return bad("Add from LeadOcean: no people to add");
+      const from = a.via === "treg" ? "Treg" : "LeadOcean";
+      if (!leads.length) return bad(`Add from ${from}: no people to add`);
       const idx = crmPeopleIndexCached(st);
       const fresh = leads.filter((l) => {
         const m = crmMatch(idx, l);
         return !m.person && !loBlocked(m.company);
       });
-      if (!fresh.length) return bad(`Add from LeadOcean: ${leads.length === 1 ? `${leads[0].name} is` : `all ${leads.length} are`} already in Flight Deck`);
+      if (!fresh.length) return bad(`Add from ${from}: ${leads.length === 1 ? `${leads[0].name} is` : `all ${leads.length} are`} already in Flight Deck`);
       const atKnown = fresh.filter((l) => crmMatch(idx, l).company).length;
       const ref = String(a.list || "").trim();
       const l0 = ref ? listRef(ref) : null;
       const names = fresh.map((l) => `${l.name} (${l.company})`);
       return {
         ok: true,
-        text: `Add ${fresh.length} ${fresh.length === 1 ? "person" : "people"} from LeadOcean${ref ? ` to ${l0 ? listName(l0) : `a new list “${ref}”`}` : ""}: ${names.slice(0, 6).join(", ")}${names.length > 6 ? ` +${names.length - 6} more` : ""}${atKnown ? ` — ${atKnown} at ${atKnown === 1 ? "a company" : "companies"} already in Flight Deck` : ""}${leads.length > fresh.length ? ` · ${leads.length - fresh.length} already in Flight Deck, skipped` : ""} — ${loFilingWords(fresh.map((l) => loFiling(st, l, a, crmMatch(idx, l).company)))}`,
+        text: `Add ${fresh.length} ${fresh.length === 1 ? "person" : "people"} from ${from}${ref ? ` to ${l0 ? listName(l0) : `a new list “${ref}”`}` : ""}: ${names.slice(0, 6).join(", ")}${names.length > 6 ? ` +${names.length - 6} more` : ""}${atKnown ? ` — ${atKnown} at ${atKnown === 1 ? "a company" : "companies"} already in Flight Deck` : ""}${leads.length > fresh.length ? ` · ${leads.length - fresh.length} already in Flight Deck, skipped` : ""} — ${loFilingWords(fresh.map((l) => loFiling(st, l, a, crmMatch(idx, l).company)))}`,
       };
     }
     case "add_to_email_run":
@@ -26923,6 +27751,53 @@ function runAgentActions(st0, reviewed) {
         const c = { id: uid(), name: String(a.name).trim(), position: String(a.position || "").trim(), email: String(a.email || "").trim(), phone: String(a.phone || "").trim(), linkedin: String(a.linkedin || "").trim(), notes: String(a.notes || "").trim(), status: "", outreachKind: "", contacted: "", followUps: [], touchpoints: [], linkedApplicationId: null };
         st = { ...st, accounts: (st.accounts || []).map((x) => (x.id === acc.id ? { ...x, contacts: [...(x.contacts || []), c] } : x)) };
         touchedAccounts.add(acc.id);
+        break;
+      }
+      case "save_phones": {
+        /* the number, where it came from and when — and everyone looked up
+           marked, found or not, so asking again doesn't spend on them */
+        const t = today();
+        const src = a.source === "Treg" ? "Treg" : "LeadOcean";
+        const ph = new Map((Array.isArray(a.phones) ? a.phones : []).filter((x) => x && dialableDigits(x.phone) >= 7).map((x) => [String(x.id), x]));
+        /* looked: ids, or {id, found} — what LeadOcean had for them ("none",
+           "notfound", "dnc", or a number you didn't keep: "declined") */
+        const what = new Map((Array.isArray(a.looked) ? a.looked : []).map((x) => (x && typeof x === "object" ? [String(x.id), String(x.found || "none")] : [String(x), "none"])));
+        new Set([...what.keys(), ...ph.keys()]).forEach((cid) => {
+          const rr = locateRecord(st, cid);
+          if (rr?.kind !== "contact") return;
+          const x = ph.get(cid);
+          patchRecord(rr, (c) => {
+            const tried = lookupTried(c.phoneLookup, src, t);
+            if (!x) return { ...c, phoneLookup: { at: t, source: src, found: what.get(cid) || "none", tried } };
+            const kind = x.kind === "office" ? "office" : x.kind === "phone" ? "phone" : "mobile";
+            const num = String(x.phone).trim();
+            const old = String(c.phone || "").trim();
+            const word = kind === "mobile" ? "Mobile" : "Number";
+            const via = src === "Treg" && x.via ? ` (via ${clip(x.via, 40)})` : "";
+            const note = old && !samePhone(old, num) ? `${word} from ${src}${via}: ${num} (was ${old}${x.gap === "bad" ? ", which didn't work" : x.gap === "office" ? ", an office line" : ""})` : `${word} from ${src}${via}: ${num}`;
+            return { ...c, phone: num, phoneLookup: { at: t, source: src, found: kind, phone: num, type: kind === "phone" ? "" : kind, tried, ...(old && samePhone(old, num) ? { unchanged: true } : {}) }, history: withLog(c, [logEntry("note", note)]).history };
+          });
+        });
+        break;
+      }
+      case "save_emails": {
+        /* the email, where it came from, how sure — never over one added since */
+        const t = today();
+        const em = new Map((Array.isArray(a.emails) ? a.emails : []).filter((x) => x && loEmailOf(x.email)).map((x) => [String(x.id), x]));
+        const what = new Map((Array.isArray(a.looked) ? a.looked : []).map((x) => (x && typeof x === "object" ? [String(x.id), String(x.found || "none")] : [String(x), "none"])));
+        new Set([...what.keys(), ...em.keys()]).forEach((cid) => {
+          const rr = locateRecord(st, cid);
+          if (rr?.kind !== "contact") return;
+          const x = em.get(cid);
+          patchRecord(rr, (c) => {
+            const tried = lookupTried(c.emailLookup, "Treg", t);
+            if (!x || loEmailOf(c.email)) return { ...c, emailLookup: { at: t, source: "Treg", found: x ? "had" : what.get(cid) || "none", tried } };
+            const mail = loEmailOf(x.email);
+            const sure = x.verified === true ? "verified" : Number.isFinite(+x.confidence) && x.confidence !== null && x.confidence !== undefined ? `${Math.round(+x.confidence * 100)}% sure` : "not verified";
+            const note = `Email from Treg${x.via ? ` (via ${clip(x.via, 40)})` : ""}: ${mail} — ${sure}`;
+            return { ...c, email: mail, emailLookup: { at: t, source: "Treg", found: "email", email: mail, verified: x.verified === true, ...(Number.isFinite(+x.confidence) && x.confidence !== null && x.confidence !== undefined ? { confidence: Math.max(0, Math.min(1, +x.confidence)) } : {}), tried }, history: withLog(c, [logEntry("note", note)]).history };
+          });
+        });
         break;
       }
       case "update_contact": {
@@ -28651,7 +29526,7 @@ function loFiling(st, l, a = {}, acc = null) {
   const industry = asked || fromList || (generic ? v.famLabel[searchFam] || v.famLabel[leadFam] : v.famLabel[leadFam]) || l.industry || "";
   const place = loPlaceTags(l).find((t) => v.has(t));
   const seen = new Set();
-  const tags = ["leadocean", ...(Array.isArray(a.tags) ? a.tags : []), ...v.labelTags(industry), ...(place ? [v.spelt(place)] : [])]
+  const tags = [l.via === "treg" || a.via === "treg" ? "treg" : "leadocean", ...(Array.isArray(a.tags) ? a.tags : []), ...v.labelTags(industry), ...(place ? [v.spelt(place)] : [])]
     .map((t) => String(t || "").trim())
     .filter((t) => t && !seen.has(tagKey(t)) && seen.add(tagKey(t)));
   return { industry, tags, timezone: loTzFor(l) };
@@ -28766,15 +29641,17 @@ function loAccountFrom(l, id, f = null) {
   const bits = [l.employees ? `${l.employees.toLocaleString()} staff` : "", l.companyLinkedin || "", f?.industry && l.industry && f.industry !== l.industry ? `LeadOcean calls it ${l.industry}` : ""].filter(Boolean);
   const tz = f ? f.timezone : loTzFor(l);
   /* the headcount shows in the account's own Headcount field too */
-  return { id, company: l.company, website: l.domain || "", industry: f?.industry || l.industry || "", headcount: l.employees ? String(l.employees) : "", status: "", notes: bits.length ? `${today()}: From LeadOcean — ${bits.join(" · ")}` : "", contacts: [], listIds: [], ...(tz ? { timezone: tz } : {}), ...(l.employees ? { employees: l.employees } : {}) };
+  const src = l.via === "treg" ? "Treg" : "LeadOcean";
+  return { id, company: l.company, website: l.domain || "", industry: f?.industry || l.industry || "", headcount: l.employees ? String(l.employees) : "", status: "", notes: bits.length ? `${today()}: From ${src} — ${bits.join(" · ")}` : src === "Treg" ? `${today()}: From Treg` : "", contacts: [], listIds: [], ...(tz ? { timezone: tz } : {}), ...(l.employees ? { employees: l.employees } : {}) };
 }
 function loContactFrom(l, id, f = null) {
   const tz = loTzFor(l);
   const bits = [
     l.email ? `email ${l.emailStatus === "verified" ? `verified${l.emailVerifiedAt ? ` by LeadOcean ${l.emailVerifiedAt}` : ""}` : l.emailStatus || "not verified"}` : "",
     l.mobile ? "mobile number" : l.phone ? `${l.phoneType || "phone"} number` : "",
-    [l.city, l.state, l.country].filter(Boolean).join(", "),
+    l.via === "treg" ? String(l.location || "") : [l.city, l.state, l.country].filter(Boolean).join(", "),
   ].filter(Boolean);
+  const treg = l.via === "treg";
   return {
     id,
     name: l.name,
@@ -28782,16 +29659,16 @@ function loContactFrom(l, id, f = null) {
     email: l.email || "",
     phone: l.mobile || l.phone || "",
     linkedin: loHttp(l.linkedin),
-    notes: `${today()}: From LeadOcean — ${bits.join(" · ") || "no contact details revealed"}`,
+    notes: `${today()}: From ${treg ? "Treg" : "LeadOcean"} — ${bits.join(" · ") || (treg ? "no contact details yet" : "no contact details revealed")}`,
     status: "",
     outreachKind: "",
     contacted: "",
     followUps: [],
     touchpoints: [],
     linkedApplicationId: null,
-    tags: f?.tags?.length ? f.tags : ["leadocean"],
+    tags: f?.tags?.length ? f.tags : [treg ? "treg" : "leadocean"],
     ...(tz ? { timezone: tz } : {}),
-    leadOcean: { personId: l.personId || "", emailStatus: l.emailStatus || "", emailVerifiedAt: l.emailVerifiedAt || "", phoneType: l.mobile ? "mobile" : l.phoneType || "", addedAt: today(), ...(f ? { filed: true } : {}) },
+    ...(treg ? {} : { leadOcean: { personId: l.personId || "", emailStatus: l.emailStatus || "", emailVerifiedAt: l.emailVerifiedAt || "", phoneType: l.mobile ? "mobile" : l.phoneType || "", addedAt: today(), ...(f ? { filed: true } : {}) } }),
   };
 }
 const loImportable = (leads) => (Array.isArray(leads) ? leads : []).filter((l) => l && String(l.name || "").trim() && String(l.company || "").trim());
@@ -28839,6 +29716,488 @@ function importLeads(st0, a) {
 /* the people from a results card, as a spreadsheet */
 const LO_CSV_COLUMNS = ["Name", "Title", "Company", "Website", "Email", "Email status", "Email verified", "Mobile", "Other phone", "LinkedIn", "City", "State", "Country", "Industry", "Employees"];
 const loCsvRow = (l) => ({ Name: l.name, Title: l.title, Company: l.company, Website: l.domain, Email: l.email, "Email status": l.emailStatus, "Email verified": l.emailVerifiedAt, Mobile: l.mobile, "Other phone": l.phone, LinkedIn: l.linkedin, City: l.city, State: l.state, Country: l.country, Industry: l.industry, Employees: l.employees || "" });
+/* ============================================================
+   MOBILES FOR PEOPLE WITH NO NUMBER
+   Asked for in the assistant ("find mobiles for my contacts with no
+   number"): people already in the CRM are looked up by their LinkedIn
+   profile, or their email — one LeadOcean record each — and the mobile
+   LeadOcean holds comes back on a card. Nothing changes until you press
+   Save there; a mobile flagged do-not-call is never offered. Saving marks
+   everyone looked up, so asking again leaves out the ones with nothing to
+   find for 30 days. Like a search, it runs only while LeadOcean is on — the
+   card offers to switch it on.
+   ============================================================ */
+const LO_PHONES_MAX = 100;
+const LO_PHONES_RECHECK = 30;
+const LO_PHONE_GAP = { none: "no number", bad: "a number that doesn't work", office: "only an office line" };
+const loGapKey = (v) => {
+  const s = String(v ?? "").trim().toLowerCase();
+  return /^(none|no|nonumber|no number|no phone|missing|blank)$/.test(s) ? "none" : /^(bad|wrong|broken|not in service|disconnected|bad data|baddata|invalid)/.test(s) ? "bad" : /^(office|landline|switchboard|main|work|no mobile)/.test(s) ? "office" : "";
+};
+/* who to look up: contacts with no number — and, when asked, a number that
+   doesn't work or only an office line — not closed or do-not-call, each with
+   a LinkedIn profile or an email to find them by */
+/* when a source last looked someone up — records from before kept only the latest lookup */
+const lookupDate = (lk, source) => String(lk?.tried?.[source] || (lk?.source === source ? lk.at : "") || "");
+const lookupTried = (lk, source, t) => ({ ...(lk?.tried && typeof lk.tried === "object" ? lk.tried : lk?.source && lk?.at ? { [lk.source]: lk.at } : {}), [source]: t });
+/* a name and the company's website, for a lookup with no profile link or email */
+const tregNameDomain = (c, acc) => {
+  const name = String(c?.name || "").trim();
+  const dom = rootDomain(hostOf(acc?.website || ""));
+  return dom && dom.includes(".") && name.split(/\s+/).length >= 2 ? { domain: dom, full_name: name } : null;
+};
+function loPhoneTargets(st, { ids = [], criteria = null, gaps = ["none"], force = false, t = today(), source = "LeadOcean", byName = false } = {}) {
+  const want = new Set((Array.isArray(gaps) ? gaps : [gaps]).map(loGapKey).filter(Boolean));
+  if (!want.size) want.add("none");
+  const pick = (Array.isArray(ids) ? ids : [ids]).map((x) => String(x || "").trim()).filter(Boolean);
+  const narrowed = criteria && typeof criteria === "object" && Object.keys(criteria).length > 0;
+  const pool = pick.length ? new Set(pick) : narrowed ? new Set(findPeople(st, criteria).filter((x) => x.kind === "contact").map((x) => x.id)) : null;
+  const out = { look: [], noKey: [], recent: [], dnc: 0 };
+  (st?.accounts || []).forEach((acc) => {
+    if (!acc || acc.archivedAt || acc.tombstoned || acc.status === "closed" || acc.status === "bad fit") return;
+    (acc.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned || c.status === "closed") return;
+      if (pool && !pool.has(c.id)) return;
+      const gap = !hasPhone(c) ? "none" : cantReachOf(c)?.kind === "bad" ? "bad" : phoneKindOf(c, acc) === "office" ? "office" : "";
+      if (!gap || !want.has(gap)) return;
+      if (isDnc(c, acc)) return void out.dnc++;
+      const linkedin = loProfileUrl(c.linkedin);
+      const email = linkedin ? "" : loEmailOf(c.email);
+      const row = { id: c.id, name: c.name || "Unnamed", company: acc.company || "", gap, linkedin, email, old: gap === "none" ? "" : String(c.phone || "").trim() };
+      if (!linkedin && !email && !(byName && tregNameDomain(c, acc))) return void out.noKey.push(row);
+      const seen = lookupDate(c.phoneLookup, source);
+      if (!force && seen && seen > addDays(t, -LO_PHONES_RECHECK)) return void out.recent.push(row);
+      out.look.push(row);
+    });
+  });
+  return out;
+}
+function loPhonesJob(st, spec = {}) {
+  const raw = Array.isArray(spec.include) ? spec.include : spec.include ? [spec.include] : [];
+  const gaps = Array.from(new Set(raw.map(loGapKey).filter(Boolean)));
+  const g = gaps.length ? gaps : ["none"];
+  const plan = loPhoneTargets(st, { ids: spec.ids, criteria: spec.criteria, gaps: g, force: spec.force === true || spec.force === "true" });
+  const count = Math.max(1, Math.min(LO_PHONES_MAX, Math.round(+spec.count) || LO_PHONES_MAX));
+  return {
+    id: uid(),
+    kind: "phones",
+    label: clip(String(spec.label || "").trim(), 80),
+    gaps: g,
+    people: plan.look.slice(0, count),
+    waiting: plan.look.slice(count),
+    noKey: plan.noKey.map((x) => x.name),
+    recent: plan.recent.length,
+    dnc: plan.dnc,
+    looked: [],
+    results: [],
+    savedIds: [],
+    records: 0,
+    status: "new",
+  };
+}
+/* the first names agree — a profile link on the wrong person mustn't hand
+   them someone else's mobile */
+const loSameFirst = (a, b) => {
+  const f = (x) => loFold(String(x || "").trim().split(/\s+/)[0] || "");
+  return !f(a) || !f(b) || f(a) === f(b);
+};
+async function loRunPhones(job, { call = loCall, signal, tell = () => {} } = {}) {
+  const aborted = () => !!signal?.aborted;
+  job.status = "running";
+  job.error = "";
+  tell();
+  try {
+    const todo = job.people.filter((x) => !job.looked.includes(x.id));
+    let failed = null;
+    for (let i = 0; i < todo.length && !aborted(); i += LO_PARALLEL) {
+      const got = await Promise.all(
+        todo.slice(i, i + LO_PARALLEL).map((x) =>
+          call("/v1/people/enrich", { ...(x.linkedin ? { linkedin_url: x.linkedin } : { email: x.email }), reveal_email: true }, { signal }).then(
+            (r) => ({ x, person: loPersonOf(r) }),
+            (e) => ({ x, e })
+          )
+        )
+      );
+      let fatal = null;
+      for (const { x, person, e } of got) {
+        if (e) {
+          if (isAbort(e) || [401, 402, 403, 429].includes(e.status)) fatal = fatal || e;
+          else if (e.status === 404) {
+            job.looked.push(x.id);
+            job.results.push({ id: x.id, found: "notfound" });
+          } else failed = e; /* left to look up again */
+          continue;
+        }
+        job.looked.push(x.id);
+        job.records += 1;
+        const l = loLead(person || {});
+        /* the number they already have — the one that didn't work, or the
+           office line — isn't a find */
+        const fresh = (n) => (n && !(x.old && samePhone(n, x.old)) ? n : "");
+        const mobile = fresh(l.mobile);
+        const phone = fresh(l.phone);
+        job.results.push({ id: x.id, found: mobile ? "mobile" : phone ? "office" : l.mobileDnc ? "dnc" : l.mobile || l.phone ? "known" : "none", mobile, phone, phoneType: phone ? l.phoneType || "" : "", name: l.name || "", same: loSameFirst(l.name, x.name) });
+      }
+      tell();
+      if (fatal) throw fatal;
+    }
+    if (failed && !aborted()) throw failed;
+    job.status = aborted() ? "stopped" : "done";
+  } catch (e) {
+    if (isAbort(e) || aborted()) job.status = "stopped";
+    else {
+      job.status = "error";
+      job.error = e.message || "The LeadOcean lookup failed.";
+      job.errorCode = e.code || (e.status ? String(e.status) : "");
+    }
+  }
+  job.finishedAt = Date.now();
+  tell();
+  return job;
+}
+const loGapWords = (gaps) => (gaps || ["none"]).map((k) => LO_PHONE_GAP[k] || k).join(" or ");
+/* the card's one line — and what the assistant reads back of it */
+function loPhonesText(job) {
+  const n = (k) => (job.results || []).filter((r) => r.found === k).length;
+  const who = (k) => `${k} ${k === 1 ? "person" : "people"}`;
+  const total = (job.people || []).length;
+  if (job.status === "empty") return `📱 Nobody to look up — no one with ${loGapWords(job.gaps)} who can be found by a LinkedIn profile or an email${job.recent ? ` (${job.recent} looked up in the last ${LO_PHONES_RECHECK} days, left out)` : ""}`;
+  if (job.status === "off") return `📱 ${who(total)} with ${loGapWords(job.gaps)} to look up for a mobile — one LeadOcean record each. LeadOcean is off: switch it on below to look them up.`;
+  if (job.status === "new" || job.status === "running") return `📱 Looking up mobiles in LeadOcean — ${(job.looked || []).length} of ${total}…`;
+  if (job.status === "error") return `📱 ${job.error || "The LeadOcean lookup failed."}${(job.looked || []).length ? ` (${job.looked.length} looked up before it stopped)` : ""}`;
+  const m = n("mobile");
+  return `📱 ${m} ${m === 1 ? "mobile" : "mobiles"} found for ${who((job.looked || []).length)} looked up${n("office") ? ` · ${n("office")} with only an office line` : ""}${n("dnc") ? ` · ${n("dnc")} flagged do-not-call` : ""}${n("known") ? ` · ${n("known")} with only the number you have` : ""}${n("none") + n("notfound") ? ` · ${n("none") + n("notfound")} with none in LeadOcean` : ""}${job.status === "stopped" ? " — stopped" : ""}`;
+}
+
+/* ============================================================
+   TREG — more lookups, paid per hit, each one approved first
+   Treg (treg.to) passes a lookup to whichever of its many data providers can
+   answer it, cheapest first: a mobile, a work email, or people by title and
+   company. Used here for the mobiles LeadOcean didn't have, work emails for
+   contacts with none, and new people to add.
+   MONEY: Treg spends a prepaid balance in dollars, so nothing is looked up
+   until you approve, on the request's card, the most it can cost — a cap per
+   person (Settings → AI drafting → Treg) times the people in it. Every call
+   carries that cap to Treg, which refuses anything over it, and a run stops
+   before it could pass what you approved. Misses are free. The card's bar
+   shows the credit left, live while it runs.
+   KEY: kept only in this browser (`fd-treg-key`), never in the synced state.
+   CALLS go through Flight Deck's relay, /api/treg (netlify/functions/treg.mts)
+   — Treg doesn't take calls from a web page.
+   ============================================================ */
+const TREG_KEY_LS = "fd-treg-key";
+const readTregKey = () => {
+  try {
+    return localStorage.getItem(TREG_KEY_LS) || "";
+  } catch (e) {
+    return "";
+  }
+};
+const writeTregKey = (v) => {
+  try {
+    if (v) localStorage.setItem(TREG_KEY_LS, v);
+    else localStorage.removeItem(TREG_KEY_LS);
+  } catch (e) {}
+};
+const TREG_RELAY = "/api/treg";
+const TREG_EP = { phones: "treg.people.phone.find", emails: "treg.people.email.find", search: "treg.people.search" };
+const TREG_CAP_DEFAULT = { phone: 0.05, email: 0.05, search: 0.25 };
+const TREG_CAP_MAX = { phone: 1, email: 1, search: 2 };
+const TREG_PARALLEL = 3;
+const TREG_MAX_PEOPLE = 100;
+const TREG_SEARCH_MAX = 50;
+const TREG_RECHECK = 30;
+const tregCapOf = (v, k) => {
+  const n = Math.round((+v || 0) * 1000) / 1000;
+  return n > 0 ? Math.min(TREG_CAP_MAX[k], n) : TREG_CAP_DEFAULT[k];
+};
+const tregCaps = (st) => {
+  const t = st?.settings?.treg || {};
+  return { phone: tregCapOf(t.phoneCap, "phone"), email: tregCapOf(t.emailCap, "email"), search: tregCapOf(t.searchCap, "search") };
+};
+const tregMicro = (usd) => Math.round((+usd || 0) * 1e6);
+/* dollars as people read them: $10.86, $0.05, $0.004 */
+const tregUsd = (micro) => {
+  const d = Math.max(0, +micro || 0) / 1e6;
+  if (!d) return "$0";
+  if (d < 0.001) return "under $0.001";
+  return d >= 0.01 ? `$${d.toFixed(2)}` : `$${d.toFixed(3)}`;
+};
+const tregErr = (status, message, code = "") => Object.assign(new Error(message), { status, code, treg: true });
+function tregFriendly(status, code, msg, bal) {
+  if (status === 401 || code === "bad_key" || code === "no_key") return "Treg didn't accept the key — check it in Settings → AI drafting → Treg.";
+  if (code === "insufficient_balance") return `Your Treg balance is too low to carry on${Number.isFinite(+bal) && bal !== null && bal !== undefined ? ` (${tregUsd(bal)} left)` : ""} — top it up at treg.to, then try again.`;
+  if (code === "ambiguous_team" || code === "no_team") return msg || "That Treg key isn't tied to one team.";
+  if (status === 429) return "Treg is rate-limiting — wait a few seconds and try again.";
+  if (status >= 500) return `Treg had a problem (${status}) — try again in a minute.`;
+  return msg || `Treg answered ${status}.`;
+}
+/* one request through the relay. A call that's still running (Treg's
+   answer to a repeat with the same idempotency key) or that timed out is
+   asked again with that key: Treg replays the first answer, never charging
+   twice. */
+async function tregCall(spec, { key = readTregKey(), signal, tries = 4 } = {}) {
+  if (!key) throw tregErr(0, "Add your Treg key in Settings → AI drafting → Treg first.", "no_key");
+  const isCall = spec?.op === "call";
+  for (let attempt = 1; ; attempt++) {
+    let r = null;
+    try {
+      r = await fetch(TREG_RELAY, { method: "POST", headers: { "content-type": "application/json", "x-treg-key": key }, body: JSON.stringify(spec), signal });
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      throw tregErr(0, "Couldn't reach Treg — check your connection and try again.", "network");
+    }
+    if (!r.headers.get("x-fd-relay")) {
+      const page = /html/i.test(r.headers.get("content-type") || "");
+      if (r.status === 404 || r.status === 405 || (r.ok && page)) throw tregErr(r.status, "Flight Deck's Treg relay isn't live yet — add treg.mts to netlify/functions (next to leadocean.mts) in your repo and deploy, then try again.", "no_relay");
+      if (r.status >= 500 && attempt < tries) {
+        await loSleep(3000, signal);
+        if (signal?.aborted) throw loAbortError();
+        continue;
+      }
+      throw tregErr(r.status, "Treg took too long or Flight Deck's relay had a hiccup — try again in a moment.", "relay");
+    }
+    let j = null;
+    try {
+      j = await r.json();
+    } catch (e) {
+      j = null;
+    }
+    const again = r.status === 429 || r.status === 502 || r.status === 503 || r.status === 504 || (isCall && r.status === 409);
+    if (again && attempt < tries) {
+      await loSleep(r.status === 429 ? Math.min(5, Math.max(1, +r.headers.get("retry-after") || 1)) * 1000 : 3000, signal);
+      if (signal?.aborted) throw loAbortError();
+      continue;
+    }
+    if (!r.ok || !j || j.ok !== true) {
+      const code = String(j?.error || "");
+      const bal = Number.isFinite(+j?.balanceMicro) && j?.balanceMicro !== null && j?.balanceMicro !== undefined ? +j.balanceMicro : undefined;
+      throw Object.assign(tregErr(r.status, tregFriendly(r.status, code, String(j?.message || ""), bal), code), { balanceMicro: bal });
+    }
+    return j;
+  }
+}
+async function tregBalance({ key, signal } = {}) {
+  const j = await tregCall({ op: "balance" }, { key, signal, tries: 2 });
+  const n = (v) => Math.max(0, Math.round(+v || 0));
+  return { balanceMicro: n(j.balanceMicro), totalMicro: n(j.totalMicro), holdsMicro: n(j.holdsMicro), at: Date.now() };
+}
+/* the credits bar: what's left of the credit in use, and the part a request may take */
+function tregBarOf(bal, { reserveMicro = 0 } = {}) {
+  const now = Math.max(0, Math.round(+(bal?.nowMicro ?? bal?.startMicro ?? 0) || 0));
+  const total = Math.max(now, Math.round(+bal?.totalMicro || 0), Math.round(+bal?.startMicro || 0));
+  const reserve = Math.min(now, Math.max(0, Math.round(+reserveMicro || 0)));
+  return { now, total, reserve, pct: total ? now / total : 0, reservePct: total ? reserve / total : 0 };
+}
+/* who they are, for Treg: their profile, their email, their name at the company's website */
+function tregIdentity(st, id, kind = "phones") {
+  const r = locateRecord(st, id);
+  if (r?.kind !== "contact") return {};
+  const body = {};
+  const li = loProfileUrl(r.c.linkedin);
+  if (li) body.linkedin_url = li;
+  const em = loEmailOf(r.c.email);
+  if (em && kind === "phones") body.email = em;
+  const nd = tregNameDomain(r.c, r.acc);
+  if (nd) Object.assign(body, nd);
+  return body;
+}
+/* work emails: contacts with none, not closed or do-not-email, with a
+   profile link, or a name and the company's website, to find them by */
+function tregEmailTargets(st, { ids = [], criteria = null, force = false, t = today() } = {}) {
+  const pick = (Array.isArray(ids) ? ids : [ids]).map((x) => String(x || "").trim()).filter(Boolean);
+  const narrowed = criteria && typeof criteria === "object" && Object.keys(criteria).length > 0;
+  const pool = pick.length ? new Set(pick) : narrowed ? new Set(findPeople(st, criteria).filter((x) => x.kind === "contact").map((x) => x.id)) : null;
+  const out = { look: [], noKey: [], recent: [], dne: 0 };
+  (st?.accounts || []).forEach((acc) => {
+    if (!acc || acc.archivedAt || acc.tombstoned || acc.status === "closed" || acc.status === "bad fit") return;
+    (acc.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned || c.status === "closed") return;
+      if (pool && !pool.has(c.id)) return;
+      if (loEmailOf(c.email)) return;
+      if (isDne(c, acc)) return void out.dne++;
+      const linkedin = loProfileUrl(c.linkedin);
+      const row = { id: c.id, name: c.name || "Unnamed", company: acc.company || "", linkedin };
+      if (!linkedin && !tregNameDomain(c, acc)) return void out.noKey.push(row);
+      const seen = lookupDate(c.emailLookup, "Treg");
+      if (!force && seen && seen > addDays(t, -TREG_RECHECK)) return void out.recent.push(row);
+      out.look.push(row);
+    });
+  });
+  return out;
+}
+/* people by title and company, as Treg's search takes them */
+function tregSearchSpec(a = {}) {
+  const s = (v, n = 120) => clip(String((Array.isArray(v) ? v[0] : v) ?? ""), n);
+  const out = {};
+  const title = s(a.title);
+  if (title) out.title = title;
+  const dom = rootDomain(hostOf(a.company_domain || a.domain || ""));
+  if (dom && dom.includes(".")) out.company_domain = dom;
+  const q = s(a.q, 300);
+  if (q) out.q = q;
+  const name = s(a.full_name);
+  if (name) out.full_name = name;
+  const cc = String(a.country || "").trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(cc)) out.country = cc;
+  const loc = s(a.location);
+  if (loc) out.location = loc;
+  const kw = (Array.isArray(a.keywords) ? a.keywords : a.keywords ? [a.keywords] : []).map((x) => s(x, 60)).filter(Boolean).slice(0, 8);
+  if (kw.length) out.keywords = kw;
+  out.limit = Math.max(1, Math.min(TREG_SEARCH_MAX, Math.round(+a.limit || +a.count || 25)));
+  return out;
+}
+const tregSearchWords = (s = {}) => [s.title || "", s.company_domain ? `at ${s.company_domain}` : "", s.q ? `“${s.q}”` : "", s.full_name || "", s.location || s.country || "", s.keywords?.length ? `(${s.keywords.join(", ")})` : ""].filter(Boolean).join(" ");
+const TREG_KINDS = { treg_phones: "phones", treg_emails: "emails", treg_search: "search" };
+function tregNewJob(st, spec = {}) {
+  const kind = TREG_KINDS[spec.type] || (["phones", "emails", "search"].includes(spec.kind) ? spec.kind : "phones");
+  const caps = tregCaps(st);
+  const capUsd = kind === "phones" ? caps.phone : kind === "emails" ? caps.email : caps.search;
+  const job = { id: uid(), kind, label: clip(String(spec.label || ""), 80), status: "new", capUsd, people: [], waiting: [], noKey: [], recent: 0, skipped: 0, looked: [], results: [], rows: [], savedIds: [], addedIds: [], spentMicro: 0, budgetMicro: 0, bal: null, from: String(spec.from || "") };
+  if (kind === "search") {
+    job.spec = tregSearchSpec(spec);
+    job.list = clip(String(spec.list || ""), 80);
+    job.budgetMicro = tregMicro(capUsd);
+    if (!job.spec.q && !job.spec.title && !job.spec.company_domain && !job.spec.full_name) job.status = "empty";
+    return job;
+  }
+  const raw = Array.isArray(spec.include) ? spec.include : spec.include ? [spec.include] : [];
+  const gaps = Array.from(new Set(raw.map(loGapKey).filter(Boolean)));
+  const force = spec.force === true || spec.force === "true";
+  const plan = kind === "phones" ? loPhoneTargets(st, { ids: spec.ids, criteria: spec.criteria, gaps: gaps.length ? gaps : ["none"], force, source: "Treg", byName: true }) : tregEmailTargets(st, { ids: spec.ids, criteria: spec.criteria, force });
+  const count = Math.max(1, Math.min(TREG_MAX_PEOPLE, Math.round(+spec.count) || TREG_MAX_PEOPLE));
+  job.gaps = kind === "phones" ? (gaps.length ? gaps : ["none"]) : null;
+  job.people = plan.look.slice(0, count).map((x) => ({ ...x, ident: tregIdentity(st, x.id, kind) }));
+  job.waiting = plan.look.slice(count).map((x) => x.id);
+  job.noKey = plan.noKey.map((x) => x.name);
+  job.recent = plan.recent.length;
+  job.skipped = kind === "phones" ? plan.dnc : plan.dne;
+  job.budgetMicro = job.people.length * tregMicro(capUsd);
+  if (!job.people.length) job.status = "empty";
+  return job;
+}
+const TREG_MOBILE_RE = /mobile|cell|wireless/i;
+const TREG_FIXED_RE = /land|fixed|voip|office|work|toll|switch|business|main/i;
+function tregPhoneResult(x, r) {
+  const o = r?.output || {};
+  const num = String(o.phone || "").trim().slice(0, 40);
+  const via = String(r?.servedBy || "").slice(0, 40);
+  const cost = Math.max(0, Math.round(+r?.costMicro || 0));
+  if (dialableDigits(num) < 7) return { id: x.id, found: "none", via, cost };
+  if (x.old && samePhone(num, x.old)) return { id: x.id, found: "known", via, cost };
+  const lt = String(o.line_type || "").trim().toLowerCase().slice(0, 30);
+  return { id: x.id, found: TREG_MOBILE_RE.test(lt) ? "mobile" : TREG_FIXED_RE.test(lt) ? "office" : "phone", phone: num, lineType: lt, via, cost };
+}
+function tregEmailResult(x, r) {
+  const o = r?.output || {};
+  const email = loEmailOf(o.email);
+  const via = String(r?.servedBy || "").slice(0, 40);
+  const cost = Math.max(0, Math.round(+r?.costMicro || 0));
+  if (!email) return { id: x.id, found: "none", via, cost };
+  const conf = Number(o.confidence);
+  const got = clip([o.first_name, o.last_name].filter(Boolean).join(" "), 80);
+  return { id: x.id, found: "email", email, verified: o.verified === true, confidence: o.confidence !== null && o.confidence !== undefined && Number.isFinite(conf) ? Math.max(0, Math.min(1, conf)) : null, offDomain: r?.treg?.domain_match === false, name: got, same: loSameFirst(got, x.name), via, cost };
+}
+/* one person from Treg's search, in its tidy row shape */
+function tregPerson(p) {
+  const s = (v, n = 160) => clip(String(v ?? ""), n);
+  const em = loEmailOf(p?.email);
+  return { name: s(p?.name, 120), title: s(p?.title), company: s(p?.company, 120), domain: rootDomain(hostOf(p?.company_domain || "")), linkedin: loProfileUrl(p?.profile_url), location: s(p?.location, 120), email: em, emailStatus: em ? s(p?.email_status, 30).toLowerCase() : "", titleMatch: s(p?.title_match, 20), summary: s(p?.summary, 280) };
+}
+/* …and as a lead to add, the way LeadOcean's are */
+const tregLead = (p) => ({ name: p.name, title: p.title, company: p.company, domain: p.domain, linkedin: p.linkedin, email: p.email, emailStatus: /^(valid|verified|deliverable|ok)$/i.test(p.emailStatus || "") ? "verified" : p.emailStatus || "", location: p.location, via: "treg" });
+async function tregRun(job, { call = tregCall, signal, tell = () => {} } = {}) {
+  const aborted = () => !!signal?.aborted;
+  job.status = "running";
+  job.error = "";
+  job.errorCode = "";
+  tell();
+  const capMicro = tregMicro(job.capUsd);
+  try {
+    if (job.kind === "search") {
+      const r = await call({ op: "call", endpoint: TREG_EP.search, body: job.spec, maxCostUsd: job.capUsd, idem: `fd-${job.id}-search` }, { signal });
+      job.spentMicro += Math.max(0, Math.round(+r.costMicro || 0));
+      job.servedBy = String(r.servedBy || "").slice(0, 40);
+      /* ids made now, so the card can link to the records once they're added */
+      job.rows = (Array.isArray(r.output?.people) ? r.output.people : [])
+        .map(tregPerson)
+        .filter((p) => p.name)
+        .slice(0, TREG_SEARCH_MAX)
+        .map((p) => ({ ...p, cid: uid(), aid: uid() }));
+      job.status = "done";
+    } else {
+      const endpoint = job.kind === "emails" ? TREG_EP.emails : TREG_EP.phones;
+      const todo = job.people.filter((x) => !job.looked.includes(x.id));
+      let failed = null;
+      for (let i = 0; i < todo.length && !aborted(); ) {
+        /* never past what was approved: each call costs at most the cap */
+        const room = capMicro > 0 ? Math.floor((job.budgetMicro - job.spentMicro) / capMicro) : 0;
+        if (room <= 0) {
+          job.budgetHit = true;
+          break;
+        }
+        const batch = todo.slice(i, i + Math.min(TREG_PARALLEL, room));
+        i += batch.length;
+        const got = await Promise.all(batch.map((x) => call({ op: "call", endpoint, body: x.ident || {}, maxCostUsd: job.capUsd, idem: `fd-${job.id}-${x.id}` }, { signal }).then((r) => ({ x, r }), (e) => ({ x, e }))));
+        let fatal = null;
+        for (const { x, r, e } of got) {
+          if (e) {
+            if (e.code === "route_max_cost") {
+              /* nobody who has it charges under your cap: nothing spent */
+              job.looked.push(x.id);
+              job.results.push({ id: x.id, found: "capped" });
+            } else if (e.status === 422) {
+              job.looked.push(x.id);
+              job.results.push({ id: x.id, found: "none" });
+            } else if (isAbort(e) || [401, 402, 403, 429].includes(e.status) || ["no_key", "no_relay", "insufficient_balance"].includes(e.code)) fatal = fatal || e;
+            else failed = e; /* left to look up again */
+            continue;
+          }
+          job.looked.push(x.id);
+          job.spentMicro += Math.max(0, Math.round(+r.costMicro || 0));
+          job.results.push(job.kind === "emails" ? tregEmailResult(x, r) : tregPhoneResult(x, r));
+        }
+        tell();
+        if (fatal) throw fatal;
+      }
+      if (failed && !aborted()) throw failed;
+      job.status = aborted() ? "stopped" : "done";
+    }
+  } catch (e) {
+    if (isAbort(e) || aborted()) job.status = "stopped";
+    else {
+      job.status = "error";
+      job.error = e.message || "The Treg lookup failed.";
+      job.errorCode = e.code || (e.status ? String(e.status) : "");
+    }
+  }
+  if (job.bal) job.bal = { ...job.bal, nowMicro: Math.max(0, (job.bal.startMicro || 0) - job.spentMicro) };
+  job.finishedAt = Date.now();
+  tell();
+  return job;
+}
+const TREG_WHAT = { phones: "a mobile", emails: "a work email", search: "people" };
+/* the card's one line — and what the assistant reads back of it */
+function tregText(job) {
+  const n = (k) => (job.results || []).filter((r) => r.found === k).length;
+  const who = (k) => `${k} ${k === 1 ? "person" : "people"}`;
+  const total = (job.people || []).length;
+  const left = job.bal ? ` · ${tregUsd(job.bal.nowMicro ?? job.bal.startMicro)} left` : "";
+  const spent = `spent ${tregUsd(job.spentMicro)}`;
+  const gapWords = job.kind === "phones" ? loGapWords(job.gaps) : "no email";
+  if (job.status === "no_key") return "🔎 Treg isn't set up yet — add your Treg key in Settings → AI drafting → Treg, then ask again.";
+  if (job.status === "empty") return job.kind === "search" ? "🔎 Nothing to search Treg for — say a job title, a company website, or describe the people." : `🔎 Nobody to look up in Treg — no one with ${gapWords} who can be found by a LinkedIn profile, an email, or their name and company website${job.recent ? ` (${job.recent} looked up in Treg in the last ${TREG_RECHECK} days, left out)` : ""}`;
+  if (job.status === "ask") return job.kind === "search" ? `🔎 Treg people search, up to ${tregUsd(job.budgetMicro)} — waiting for your OK.` : `🔎 Treg: ${who(total)} with ${gapWords} to look up for ${TREG_WHAT[job.kind]}, up to ${tregUsd(job.budgetMicro)} — waiting for your OK.`;
+  if (job.status === "declined") return "🔎 Treg lookup not run — nothing spent.";
+  if (job.status === "new" || job.status === "running") return job.kind === "search" ? "🔎 Searching Treg…" : `🔎 Looking up in Treg — ${(job.looked || []).length} of ${total} · ${spent}…`;
+  if (job.status === "error") return `🔎 ${job.error || "The Treg lookup failed."}${(job.looked || []).length ? ` (${job.looked.length} looked up first · ${spent})` : ""}`;
+  const stop = job.status === "stopped" ? " — stopped" : job.budgetHit ? " — stopped at what you approved" : "";
+  if (job.kind === "search") return `🔎 Treg found ${who((job.rows || []).length)} for ${tregSearchWords(job.spec)} · ${spent}${left}${stop}`;
+  if (job.kind === "emails") return `🔎 Treg found ${n("email")} ${n("email") === 1 ? "email" : "emails"} for ${who((job.looked || []).length)} looked up${n("none") + n("capped") ? ` · ${n("none") + n("capped")} with none` : ""} · ${spent}${left}${stop}`;
+  const nums = n("mobile") + n("phone");
+  return `🔎 Treg found ${nums} ${nums === 1 ? "number" : "numbers"} for ${who((job.looked || []).length)} looked up${n("office") ? ` · ${n("office")} office line${n("office") === 1 ? "" : "s"}` : ""}${n("none") + n("capped") + n("known") ? ` · ${n("none") + n("capped") + n("known")} with nothing new` : ""} · ${spent}${left}${stop}`;
+}
+
 /* what the assistant is told — the full how-to only while LeadOcean is on */
 const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CRM yet:
 {"type":"leadocean_search","count":30,"label":"short heading, e.g. eCommerce founders in Melbourne","filters":{…},"require":{"verifiedEmail":true,"mobile":true},"lookalike":{"list":"<list name>"},"list":"<list to add them to>","maxPerCompany":1,"tags":["<only tags the user asked for>"],"industry":"<only if the user named one>"}
@@ -28863,8 +30222,15 @@ const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CR
 - maxPerCompany: 1 when the user wants one person per company.
 - The app leaves out anyone already in Flight Deck (same LinkedIn, email, mobile, or name at the same company) and companies marked bad fit, closed or DNC, and checks each person's headcount, industry, email verification and phone type in LeadOcean before counting them. The results show as a list with an Add button — nothing is added until the user presses it.
 - Each search shows [LeadOcean filters used: …] in the conversation. For a follow-up ("same but in Texas", "5 more", "bigger companies"), start from those filters and change only what the user changed.
-- {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". The app files each one like the CRM's own records — the industry label the list's (or the CRM's) companies of that kind carry, the tags its people under that label carry, the place tag for where they are, and the time zone on the company — so don't spell those out. Add "tags":[…] or "industry":"…" (on leadocean_add or leadocean_search) only when the user says how to tag or file them ("tag them texas-msp"). When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.`;
-const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. If the user asks for NEW leads from outside the CRM (LeadOcean), or to look someone up there (a LinkedIn link, an email, a name), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
+- {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". The app files each one like the CRM's own records — the industry label the list's (or the CRM's) companies of that kind carry, the tags its people under that label carry, the place tag for where they are, and the time zone on the company — so don't spell those out. Add "tags":[…] or "industry":"…" (on leadocean_add or leadocean_search) only when the user says how to tag or file them ("tag them texas-msp"). When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.
+- MOBILE NUMBERS FOR PEOPLE ALREADY IN THE CRM — "find mobiles for my contacts with no number", "get numbers for the people without a phone in my US list", "their numbers don't work, find new ones": {"type":"leadocean_phones","include":["none"],"criteria":{ …find's criteria, to narrow who — a list, a status, an industry… },"ids":["<contact id>"],"count":50,"label":"a few words"}. include: "none" (no number — the default), "bad" (a number that doesn't work, from their last call), "office" (only an office line — "no mobile"). Leave criteria and ids out for everyone. People looked up in the last ${LO_PHONES_RECHECK} days are left out — add "force":true only when the user asks to look them up again. The app picks who has that gap, looks each up by their LinkedIn profile (or email), one record each, and shows a card of the mobiles found — the user saves them there. Never update_contact a number for this; never make one up.`;
+const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. Finding MOBILE numbers for people already in the CRM who have none ("find mobiles for my contacts with no number"): still propose {"type":"leadocean_phones","include":["none"],"criteria":{ …find's criteria, to narrow who }} (include also "bad" for numbers that don't work, "office" for only an office line) — its card says how many it would look up and asks before spending anything. If the user asks for NEW leads from outside the CRM (LeadOcean), or to look someone up there (a LinkedIn link, an email, a name), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
+
+const TREG_DOC = `TREG — more lookups, paid per hit from the user's Treg balance (dollars). Every Treg request shows the most it can cost and waits for the user's OK on its own card, so propose it when asked; never say anything was spent or found.
+- MOBILES through Treg ("try Treg for the ones LeadOcean didn't have", "find mobiles with Treg"): {"type":"treg_phones","include":["none"],"criteria":{ …find's criteria… },"ids":["<contact id>"],"count":50,"label":"a few words"} — include as for leadocean_phones.
+- WORK EMAILS for contacts with none ("find emails for my contacts with no email", "get their emails"): {"type":"treg_emails","criteria":{ … },"ids":["<contact id>"],"count":50,"label":"…"}.
+- NEW PEOPLE by title and company, not in the CRM, when the user names Treg ("use Treg to find marketing managers at shopify.com"): {"type":"treg_search","title":"<one job title>","company_domain":"<the company's website, if named>","q":"<the people in words, only when no title or company fits>","country":"<ISO code>","location":"<a place, spelled out>","keywords":["…"],"limit":25,"list":"<list to add them to, if named>","label":"…"} — limit = the number asked for (default 25, at most 50); the user's own words.
+- Leave criteria and ids out for everyone. Never update_contact a number or an email for this; never make one up.`;
 
 /* ---- the JSON object in a model's reply ----
    Models wrap it in prose or code fences, follow it with a second object,
@@ -28972,7 +30338,7 @@ function agentJsonOf(text, depth = 0) {
 }
 /* a reply that does something beyond talking: changes, a card, a search */
 const agentDoesSomething = (o) =>
-  !!(o && ((o.actions || []).length || (o.finds || []).length || o.review || o.research || o.segment || o.drafts || o.leadocean || o.loAdd || o.report || o.nurtureReport || o.rejReport || o.projReport || o.nextSteps || o.notesSearch || o.dealCheck || o.gamePlan || o.objections || o.whatIf));
+  !!(o && ((o.actions || []).length || (o.finds || []).length || o.review || o.research || o.segment || o.drafts || o.leadocean || o.loAdd || o.loPhones || o.treg || o.report || o.nurtureReport || o.rejReport || o.projReport || o.nextSteps || o.notesSearch || o.dealCheck || o.gamePlan || o.objections || o.whatIf));
 
 /* Pulls the JSON object out of a reply (agentJsonOf). Anything unreadable
    comes back as plain text with no actions — and marked unreadable when it
@@ -28993,6 +30359,10 @@ function parseAgentReply(raw) {
         /* LeadOcean: a search runs only while it's switched on; "add them" becomes a change to approve */
         const leadocean = all.find((x) => x?.type === "leadocean_search" || x?.type === "leadocean_lookup") || null;
         const loAdd = all.find((x) => x?.type === "leadocean_add") || null;
+        /* mobiles for people already in the CRM, on their own card */
+        const loPhones = all.find((x) => x?.type === "leadocean_phones") || null;
+        /* a Treg request: its card asks before anything is spent */
+        const treg = all.find((x) => Object.prototype.hasOwnProperty.call(TREG_KINDS, x?.type)) || null;
         /* the pipeline numbers as a card — shown, not a change to approve */
         const report = all.find((x) => x?.type === "pipeline_report") || null;
         const nurtureReport = all.find((x) => x?.type === "nurture_report") || null;
@@ -29015,11 +30385,11 @@ function parseAgentReply(raw) {
         const gamePlan = all.find((x) => x?.type === "start_game_plan" && (arr(x.ids).length || String(x.id || "").trim())) || null;
         /* read tools, whether sent as tool_calls or mixed into actions */
         const tools = [...(Array.isArray(j.tool_calls) ? j.tool_calls : []), ...all.filter((x) => READ_TOOLS.includes(x?.type))].filter((x) => READ_TOOLS.includes(x?.tool || x?.type));
-        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "pipeline_report", "nurture_report", "rejection_report", "projection_report", "what_if", "start_next_steps", "search_notes", "start_deal_check", "start_game_plan", "start_objections", ...READ_TOOLS].includes(x?.type));
+        const actions = all.filter((x) => !["start_review", "start_research", "find", "segment_search", "draft_emails", "leadocean_search", "leadocean_lookup", "leadocean_add", "leadocean_phones", "save_phones", "save_emails", "treg_phones", "treg_emails", "treg_search", "pipeline_report", "nurture_report", "rejection_report", "projection_report", "what_if", "start_next_steps", "search_notes", "start_deal_check", "start_game_plan", "start_objections", ...READ_TOOLS].includes(x?.type));
         const progress = String(j.progress || "").trim();
         const next = String(j.next || "").trim();
         const matches = (Array.isArray(j.matches) ? j.matches : []).map(String).filter(Boolean);
-        const res = { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : rejReport ? "Here's the tally:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : objections ? "Reading your calls for the objections:" : whatIf ? "Here's how that works out:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(rejReport ? { rejReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}), ...(objections ? { objections } : {}), ...(whatIf ? { whatIf, whatIfs } : {}) };
+        const res = { reply: String(j.reply || "").trim() || (tools.length ? "" : actions.length ? "Here's what I'd change:" : review ? "Reviewing…" : research ? "Researching…" : segment ? "Searching…" : drafts ? "Drafting…" : leadocean ? (loPeopleSpec(leadocean.people).length ? "Looking them up in LeadOcean…" : "Searching LeadOcean…") : loAdd ? "Here are the people to add:" : loPhones ? "Mobiles from LeadOcean:" : treg ? "Treg lookup:" : finds.length ? "Here's what I found:" : report ? "Here are the numbers:" : nurtureReport ? "Here's where your nurture plans stand:" : rejReport ? "Here's the tally:" : projReport ? "Here's your projection:" : nextSteps ? "Planning each prospect's next steps:" : notesSearch ? "Reading your notes for that:" : dealCheck ? "Checking each deal past a booked call:" : gamePlan ? "Here's the game plan:" : objections ? "Reading your calls for the objections:" : whatIf ? "Here's how that works out:" : ""), actions, review, research, finds, tools, segment, progress, next, matches, ...(drafts ? { drafts } : {}), ...(leadocean ? { leadocean } : {}), ...(loAdd ? { loAdd } : {}), ...(loPhones ? { loPhones } : {}), ...(treg ? { treg } : {}), ...(report ? { report } : {}), ...(nurtureReport ? { nurtureReport } : {}), ...(rejReport ? { rejReport } : {}), ...(projReport ? { projReport } : {}), ...(nextSteps ? { nextSteps } : {}), ...(notesSearch ? { notesSearch } : {}), ...(dealCheck ? { dealCheck } : {}), ...(gamePlan ? { gamePlan } : {}), ...(objections ? { objections } : {}), ...(whatIf ? { whatIf, whatIfs } : {}) };
         /* it said what it found and what it'll check next, and asked for nothing: still working */
         if (!res.reply && !tools.length && (progress || next) && !agentDoesSomething(res)) res.working = true;
         return res;
@@ -33196,6 +34566,8 @@ const AgentMessageList = memo(function AgentMessageList({ msgs, state, picks, bu
               </div>
             )}
             {m.kind === "leadocean" && m.lo && <LeadOceanCard m={m} state={state} busy={busy} h={h} loOn={loOn} />}
+            {m.kind === "lophones" && m.lp && <LoPhonesCard m={m} state={state} busy={busy} h={h} loOn={loOn} />}
+            {m.kind === "treg" && m.tg && <TregCard m={m} state={state} busy={busy} h={h} />}
             {m.kind === "draftSetup" && (
               <DraftSetupCard
                 msg={m}
@@ -33663,6 +35035,161 @@ function AgentPanel({ open, state, msgs, setMsgs, ai, canSearch, onApply, onUndo
     loCommit(job);
     notify(job.status === "error" ? "error" : "done", loJobText(job).replace(/^🌊 /, "LeadOcean: "));
     if (offer) push(null, { role: "assistant", text: `Ready to add ${job.leads.length === 1 ? job.leads[0].name || "them" : `these ${job.leads.length} people`} to Flight Deck${job.list ? ` (${job.list})` : ""} — approve below, or pick who on the card above.`, actions: [loAddFromJob(job, job.list)], at: Date.now() });
+  };
+  /* ---- mobiles for people with no number ---- */
+  const lpCommit = (job) => {
+    const snap = JSON.parse(JSON.stringify(job));
+    const msg = { role: "assistant", kind: "lophones", text: loPhonesText(snap), lp: snap, at: Date.now() };
+    const cur = msgsRef.current;
+    const i = cur.findIndex((x) => x.kind === "lophones" && x.lp?.id === job.id);
+    commit(i === -1 ? [...cur, msg] : cur.map((x, k) => (k === i ? msg : x)));
+  };
+  const runLoPhones = async (job) => {
+    if (!job.people.length) {
+      job.status = "empty";
+      lpCommit(job);
+      return;
+    }
+    if (!loOnRef.current) {
+      job.status = "off";
+      lpCommit(job);
+      return;
+    }
+    if (!readLoKey()) {
+      job.status = "error";
+      job.error = "Add your LeadOcean API key in Settings → AI drafting → LeadOcean first";
+      job.errorCode = "no_key";
+      lpCommit(job);
+      return;
+    }
+    const label = () => `📱 LeadOcean — looked up ${job.looked.length} of ${job.people.length}…${stopRef.current ? " — stopping…" : ""}`;
+    setBusy(label());
+    let last = 0;
+    await loRunPhones(job, {
+      signal: abortRef.current?.signal,
+      tell: () => {
+        setBusy(label());
+        const now = Date.now();
+        if (now - last > 250) {
+          last = now;
+          lpCommit(job);
+        }
+      },
+    });
+    lpCommit(job);
+    notify(job.status === "error" ? "error" : "done", loPhonesText(job).replace(/^📱 /, "LeadOcean: "));
+  };
+  /* the card's buttons: look them up (switching LeadOcean on — the button is
+     the ask), the next batch, or again after a stop */
+  const loPhonesGo = (jobId, more = false) => {
+    if (!loOnRef.current) {
+      if (!readLoKey()) return loKeyMissing();
+      setLoOn(true);
+    }
+    return guard(async () => {
+      const m = msgsRef.current.find((x) => x.kind === "lophones" && x.lp?.id === jobId);
+      if (!m) return;
+      const job = JSON.parse(JSON.stringify(m.lp));
+      if (more && job.waiting?.length) {
+        job.people = [...job.people, ...job.waiting.slice(0, LO_PHONES_MAX)];
+        job.waiting = job.waiting.slice(LO_PHONES_MAX);
+      }
+      await runLoPhones(job);
+    });
+  };
+  /* saved from the card: remembered on it, so the same numbers aren't offered twice */
+  const loPhonesSaved = (jobId, ids) => {
+    const m = msgsRef.current.find((x) => x.kind === "lophones" && x.lp?.id === jobId);
+    if (!m) return;
+    const job = JSON.parse(JSON.stringify(m.lp));
+    job.savedIds = Array.from(new Set([...(job.savedIds || []), ...ids]));
+    lpCommit(job);
+  };
+  /* ---- Treg: every request shows what it can cost, and waits ---- */
+  const tgCommit = (job) => {
+    const snap = JSON.parse(JSON.stringify(job));
+    const msg = { role: "assistant", kind: "treg", text: tregText(snap), tg: snap, at: Date.now() };
+    const cur = msgsRef.current;
+    const i = cur.findIndex((x) => x.kind === "treg" && x.tg?.id === job.id);
+    commit(i === -1 ? [...cur, msg] : cur.map((x, k) => (k === i ? msg : x)));
+  };
+  const tgJob = (jobId) => {
+    const m = msgsRef.current.find((x) => x.kind === "treg" && x.tg?.id === jobId);
+    return m ? JSON.parse(JSON.stringify(m.tg)) : null;
+  };
+  /* the card asks — only the balance (free) is read before you approve */
+  const askTreg = async (job) => {
+    if (job.status === "empty") return tgCommit(job);
+    if (!readTregKey()) {
+      job.status = "no_key";
+      return tgCommit(job);
+    }
+    job.status = "ask";
+    job.balError = "";
+    job.balCode = "";
+    tgCommit(job);
+    try {
+      const b = await tregBalance({ signal: abortRef.current?.signal });
+      job.bal = { startMicro: b.balanceMicro, totalMicro: b.totalMicro, nowMicro: b.balanceMicro, at: b.at };
+    } catch (e) {
+      if (isAbort(e)) return;
+      job.balError = e.message || "Couldn't read your Treg balance.";
+      job.balCode = e.code || "";
+    }
+    tgCommit(job);
+  };
+  const tregAsk = (spec) => guard(() => askTreg(tregNewJob(stateRef.current, spec)));
+  const tregRecheck = (jobId) =>
+    guard(async () => {
+      const job = tgJob(jobId);
+      if (job && (job.status === "ask" || job.status === "declined")) await askTreg(job);
+    });
+  const tregDecline = (jobId) => {
+    const job = tgJob(jobId);
+    if (!job || job.status !== "ask") return;
+    job.status = "declined";
+    tgCommit(job);
+  };
+  /* approved: the most it can cost was on the card, and every call carries that cap */
+  const tregGo = (jobId) =>
+    guard(async () => {
+      const job = tgJob(jobId);
+      if (!job || job.status !== "ask" || !job.bal) return;
+      job.approvedAt = Date.now();
+      const label = () => `🔎 Treg — ${job.kind === "search" ? "searching" : `looked up ${job.looked.length} of ${job.people.length}`} · ${tregUsd(job.spentMicro)} spent…${stopRef.current ? " — stopping…" : ""}`;
+      setBusy(label());
+      let last = 0;
+      await tregRun(job, {
+        signal: abortRef.current?.signal,
+        tell: () => {
+          setBusy(label());
+          const now = Date.now();
+          if (now - last > 250) {
+            last = now;
+            tgCommit(job);
+          }
+        },
+      });
+      tgCommit(job);
+      /* the balance as Treg has it now, for the bar */
+      try {
+        const b = await tregBalance({});
+        job.bal = { ...job.bal, nowMicro: b.balanceMicro, totalMicro: b.totalMicro || job.bal.totalMicro || 0, at: b.at };
+      } catch (e) {}
+      tgCommit(job);
+      notify(job.status === "error" ? "error" : "done", tregText(job).replace(/^🔎 /, ""));
+    });
+  const tregSaved = (jobId, ids) => {
+    const job = tgJob(jobId);
+    if (!job) return;
+    job.savedIds = Array.from(new Set([...(job.savedIds || []), ...ids]));
+    tgCommit(job);
+  };
+  const tregAdded = (jobId, ids) => {
+    const job = tgJob(jobId);
+    if (!job) return;
+    job.addedIds = Array.from(new Set([...(job.addedIds || []), ...ids]));
+    tgCommit(job);
   };
   /* Load more / Retry / Find more on a results card */
   const loMore = (jobId, extra = 0) =>
@@ -34658,12 +36185,12 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
             signal: abortRef.current?.signal,
             system: AGENT_SYSTEM,
             /* the analytics go ahead of the table: they're the part to quote */
-            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : resumeFrom && round === 0 ? "Last time you stopped at the round limit; the rounds above are what you'd found. Carry on from there — tool_calls for what's still to check, or the final answer." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
+            user: `WEB SEARCH: ${canSearch ? "available (use start_research)" : "not available with the current AI provider"}\n${loOnRef.current ? LO_DOC : LO_OFF_DOC}\n${TREG_DOC}\n\n${analyticsText(crmAnalytics(stateRef.current))}\n\n${projectionText(computeProjections(stateRef.current))}\n\nCRM DATA:\n${crmDigest(stateRef.current)}\n\nCONVERSATION:\n${convo}${scratch}\n\n${lastRound ? "No more tool rounds — give your final JSON answer now from what you have." : resumeFrom && round === 0 ? "Last time you stopped at the round limit; the rounds above are what you'd found. Carry on from there — tool_calls for what's still to check, or the final answer." : "Reply to the last user message as JSON (tool_calls to look things up, or the final answer)."}`,
           });
           const parsed = parseAgentReply(raw);
           /* meant as JSON but unreadable: asked again, never shown raw */
           if (parsed.unreadable) throw new Error("The AI's reply wasn't readable JSON");
-          if (!parsed.working && !parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.report && !parsed.nurtureReport && !parsed.rejReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan && !parsed.objections && !parsed.whatIf) throw new Error("Empty reply.");
+          if (!parsed.working && !parsed.reply && !parsed.actions.length && !parsed.review && !parsed.research && !parsed.finds.length && !parsed.tools.length && !parsed.leadocean && !parsed.loAdd && !parsed.loPhones && !parsed.treg && !parsed.report && !parsed.nurtureReport && !parsed.rejReport && !parsed.projReport && !parsed.nextSteps && !parsed.notesSearch && !parsed.dealCheck && !parsed.gamePlan && !parsed.objections && !parsed.whatIf) throw new Error("Empty reply.");
           return parsed;
         },
         { onAttempt: attemptNote(round ? `Reading records (round ${round + 1})…` : "Thinking…"), signal: abortRef.current?.signal }
@@ -34762,7 +36289,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       /* searches run here, against the live CRM, and show on a people card —
          a number asked for is a number delivered, or the shortfall said plainly */
       out.finds.forEach((fd) => push(null, foundMessage(stateRef.current, fd.criteria, { title: typeof fd.title === "string" ? fd.title : "", sort: typeof fd.sort === "string" ? fd.sort : "" })));
-      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.nextSteps && !out.notesSearch && !out.dealCheck && !out.gamePlan && !out.objections) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
+      if (!out.review && !out.research && !out.segment && !out.drafts && !out.leadocean && !out.loPhones && !out.treg && !out.nextSteps && !out.notesSearch && !out.dealCheck && !out.gamePlan && !out.objections) notify("done", out.actions.length ? `CRM assistant has ${out.actions.length} ${out.actions.length === 1 ? "change" : "changes"} for you to approve` : "CRM assistant replied");
       /* the model asked to read the detail — run the first batch straight away */
       if (out.review) await runReview({ focus: out.review.focus || history[history.length - 1]?.text, scope: out.review.scope || {}, only: out.review.only, label: out.review.label, changes: out.review.changes === true }, next);
       if (out.segment) await runSegment(out.segment);
@@ -34811,6 +36338,10 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
         if (findAndAdd) job.offerAdd = true;
         await runLeadOcean(job);
       }
+      /* mobiles for people already in the CRM */
+      if (out.loPhones) await runLoPhones(loPhonesJob(stateRef.current, out.loPhones));
+      /* Treg: the card asks first */
+      if (out.treg) await askTreg(tregNewJob(stateRef.current, out.treg));
     } catch (e) {
       if (isAbort(e)) {
         push(history, { role: "assistant", stopped: true, text: "■ Stopped.", retry: { kind: "chat" } });
@@ -34895,7 +36426,7 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
     });
 
   const showOlder = () => setOlderShown((n) => n + AGENT_RECENT);
-  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, loWiden, keepGoing: () => send("Keep going"), showFind, refreshFound, draftFor, nsCarryOn, nsRedo, nsAgain, nqCarryOn, nqReadRest, nqShowList, obCarryOn, obRerun, holdMenu: setHoldMenu });
+  const h = Object.assign(handlersRef.current, { retry, onApply, onOpenRecord, draftEmailsFor, guard, commit, runDrafts, reviewNext, reviewAgain, reviewCarryOn, researchNext, onUndo, setPicks, msgsRef, showOlder, loMore, loEnableAndRun, loWiden, loPhonesGo, loPhonesSaved, tregAsk, tregGo, tregDecline, tregRecheck, tregSaved, tregAdded, keepGoing: () => send("Keep going"), showFind, refreshFound, draftFor, nsCarryOn, nsRedo, nsAgain, nqCarryOn, nqReadRest, nqShowList, obCarryOn, obRerun, holdMenu: setHoldMenu });
   /* Closing only hides the panel: it stays mounted, so a review or research
      run keeps going in the background and reports back when it's done. */
   if (!open) return null;
@@ -35299,7 +36830,7 @@ async function draftEmailRun(st, rows, { ask, ref = "best", onDraft, onError, on
             ),
           { tries: 2 }
         );
-        out.drafts.forEach((d) => onDraft?.(d.id, { subject: d.subject, body: d.body, basedOn: `${d.basedOn || "their notes"}${g.ref ? ` · modelled on “${g.ref.title || "your Copy library email"}”` : ""}`, purpose: g.purpose }));
+        out.drafts.forEach((d) => onDraft?.(d.id, { subject: d.subject, body: d.body, basedOn: `${d.basedOn || "their notes"}${g.ref ? ` · modelled on “${g.ref.title || "your Copy library email"}”` : ""}`, purpose: g.purpose, copyId: g.ref?.id || "" }));
         out.missing.forEach((id) => onError?.(id, "No draft came back for them — try again"));
       } catch (e) {
         ids.forEach((id) => onError?.(id, e?.message || "the request failed"));
@@ -38362,6 +39893,536 @@ function ObjectionsCard({ m, state, busy, h, latest, canUndo }) {
     </div>
   );
 }
+/* 📱 mobiles found for people already in the CRM: each with what LeadOcean
+   holds — a mobile (ticked), an office line (yours to tick), flagged
+   do-not-call (never offered), or nothing — and Save for the ticked ones */
+/* Treg's credit, as a bar: what's left of the credit in use, and — while a
+   request waits for your OK — the striped part it may take */
+function TregBar({ bal, reserveMicro = 0, spentMicro = 0, bare = false }) {
+  if (!bal) return null;
+  const b = tregBarOf(bal, { reserveMicro });
+  const pct = Math.round(b.pct * 1000) / 10;
+  const resPct = Math.round(b.reservePct * 1000) / 10;
+  const usd = (m) => Math.round(m / 1e4) / 100;
+  const stripes = `repeating-linear-gradient(135deg, ${C.amber} 0 3px, ${C.amber}66 3px 6px)`;
+  return (
+    <div data-treg-bar style={{ margin: "7px 0 3px" }}>
+      <div
+        role="progressbar"
+        aria-label="Treg credit left"
+        aria-valuemin={0}
+        aria-valuemax={usd(b.total)}
+        aria-valuenow={usd(b.now)}
+        aria-valuetext={`${tregUsd(b.now)} left of ${tregUsd(b.total)}${reserveMicro ? `, this request up to ${tregUsd(b.reserve)}` : ""}`}
+        title={`${tregUsd(b.now)} of ${tregUsd(b.total)} Treg credit left${reserveMicro ? ` — this request may use up to ${tregUsd(b.reserve)}` : spentMicro ? ` — this request used ${tregUsd(spentMicro)}` : ""}`}
+        style={{ position: "relative", height: 8, borderRadius: 4, background: C.panelEdge, overflow: "hidden" }}
+      >
+        <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${pct}%`, background: C.green, borderRadius: 4, transition: "width .3s" }} />
+        {resPct > 0 && <div data-treg-reserve style={{ position: "absolute", top: 0, bottom: 0, left: `${Math.max(0, pct - resPct)}%`, width: `${resPct}%`, background: stripes, borderLeft: `2px solid ${C.panel}`, borderRadius: "0 4px 4px 0" }} />}
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 10.5, color: C.muted, marginTop: 4, flexWrap: "wrap", lineHeight: 1.4 }}>
+        <span data-treg-left>
+          <b style={{ color: C.ink }}>{tregUsd(b.now)}</b> of {tregUsd(b.total)} Treg credit left
+        </span>
+        {!bare && (
+          <span data-treg-this style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            {reserveMicro ? <span aria-hidden="true" style={{ width: 12, height: 7, borderRadius: 2, background: stripes, display: "inline-block" }} /> : null}
+            {reserveMicro ? `this request: up to ${tregUsd(reserveMicro)}` : `this request: ${tregUsd(spentMicro)}`}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+function TregCard({ m, state, busy, h }) {
+  const job = m.tg || {};
+  const [off, setOff] = useState(() => new Set());
+  const [on, setOn] = useState(() => new Set());
+  const [allNothing, setAllNothing] = useState(false);
+  const [done, setDone] = useState("");
+  const small = AGENT_SMALL_BTN;
+  /* a card left mid-run (the app closed) is shown as stopped, with what came back */
+  const stale = (job.status === "running" || job.status === "new") && !busy;
+  const running = (job.status === "running" || job.status === "new") && !stale;
+  const settled = ["done", "stopped", "error"].includes(job.status) || stale;
+  const capMicro = tregMicro(job.capUsd);
+  const byId = new Map((job.people || []).map((x) => [x.id, x]));
+  const saved = new Set(job.savedIds || []);
+  const caps = tregCaps(state);
+  const n = (job.people || []).length;
+  const head = job.kind === "search" ? "PEOPLE SEARCH" : job.kind === "emails" ? "WORK EMAILS" : "MOBILES";
+  /* ---- mobiles and emails: a row per person looked up ---- */
+  const valOf = (r) => (job.kind === "emails" ? (r.found === "email" ? r.email : "") : ["mobile", "phone", "office"].includes(r.found) ? r.phone : "");
+  /* ticked unless you untick it: a mobile, a number with no type given, an
+     email at their company under their name; the rest only when ticked */
+  const byDefault = (r) => (job.kind === "emails" ? r.found === "email" && !r.offDomain && r.same !== false : r.found === "mobile" || r.found === "phone");
+  const ORDER = job.kind === "emails" ? { email: 0 } : { mobile: 0, phone: 1, office: 2 };
+  const rows = (job.results || [])
+    .map((r) => ({ r, x: byId.get(r.id) || { id: r.id, name: "?" }, live: locateRecord(state, r.id) }))
+    .sort((a, b) => cmpRank([ORDER[a.r.found] ?? 9, byDefault(a.r) ? 0 : 1], [ORDER[b.r.found] ?? 9, byDefault(b.r) ? 0 : 1]));
+  const some = rows.filter((y) => !!valOf(y.r));
+  const nothing = rows.filter((y) => !valOf(y.r));
+  const kept = (y) => {
+    const v = valOf(y.r);
+    if (!v || y.live?.kind !== "contact") return false;
+    return job.kind === "emails" ? loEmailOf(y.live.c.email) === v : samePhone(y.live.c.phone, v);
+  };
+  const picked = some.filter((y) => !saved.has(y.r.id) && (byDefault(y.r) ? !off.has(y.r.id) : on.has(y.r.id)));
+  const toggle = (r) => {
+    const set = byDefault(r) ? setOff : setOn;
+    set((s0) => {
+      const s1 = new Set(s0);
+      if (s1.has(r.id)) s1.delete(r.id);
+      else s1.add(r.id);
+      return s1;
+    });
+  };
+  const looked = (job.looked || []).filter((id) => !saved.has(id));
+  const save = () => {
+    const keep = new Set(picked.map((y) => y.r.id));
+    const res = new Map((job.results || []).map((r) => [r.id, r]));
+    const marks = looked.filter((id) => !keep.has(id)).map((id) => ({ id, found: valOf(res.get(id) || {}) ? "declined" : res.get(id)?.found || "none" }));
+    let action;
+    if (job.kind === "emails") action = { type: "save_emails", emails: picked.map(({ r }) => ({ id: r.id, email: r.email, verified: r.verified, confidence: r.confidence, via: r.via })), looked: marks };
+    else action = { type: "save_phones", source: "Treg", phones: picked.map(({ r, x }) => ({ id: r.id, phone: r.phone, kind: r.found, gap: x.gap || "none", via: r.via })), looked: marks };
+    const word = job.kind === "emails" ? "email" : "number";
+    const c = picked.length;
+    const ok = h.onApply([action], c ? `🔎 ${c} ${c === 1 ? word : `${word}s`} saved from Treg` : "🔎 Marked as looked up in Treg");
+    if (ok) {
+      h.tregSaved(job.id, [...looked, ...picked.map((y) => y.r.id)]);
+      setDone(c ? `✓ Saved ${c} ${c === 1 ? word : `${word}s`}` : `✓ Marked — they won't be looked up in Treg again for a month`);
+    }
+  };
+  /* the ones just given a number or an email, ready for the call run or the email run */
+  const ready = some.filter((y) => saved.has(y.r.id) && kept(y)).map((y) => y.live);
+  const callable = job.kind === "emails" ? [] : ready.filter((x) => hasPhone(x.c) && x.c.status !== "closed" && !isDnc(x.c, x.acc) && !cantReachOf(x.c) && !(state.callSession || []).includes(x.c.id));
+  const mailable = job.kind === "emails" ? ready.filter((x) => x.c.status !== "closed" && !isDne(x.c, x.acc)) : [];
+  const nameOf = (y) => (y.live ? <RecordLink id={y.r.id} onOpen={(z) => h.onOpenRecord(z)}>{y.x.name}</RecordLink> : <span style={{ fontWeight: 700 }}>{y.x.name}</span>);
+  /* ---- search: a row per person found ---- */
+  const idx = job.kind === "search" ? crmPeopleIndexCached(state) : null;
+  const srows = (job.rows || []).map((p) => {
+    const l = tregLead(p);
+    const added = p.cid ? locateRecord(state, p.cid) : null;
+    const m0 = idx ? crmMatch(idx, l) : { person: null, company: null };
+    const there = added ? { kind: "contact", id: p.cid } : m0.person;
+    const blocked = !there && loBlocked(m0.company);
+    return { p, l, there, blocked, can: !there && !blocked && !!p.company };
+  });
+  const [skip, setSkip] = useState(() => new Set());
+  const spick = srows.filter((y) => y.can && !skip.has(y.p.cid));
+  const addNow = () => {
+    const leads = spick.map((y) => ({ ...y.l, contactId: y.p.cid, accountId: y.p.aid }));
+    const ok = h.onApply([{ type: "import_leads", leads, list: job.list || "", source: job.label || tregSearchWords(job.spec), via: "treg" }], `🔎 ${leads.length} added from Treg`);
+    if (ok) {
+      h.tregAdded(job.id, leads.map((l) => l.contactId));
+      setDone(`✓ Added ${leads.length} to Flight Deck${job.list ? ` (${job.list})` : ""}`);
+    }
+  };
+  const addedLive = (job.addedIds || []).map((id) => locateRecord(state, id)).filter((x) => x?.kind === "contact");
+  const needPhone = addedLive.filter((x) => !hasPhone(x.c)).map((x) => x.c.id);
+  const needEmail = addedLive.filter((x) => !loEmailOf(x.c.email)).map((x) => x.c.id);
+  const what =
+    job.kind === "search"
+      ? `Find up to ${job.spec?.limit || 25} people: ${tregSearchWords(job.spec)}${job.list ? ` — to add to ${job.list}` : ""}.`
+      : job.kind === "emails"
+      ? `Look up a work email for ${n} ${n === 1 ? "contact" : "contacts"} with none — by LinkedIn profile, or their name and company website.`
+      : `Look up ${n} ${n === 1 ? "person" : "people"} with ${loGapWords(job.gaps)} for a mobile — by LinkedIn profile, email, or name and company website.`;
+  const left = [job.noKey?.length ? `${job.noKey.length} with nothing to find them by, left out` : "", job.recent ? `${job.recent} looked up in Treg in the last ${TREG_RECHECK} days, left out` : "", job.skipped ? `${job.skipped} marked ${job.kind === "emails" ? "do-not-email" : "do-not-call"}, left out` : "", job.waiting?.length ? `${job.waiting.length} more after these` : ""].filter(Boolean);
+  const low = job.bal && job.bal.startMicro < job.budgetMicro;
+  return (
+    <div data-treg-card={job.id} data-treg-status={job.status} data-treg-kind={job.kind} style={{ marginTop: 8, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 8, whiteSpace: "normal" }}>
+      <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        TREG · {head}
+        {job.kind !== "search" && n ? (job.status === "ask" || job.status === "declined" ? ` · ${n} ${n === 1 ? "PERSON" : "PEOPLE"}` : ` · ${(job.looked || []).length} OF ${n} LOOKED UP`) : ""}
+        {job.label ? ` · ${job.label.toUpperCase()}` : ""}
+      </div>
+      {job.status === "ask" && (
+        <div data-treg-ask style={{ marginTop: 4 }}>
+          <div style={{ fontSize: 12, color: C.ink, lineHeight: 1.5 }}>{what}</div>
+          {left.length > 0 && <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>{left.join(" · ")}.</div>}
+          <div data-treg-cost style={{ fontSize: 12.5, color: C.ink, fontWeight: 800, marginTop: 6 }}>
+            Costs up to {tregUsd(job.budgetMicro)}
+          </div>
+          <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>
+            {job.kind === "search" ? `One search, capped at ${tregUsd(capMicro)} — most providers charge per person returned.` : `At most ${tregUsd(capMicro)} a person, and only when Treg finds one — misses are free.`} Nothing is spent until you approve. The cap is in Settings → AI drafting → Treg.
+          </div>
+          {job.bal ? <TregBar bal={job.bal} reserveMicro={job.budgetMicro} /> : job.balError ? null : <div style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>Checking your Treg balance…</div>}
+          {job.balError && <div data-treg-balerr style={{ fontSize: 11, color: C.amber, lineHeight: 1.45, marginTop: 6 }}>⚠ {job.balError}</div>}
+          {low && <div style={{ fontSize: 11, color: C.amber, lineHeight: 1.45 }}>⚠ Your balance is less than the most this could cost — Treg stops it when the balance runs out.</div>}
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+            <button data-treg-approve onClick={() => h.tregGo(job.id)} disabled={!!busy || !job.bal} style={{ ...small, color: C.bg, background: job.bal ? C.green : C.panelEdge, borderColor: job.bal ? C.green : C.panelEdge, fontWeight: 700, opacity: busy || !job.bal ? 0.55 : 1 }}>
+              ✓ Approve — spend up to {tregUsd(job.budgetMicro)}
+            </button>
+            <button data-treg-decline onClick={() => h.tregDecline(job.id)} disabled={!!busy} style={{ ...small, opacity: busy ? 0.5 : 1 }}>
+              Not now
+            </button>
+            {job.balError && (
+              <button data-treg-recheck onClick={() => h.tregRecheck(job.id)} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+                Check again
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {job.status === "declined" && (
+        <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45, marginTop: 4 }}>
+          Not run — nothing spent.{" "}
+          <button data-treg-reopen onClick={() => h.tregRecheck(job.id)} disabled={!!busy} style={{ background: "none", border: "none", padding: 0, color: C.blue, fontSize: 11, cursor: "pointer", fontFamily: "inherit" }}>
+            Ask me again
+          </button>
+        </div>
+      )}
+      {(running || settled) && job.bal && <TregBar bal={running ? { ...job.bal, nowMicro: Math.max(0, (job.bal.startMicro || 0) - (job.spentMicro || 0)) } : job.bal} spentMicro={job.spentMicro} />}
+      {job.kind !== "search" &&
+        some.map((y) => {
+          const { r, x } = y;
+          const has = kept(y);
+          const can = !saved.has(r.id);
+          const ticked = picked.some((p) => p.r.id === r.id);
+          return (
+            <div key={r.id} data-treg-row={r.id} data-treg-found={r.found} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}`, marginTop: 5 }}>
+              {has ? (
+                <span title="Saved on their record" style={{ color: C.green, fontSize: 12, width: 14, flexShrink: 0, textAlign: "center" }}>
+                  ✓
+                </span>
+              ) : can ? (
+                <input type="checkbox" checked={ticked} onChange={() => toggle(r)} aria-label={`Save ${x.name}'s ${job.kind === "emails" ? "email" : "number"}`} disabled={running} style={{ marginTop: 3, flexShrink: 0, accentColor: C.blue }} />
+              ) : (
+                <span style={{ width: 14, flexShrink: 0 }} />
+              )}
+              <div style={{ minWidth: 0, flex: 1, fontSize: 12, lineHeight: 1.45 }}>
+                <div>
+                  {nameOf(y)}
+                  <span style={{ color: C.muted }}> — {x.company}</span>
+                </div>
+                <div style={{ fontSize: 11, overflowWrap: "anywhere" }}>
+                  {job.kind === "emails" ? (
+                    <span style={{ fontFamily: mono, color: C.blue }}>✉ {r.email}</span>
+                  ) : (
+                    <span style={{ fontFamily: mono, color: r.found === "office" ? C.muted : C.blue }}>
+                      {r.found === "office" ? "☎" : "📱"} {r.phone}
+                    </span>
+                  )}
+                  <span style={{ color: C.muted }}>
+                    {job.kind === "emails" ? (r.verified ? " · ✓ verified" : r.confidence !== null && r.confidence !== undefined ? ` · ${Math.round(r.confidence * 100)}% sure` : " · not verified") : r.found === "mobile" ? " · mobile" : r.found === "office" ? ` · ${r.lineType || "office line"}` : " · type not given"}
+                    {x.gap && x.gap !== "none" && x.old ? ` · instead of ${x.old}${x.gap === "bad" ? " (didn't work)" : " (office)"}` : ""}
+                    {r.via ? ` · via ${r.via}` : ""}
+                  </span>
+                  {has && <span style={{ color: C.green }}> · saved</span>}
+                  {!has && saved.has(r.id) && <span style={{ color: C.muted }}> · not saved</span>}
+                </div>
+                {!saved.has(r.id) && job.kind === "emails" && r.offDomain && <div style={{ fontSize: 10.5, color: C.amber }}>⚠ Not at their company&apos;s website — check it&apos;s their work address before you tick it</div>}
+                {!saved.has(r.id) && job.kind === "emails" && r.same === false && r.name && <div style={{ fontSize: 10.5, color: C.amber }}>⚠ Treg has this address under {r.name} — check it&apos;s them before you tick it</div>}
+              </div>
+            </div>
+          );
+        })}
+      {job.kind !== "search" && nothing.length > 0 && (
+        <div data-treg-nothing style={{ fontSize: 11, color: C.muted, lineHeight: 1.6, padding: "5px 0 0", borderTop: `1px solid ${C.panelEdge}`, marginTop: 5 }}>
+          Nothing new in Treg for {nothing.length}:{" "}
+          {(allNothing ? nothing : nothing.slice(0, 4)).map((y, i, list) => (
+            <span key={y.r.id} data-treg-row={y.r.id} data-treg-found={y.r.found} title={y.r.found === "capped" ? "Nobody who has it charges under your cap — nothing spent" : y.r.found === "known" ? "Treg only had the number you already have" : "Treg had nothing"}>
+              <span style={{ whiteSpace: "nowrap" }}>
+                {nameOf(y)}
+                {i < list.length - 1 ? "," : ""}
+              </span>
+              {i < list.length - 1 ? " " : ""}
+            </span>
+          ))}
+          {nothing.length > 4 && " "}
+          {nothing.length > 4 && (
+            <button data-treg-nothing-more onClick={() => setAllNothing(!allNothing)} style={{ background: "none", border: "none", padding: 0, color: C.blue, fontSize: 11, cursor: "pointer", fontFamily: "inherit" }}>
+              {allNothing ? "show fewer" : `+${nothing.length - 4} more`}
+            </button>
+          )}
+        </div>
+      )}
+      {job.kind === "search" &&
+        srows.map((y) => {
+          const { p } = y;
+          const ticked = y.can && !skip.has(p.cid);
+          return (
+            <div key={p.cid || p.name} data-treg-person={p.cid} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}`, marginTop: 5 }}>
+              {y.can ? (
+                <input
+                  type="checkbox"
+                  checked={ticked}
+                  onChange={() =>
+                    setSkip((s0) => {
+                      const s1 = new Set(s0);
+                      if (s1.has(p.cid)) s1.delete(p.cid);
+                      else s1.add(p.cid);
+                      return s1;
+                    })
+                  }
+                  aria-label={`Add ${p.name}`}
+                  style={{ marginTop: 3, flexShrink: 0, accentColor: C.blue }}
+                />
+              ) : (
+                <span style={{ width: 14, flexShrink: 0, color: C.green, fontSize: 12, textAlign: "center" }}>{y.there ? "✓" : ""}</span>
+              )}
+              <div style={{ minWidth: 0, flex: 1, fontSize: 12, lineHeight: 1.45 }}>
+                <div>
+                  {y.there ? <RecordLink id={y.there.id} onOpen={(z) => h.onOpenRecord(z)}>{p.name}</RecordLink> : <span style={{ fontWeight: 700 }}>{p.name}</span>}
+                  {p.linkedin && (
+                    <a href={p.linkedin} target="_blank" rel="noopener noreferrer" style={{ color: C.blue, fontSize: 11, marginLeft: 6 }}>
+                      in
+                    </a>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, color: C.muted, overflowWrap: "anywhere" }}>
+                  {[p.title, p.company ? `${p.company}${p.domain ? ` (${p.domain})` : ""}` : "", p.location].filter(Boolean).join(" · ")}
+                </div>
+                {p.email && <div style={{ fontSize: 11, fontFamily: mono, color: C.blue, overflowWrap: "anywhere" }}>✉ {p.email}{p.emailStatus ? ` · ${p.emailStatus}` : ""}</div>}
+                {y.there && <div style={{ fontSize: 10.5, color: C.green }}>✓ In Flight Deck</div>}
+                {!y.there && y.blocked && <div style={{ fontSize: 10.5, color: C.amber }}>Their company is marked {y.blocked} — not added</div>}
+                {!y.there && !y.blocked && !p.company && <div style={{ fontSize: 10.5, color: C.muted }}>No company given — can&apos;t be added</div>}
+              </div>
+            </div>
+          );
+        })}
+      {job.kind === "search" && job.status === "done" && !(job.rows || []).length && <div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>Treg found nobody for that — try a broader title, or describe the people in words.</div>}
+      {job.status === "error" && <div style={{ fontSize: 11, color: C.red, lineHeight: 1.45, marginTop: 4 }}>⚠ {job.error}</div>}
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+        {job.kind !== "search" && !running && settled && (picked.length > 0 || looked.length > 0) && (
+          <button data-treg-save onClick={save} disabled={!!busy} style={{ ...small, color: C.bg, background: picked.length ? C.green : C.panelEdge, borderColor: picked.length ? C.green : C.panelEdge, opacity: busy ? 0.5 : 1 }}>
+            {picked.length ? `✓ Save ${picked.length} ${job.kind === "emails" ? (picked.length === 1 ? "email" : "emails") : picked.length === 1 ? "number" : "numbers"}` : "Mark them looked up"}
+          </button>
+        )}
+        {callable.length > 0 && (
+          <button
+            data-treg-run
+            onClick={() => {
+              if (h.onApply([{ type: "add_to_run", contactIds: callable.map((x) => x.c.id) }], `☎ ${callable.length} added to the call run`)) setDone(`☎ ${callable.length} in the call run`);
+            }}
+            disabled={!!busy}
+            style={{ ...small, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}
+          >
+            ☎ Add {callable.length} to the call run
+          </button>
+        )}
+        {mailable.length > 0 && !done.startsWith("✉") && (
+          <button
+            data-treg-emailrun
+            onClick={() => {
+              if (h.onApply([{ type: "add_to_email_run", ids: mailable.map((x) => x.c.id) }], `✉ ${mailable.length} added to the email run`)) setDone(`✉ ${mailable.length} in the email run`);
+            }}
+            disabled={!!busy}
+            style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}
+          >
+            ✉ Add {mailable.length} to the email run
+          </button>
+        )}
+        {job.kind !== "search" && !running && job.status === "done" && (job.waiting || []).length > 0 && (
+          <button data-treg-more onClick={() => h.tregAsk({ kind: job.kind, ids: job.waiting, include: job.gaps || undefined, label: job.label })} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            Look up {Math.min(TREG_MAX_PEOPLE, job.waiting.length)} more
+          </button>
+        )}
+        {job.kind === "search" && job.status === "done" && spick.length > 0 && (
+          <button data-treg-add onClick={addNow} disabled={!!busy} style={{ ...small, color: C.bg, background: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}>
+            + Add {spick.length} to Flight Deck{job.list ? ` (${job.list})` : ""}
+          </button>
+        )}
+        {job.kind === "search" && needPhone.length > 0 && (
+          <button data-treg-follow="phones" onClick={() => h.tregAsk({ kind: "phones", ids: needPhone, label: job.label || "people just added" })} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            📱 Find their mobiles (up to {tregUsd(needPhone.length * tregMicro(caps.phone))})
+          </button>
+        )}
+        {job.kind === "search" && needEmail.length > 0 && (
+          <button data-treg-follow="emails" onClick={() => h.tregAsk({ kind: "emails", ids: needEmail, label: job.label || "people just added" })} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            ✉ Find their emails (up to {tregUsd(needEmail.length * tregMicro(caps.email))})
+          </button>
+        )}
+      </div>
+      {done && <div style={{ fontSize: 11, color: C.green, marginTop: 4 }}>{done}</div>}
+    </div>
+  );
+}
+function LoPhonesCard({ m, state, busy, h, loOn }) {
+  const job = m.lp || {};
+  const [off, setOff] = useState(() => new Set());
+  const [on, setOn] = useState(() => new Set());
+  const [all, setAll] = useState(false);
+  const [allNothing, setAllNothing] = useState(false);
+  const [done, setDone] = useState("");
+  const [toTreg, setToTreg] = useState(false);
+  const small = AGENT_SMALL_BTN;
+  const running = (job.status === "running" || job.status === "new") && !!busy;
+  const byId = new Map((job.people || []).map((x) => [x.id, x]));
+  /* handled: looked up and dealt with on this card (saved, or marked) */
+  const saved = new Set(job.savedIds || []);
+  /* the numbers first — mobiles, then office lines — and the ones LeadOcean
+     had nothing for folded into one line */
+  const LP_ORDER = { mobile: 0, office: 1, dnc: 2, known: 3 };
+  const rows = (job.results || [])
+    .map((r) => ({ r, x: byId.get(r.id) || { id: r.id, name: "?" }, live: locateRecord(state, r.id) }))
+    .sort((a, b) => cmpRank([LP_ORDER[a.r.found] ?? 4, a.r.same === false ? 1 : 0], [LP_ORDER[b.r.found] ?? 4, b.r.same === false ? 1 : 0]));
+  const nothing = rows.filter(({ r }) => r.found === "none" || r.found === "notfound");
+  const some = rows.filter(({ r }) => r.found !== "none" && r.found !== "notfound");
+  /* the ones LeadOcean had nothing new for, still without a better number:
+     Treg's other providers may have one */
+  const tryTreg = rows.filter(({ r, x, live }) => ["none", "notfound", "known"].includes(r.found) && live?.kind === "contact" && (x.gap && x.gap !== "none" ? samePhone(live.c.phone, x.old) : !hasPhone(live.c))).map(({ r }) => r.id);
+  /* a mobile is ticked unless you untick it; an office line, or a name
+     LeadOcean has differently, only when you tick it */
+  const pickable = (r) => (r.found === "mobile" && r.mobile) || (r.found === "office" && r.phone);
+  const picked = rows.filter(({ r }) => pickable(r) && !saved.has(r.id) && (r.found === "mobile" && r.same !== false ? !off.has(r.id) : on.has(r.id)));
+  const toggle = (r) => {
+    const def = r.found === "mobile" && r.same !== false;
+    const set = def ? setOff : setOn;
+    set((s0) => {
+      const s1 = new Set(s0);
+      if (s1.has(r.id)) s1.delete(r.id);
+      else s1.add(r.id);
+      return s1;
+    });
+  };
+  const looked = (job.looked || []).filter((id) => !saved.has(id));
+  const numOf = (r) => (r.found === "mobile" ? r.mobile : r.found === "office" ? r.phone : "");
+  /* the number found is the one on their record now */
+  const kept = ({ r, live }) => !!numOf(r) && live?.kind === "contact" && samePhone(live.c.phone, numOf(r));
+  const save = () => {
+    const phones = picked.map(({ r, x }) => ({ id: r.id, phone: r.found === "mobile" ? r.mobile : r.phone, kind: r.found === "mobile" ? "mobile" : "office", gap: x.gap }));
+    const kept = new Set(phones.map((p) => p.id));
+    const res = new Map((job.results || []).map((r) => [r.id, r.found]));
+    const marks = looked.filter((id) => !kept.has(id)).map((id) => ({ id, found: ["mobile", "office"].includes(res.get(id)) ? "declined" : res.get(id) || "none" }));
+    const n = h.onApply([{ type: "save_phones", phones, looked: marks }], phones.length ? `📱 ${phones.length} ${phones.length === 1 ? "number" : "numbers"} saved from LeadOcean` : "📱 Marked as looked up");
+    if (n) {
+      h.loPhonesSaved(job.id, [...looked, ...phones.map((p) => p.id)]);
+      setDone(phones.length ? `✓ Saved ${phones.length} ${phones.length === 1 ? "number" : "numbers"}` : "✓ Marked — they won't be looked up again for a month");
+    }
+  };
+  /* the ones just given a number, ready to call */
+  const callable = rows
+    .filter((y) => saved.has(y.r.id) && kept(y))
+    .map(({ live }) => live)
+    .filter((x) => x?.kind === "contact" && hasPhone(x.c) && x.c.status !== "closed" && !isDnc(x.c, x.acc) && !cantReachOf(x.c) && !(state.callSession || []).includes(x.c.id));
+  const shown = all ? some : some.slice(0, 30);
+  const nameOf = ({ r, x, live }) => (live ? <RecordLink id={r.id} onOpen={(y) => h.onOpenRecord(y)}>{x.name}</RecordLink> : <span style={{ fontWeight: 700 }}>{x.name}</span>);
+  const left = (job.people || []).length - (job.looked || []).length;
+  return (
+    <div data-lp-card={job.id} data-lp-status={job.status} style={{ marginTop: 8, borderTop: `1px solid ${C.panelEdge}`, paddingTop: 8, whiteSpace: "normal" }}>
+      <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted }}>
+        LEADOCEAN · MOBILES · {(job.looked || []).length} OF {(job.people || []).length} LOOKED UP
+        {job.label ? ` · ${job.label.toUpperCase()}` : ""}
+      </div>
+      <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>
+        People with {loGapWords(job.gaps)}, found by their LinkedIn profile or email — one record each{job.records ? ` · ${job.records} used` : ""}.
+        {job.noKey?.length ? ` ${job.noKey.length} with neither, left out: ${job.noKey.slice(0, 4).join(", ")}${job.noKey.length > 4 ? "…" : ""}.` : ""}
+        {job.recent ? ` ${job.recent} looked up in the last ${LO_PHONES_RECHECK} days, left out.` : ""}
+        {job.dnc ? ` ${job.dnc} marked do-not-call, left out.` : ""}
+      </div>
+      {shown.map(({ r, x, live }) => {
+        const can = pickable(r) && !saved.has(r.id);
+        const has = kept({ r, live });
+        const ticked = picked.some((p) => p.r.id === r.id);
+        const num = r.found === "mobile" ? r.mobile : r.found === "office" ? r.phone : "";
+        return (
+          <div key={r.id} data-lp-row={r.id} data-lp-found={r.found} style={{ display: "flex", gap: 8, alignItems: "flex-start", padding: "5px 0", borderTop: `1px solid ${C.panelEdge}`, marginTop: 5 }}>
+            {has ? (
+              <span title="Saved on their record" style={{ color: C.green, fontSize: 12, width: 14, flexShrink: 0, textAlign: "center" }}>
+                ✓
+              </span>
+            ) : can ? (
+              <input type="checkbox" checked={ticked} onChange={() => toggle(r)} aria-label={`Save ${x.name}'s number`} disabled={running} style={{ marginTop: 3, flexShrink: 0, accentColor: C.blue }} />
+            ) : (
+              <span style={{ width: 14, flexShrink: 0 }} />
+            )}
+            <div style={{ minWidth: 0, flex: 1, fontSize: 12, lineHeight: 1.45 }}>
+              <div>
+                {nameOf({ r, x, live })}
+                <span style={{ color: C.muted }}> — {x.company}</span>
+              </div>
+              <div style={{ fontSize: 11 }}>
+                {r.found === "mobile" && <span style={{ fontFamily: mono, color: C.blue }}>📱 {r.mobile}</span>}
+                {r.found === "office" && (
+                  <span style={{ fontFamily: mono, color: C.muted }}>
+                    ☎ {r.phone} {r.phoneType ? `(${r.phoneType})` : "(not a mobile)"}
+                  </span>
+                )}
+                {r.found === "dnc" && <span style={{ color: C.amber }}>its mobile is flagged do-not-call — not offered</span>}
+                {r.found === "known" && <span style={{ color: C.muted }}>LeadOcean only has the number you already have{x.old ? ` (${x.old})` : ""}</span>}
+                {x.gap !== "none" && x.old && num && <span style={{ color: C.muted }}> · instead of {x.old}{x.gap === "bad" ? " (didn't work)" : " (office)"}</span>}
+                {has && <span style={{ color: C.green }}> · saved</span>}
+                {!has && num && saved.has(r.id) && <span style={{ color: C.muted }}> · not saved</span>}
+              </div>
+              {num && r.same === false && !saved.has(r.id) && <div style={{ fontSize: 10.5, color: C.amber }}>⚠ LeadOcean has this profile as {r.name} — check it&apos;s them before you tick it</div>}
+            </div>
+          </div>
+        );
+      })}
+      {some.length > 30 && (
+        <button onClick={() => setAll(!all)} style={{ ...small, marginTop: 4 }}>
+          {all ? "Show fewer" : `Show all ${some.length}`}
+        </button>
+      )}
+      {nothing.length > 0 && (
+        <div data-lp-nothing style={{ fontSize: 11, color: C.muted, lineHeight: 1.6, padding: "5px 0 0", borderTop: `1px solid ${C.panelEdge}`, marginTop: 5 }}>
+          Nothing in LeadOcean for {nothing.length}:{" "}
+          {(allNothing ? nothing : nothing.slice(0, 4)).map((y, i, list) => (
+            <span key={y.r.id} data-lp-row={y.r.id} data-lp-found={y.r.found} title={y.r.found === "notfound" ? "Not in LeadOcean" : "In LeadOcean, with no number"}>
+              <span style={{ whiteSpace: "nowrap" }}>
+                {nameOf(y)}
+                {i < list.length - 1 ? "," : ""}
+              </span>
+              {i < list.length - 1 ? " " : ""}
+            </span>
+          ))}
+          {nothing.length > 4 && " "}
+          {nothing.length > 4 && (
+            <button data-lp-nothing-more onClick={() => setAllNothing(!allNothing)} style={{ background: "none", border: "none", padding: 0, color: C.blue, fontSize: 11, cursor: "pointer", fontFamily: "inherit" }}>
+              {allNothing ? "show fewer" : `+${nothing.length - 4} more`}
+            </button>
+          )}
+        </div>
+      )}
+      {job.status === "error" && <div style={{ fontSize: 11, color: C.red, lineHeight: 1.45, marginTop: 4 }}>⚠ {job.error}</div>}
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+        {(job.status === "off" || ((job.status === "stopped" || job.status === "error") && left > 0)) && job.errorCode !== "no_key" && (
+          <button data-lp-go onClick={() => h.loPhonesGo(job.id)} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            {loOn ? "" : "🌊 Switch on & "}look up {job.status === "off" ? (job.people || []).length : left} {((job.status === "off" ? (job.people || []).length : left) === 1) ? "person" : "people"}
+          </button>
+        )}
+        {!running && job.status !== "off" && (picked.length > 0 || looked.length > 0) && (
+          <button data-lp-save onClick={save} disabled={!!busy} style={{ ...small, color: C.bg, background: picked.length ? C.green : C.panelEdge, borderColor: picked.length ? C.green : C.panelEdge, opacity: busy ? 0.5 : 1 }}>
+            {picked.length ? `✓ Save ${picked.length} ${picked.length === 1 ? "number" : "numbers"}` : "Mark them looked up"}
+          </button>
+        )}
+        {!running && job.status === "done" && (job.waiting || []).length > 0 && (
+          <button data-lp-more onClick={() => h.loPhonesGo(job.id, true)} disabled={!!busy} style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}>
+            {loOn ? "" : "🌊 Switch on & "}look up {Math.min(LO_PHONES_MAX, job.waiting.length)} more
+          </button>
+        )}
+        {!running && job.status === "done" && tryTreg.length > 0 && !toTreg && (
+          <button
+            data-lp-treg
+            onClick={() => {
+              setToTreg(true);
+              h.tregAsk({ kind: "phones", ids: tryTreg, include: job.gaps, label: "LeadOcean had nothing", from: "leadocean" });
+            }}
+            disabled={!!busy}
+            style={{ ...small, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}
+          >
+            🔎 Try Treg for {tryTreg.length} (up to {tregUsd(tryTreg.length * tregMicro(tregCaps(state).phone))})
+          </button>
+        )}
+        {callable.length > 0 && (
+          <button
+            data-lp-run
+            onClick={() => {
+              const n = h.onApply([{ type: "add_to_run", contactIds: callable.map((x) => x.c.id) }], `☎ ${callable.length} added to the call run`);
+              if (n) setDone(`☎ ${callable.length} in the call run`);
+            }}
+            disabled={!!busy}
+            style={{ ...small, color: C.green, borderColor: C.green, opacity: busy ? 0.5 : 1 }}
+          >
+            ☎ Add {callable.length} to the call run
+          </button>
+        )}
+      </div>
+      {done && <div style={{ fontSize: 11, color: C.green, marginTop: 4 }}>{done}</div>}
+    </div>
+  );
+}
 function LeadOceanCard({ m, state, busy, h, loOn }) {
   const job = m.lo || {};
   const leads = job.leads || [];
@@ -38553,6 +40614,54 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
           })()}
         </div>
       )}
+    </div>
+  );
+}
+/* Settings: the Treg key (this browser only), a free check that shows the
+   credit left, and the most a lookup may cost */
+function TregKeyField({ value, onChange, caps, onCap }) {
+  const [test, setTest] = useState({ busy: false, ok: false, text: "", bal: null });
+  const run = async () => {
+    const key = String(value || "").trim();
+    if (!key) return setTest({ busy: false, ok: false, text: "Paste your key first.", bal: null });
+    setTest({ busy: true, ok: false, text: "Checking…", bal: null });
+    try {
+      const b = await tregBalance({ key });
+      setTest({ busy: false, ok: true, text: `✓ Connected — ${tregUsd(b.balanceMicro)} left`, bal: { startMicro: b.balanceMicro, nowMicro: b.balanceMicro, totalMicro: b.totalMicro } });
+    } catch (e) {
+      setTest({ busy: false, ok: false, text: `⚠ ${e.message || "Couldn't check the key."}`, bal: null });
+    }
+  };
+  const capBox = (k, label) => (
+    <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: C.muted }}>
+      {label}
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+        $
+        <input type="number" min="0.001" max={TREG_CAP_MAX[k.toLowerCase()]} step="0.01" value={caps[k.toLowerCase()]} onChange={(e) => onCap(k)(e.target.value)} aria-label={`Most per ${label.toLowerCase()} (dollars)`} data-treg-cap={k.toLowerCase()} style={{ ...inputStyle, width: 72, padding: "6px 8px", fontSize: 12 }} />
+      </span>
+    </label>
+  );
+  return (
+    <div data-treg-settings style={{ marginTop: 4, paddingTop: 14, borderTop: `1px dashed ${C.panelEdge}`, marginBottom: 16 }}>
+      <div style={{ fontSize: 13, fontWeight: 800, color: C.ink, marginBottom: 4 }}>🔎 Treg</div>
+      <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, marginBottom: 8 }}>
+        Lets the CRM assistant find mobiles LeadOcean didn&apos;t have, work emails for contacts with none, and new people by title and company — through Treg&apos;s data providers, paid per hit from your Treg balance. Every request shows the most it can cost and waits for your OK. Make a key for Flight Deck in Treg — your team page → <b>+ Add agent</b>, name it flight-deck, role member — and paste its token here. It stays in this browser only.
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <input type="password" value={value} onChange={(e) => onChange(e.target.value)} placeholder="Treg key" autoComplete="off" aria-label="Treg key" style={{ ...inputStyle, fontFamily: mono, fontSize: 12, flex: 1 }} />
+        <button type="button" data-treg-test onClick={run} disabled={test.busy} style={{ background: "transparent", border: `1px solid ${C.blue}`, color: C.blue, borderRadius: 10, padding: "0 14px", fontSize: 12, fontWeight: 700, cursor: "pointer", opacity: test.busy ? 0.6 : 1, flexShrink: 0 }}>
+          Test
+        </button>
+      </div>
+      {test.text && <div style={{ fontSize: 11, color: test.ok ? C.green : test.busy ? C.muted : C.amber, marginTop: 6, lineHeight: 1.5 }}>{test.text}</div>}
+      {test.bal && <TregBar bal={test.bal} bare />}
+      <div style={{ fontSize: 11, color: C.muted, marginTop: 10, marginBottom: 4 }}>The most Treg may spend</div>
+      <div style={{ display: "flex", gap: 14, flexWrap: "wrap" }}>
+        {capBox("Phone", "Mobile")}
+        {capBox("Email", "Email")}
+        {capBox("Search", "Search")}
+      </div>
+      <div style={{ fontSize: 10.5, color: C.muted, lineHeight: 1.5, marginTop: 4 }}>Per person for a mobile or an email, per search for new people. Misses are free.</div>
     </div>
   );
 }
@@ -39144,7 +41253,7 @@ function EmailRunPanel({ st, run, isDesktop, work, onDraft, onDraftAll, onStop, 
               type="button"
               data-email-sent-btn
               onClick={() => {
-                onSent(r.id, d.subject || "");
+                onSent(r.id, d.subject || "", d.copyId || r.draft?.copyId || "");
                 setOpen(null);
                 setEdits((e) => {
                   const n = { ...e };
@@ -39344,7 +41453,7 @@ function FlowChart({ nodes, compact, selKey, onNode }) {
   const ends = nodes.filter((x) => x.kind === "won" || x.kind === "close");
   const body = nodes.filter((x) => x.kind !== "won" && x.kind !== "close");
   const node = (x, k, small = false) => {
-    const numbered = ["done", "step", "cadence", "plan"].includes(x.kind);
+    const numbered = ["done", "step", "seq", "cadence", "plan"].includes(x.kind);
     if (numbered) n++;
     const tone = x.tone || "end";
     const col = FLOW_TONE_C[tone] || C.muted;
@@ -39421,7 +41530,7 @@ const FLOW_FILTERS = [
   { key: "all", label: "All" },
 ];
 const FLOW_PAGE = 25;
-function FlowsPanel({ st, leads, isDesktop, onOpenCard, onLogCall, onUseSmart, onStopSmart, onAddStep, onMoveStep, onRemoveStep, onDoneStep, onWon, onCloseLead, onNurture, onGoEmails, onBooked, onHeld, onMoveMeeting, onProposal }) {
+function FlowsPanel({ st, leads, isDesktop, onOpenCard, onLogCall, onUseSmart, onStopSmart, onAddStep, onMoveStep, onRemoveStep, onDoneStep, onWon, onCloseLead, onNurture, onGoEmails, onBooked, onHeld, onMoveMeeting, onProposal, onOpenSequence = () => {} }) {
   const t = today();
   const counts = useMemo(() => {
     const k = { due: 0, active: 0, nurture: 0, won: 0, closed: 0, all: leads.length };
@@ -39513,7 +41622,7 @@ function FlowsPanel({ st, leads, isDesktop, onOpenCard, onLogCall, onUseSmart, o
         const over = plan.key === "won" || plan.key === "closed";
         const words = over ? "" : flowCountWords(cnt);
         const nextStep = nodes
-          .filter((x) => x.kind === "step" || x.kind === "cadence" || ((x.kind === "discovery" || x.kind === "meeting") && (x.tone === "next" || x.tone === "due")))
+          .filter((x) => x.kind === "step" || x.kind === "seq" || x.kind === "cadence" || ((x.kind === "discovery" || x.kind === "meeting") && (x.tone === "next" || x.tone === "due")))
           .sort((a, b) => String(a.date || "9999").localeCompare(String(b.date || "9999")))[0];
         const isOpen = open === l.id;
         const selNode = sel && sel.id === l.id ? sel.node : null;
@@ -39566,7 +41675,18 @@ function FlowsPanel({ st, leads, isDesktop, onOpenCard, onLogCall, onUseSmart, o
                 {selNode.kind === "more" && <div style={{ color: C.muted }}>Earlier touches — the whole history is on their card.</div>}
                 {selNode.kind === "plan" && <div style={{ color: C.muted }}>Planned — it starts once you&apos;ve reached them.</div>}
                 {selNode.kind === "cadence" && <div style={{ color: C.muted, marginBottom: 6 }}>A step of their call cadence — it&apos;s in Calls.</div>}
+                {selNode.kind === "seq" && <div style={{ color: C.muted, marginBottom: 6, lineHeight: 1.4 }}>Their sequence writes their emails — it goes in the day&apos;s brief for the AI in Chrome, or by hand from Emails.</div>}
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  {selNode.kind === "seq" && (
+                    <>
+                      <button type="button" data-flow-act="sequence" onClick={() => onOpenSequence(selNode.seqId)} style={{ ...FLOW_BTN, color: C.amber, borderColor: C.amber }}>
+                        ⧉ Open the sequence
+                      </button>
+                      <button type="button" data-flow-act="emails" onClick={onGoEmails} style={{ ...FLOW_BTN, color: C.blue, borderColor: C.blue }}>
+                        ✉ Send it from Emails
+                      </button>
+                    </>
+                  )}
                   {(selNode.kind === "cadence" || (selNode.kind === "step" && selNode.lane === "call") || (selNode.kind === "discovery" && (selNode.tone === "next" || selNode.tone === "due"))) && ch.call && (
                     <button type="button" data-flow-act="call" onClick={() => onLogCall(l)} style={{ ...FLOW_BTN, color: C.green, borderColor: C.green }}>
                       ☎ Log a call
@@ -39899,7 +42019,7 @@ function CrmNav({ items, active, onPick, isDesktop }) {
   );
 }
 
-function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, emailStatus, onEmailToggle, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark, onCantReach, onGamePlan }) {
+function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunToggle, emailStatus, onEmailToggle, onOpenSequence, onSeqStop, onClose, onOpenAccount, onCall, onHistory, onGraduate, onNurture, onMark, onCantReach, onGamePlan }) {
   const [pickingPlan, setPickingPlan] = useState(false);
   /* the whole activity list, over the card */
   const [activityAll, setActivityAll] = useState(false);
@@ -40157,6 +42277,28 @@ function ContactCardModal({ contact, company, accountId, runRec, inRun, onRunTog
             <EmailRunToggle id={(runRec?.c || c).id} status={emailStatus} onToggle={onEmailToggle} size="lg" style={{ flex: 1 }} />
           </div>
         )}
+        {/* their email sequence: where they are in it */}
+        {onOpenSequence &&
+          (() => {
+            const cc = runRec?.c || c;
+            const sq = seqStateOf(cc, runRec?.acc || null);
+            if (!sq) return null;
+            return (
+              <div data-card-seq={sq.live ? "live" : sq.end} style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8, padding: "7px 10px", border: `1px solid ${sq.live ? C.amber : C.panelEdge}`, borderRadius: 10, fontSize: 12, minWidth: 0 }}>
+                <span style={{ flex: 1, minWidth: 0, color: sq.live ? C.ink : C.muted, lineHeight: 1.4 }}>
+                  ⧉ {sq.name || "Sequence"} · {sq.live ? `email ${sq.step + 1} of ${sq.of || "?"} · ${seqNextWords(sq)}` : `${SEQ_END_WORDS[sq.end] || sq.end}${sq.sent.length ? ` · ${sq.sent.length} sent` : ""}`}
+                </span>
+                <button type="button" data-card-seq-open onClick={() => onOpenSequence(sq.id)} style={{ ...SEQ_BTN, padding: "3px 9px", fontSize: 11, color: C.amber }}>
+                  Open
+                </button>
+                {sq.live && onSeqStop && (
+                  <button type="button" data-card-seq-stop onClick={() => onSeqStop(cc.id)} style={{ ...SEQ_BTN, padding: "3px 9px", fontSize: 11, color: C.muted }}>
+                    Take out
+                  </button>
+                )}
+              </div>
+            );
+          })()}
         {/* the assistant writes the plan for the next conversation with them */}
         {onGamePlan && c.id && (
           <button
@@ -40345,9 +42487,93 @@ function CopyPickerModal({ purpose, options, label, onPick, onClose }) {
   );
 }
 
-function CopyDraftCard({ draft, onGrade, onEdit, onDelete, onUsed }) {
+/* ============================================================
+   COPY RESULTS
+   What each Copy email has done once it went out from Flight Deck: the
+   people it went to (sends carry the email they used) and who replied after
+   — a reply, a booked call, in talks or won. A reply counts for the last
+   email they got before it, so a follow-up that wins one gets the credit.
+   ============================================================ */
+function repliedOn(c) {
+  const hits = (Array.isArray(c?.history) ? c.history : []).filter((e) => e && e.kind === "status" && /→ (replied|discovery call|ongoing)\b/i.test(String(e.text || ""))).map((e) => String(e.at || "").slice(0, 10));
+  if (c?.sequence?.status === "replied" && c.sequence.endedAt) hits.push(String(c.sequence.endedAt));
+  return hits.filter(Boolean).sort();
+}
+function copyResults(st) {
+  const out = {};
+  (st?.accounts || []).forEach((acc) =>
+    (acc?.contacts || []).forEach((c) => {
+      if (!c || c.archivedAt || c.tombstoned) return;
+      const sends = (c.touchpoints || []).filter((x) => x && x.copyId).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+      if (!sends.length) return;
+      new Set(sends.map((x) => x.copyId)).forEach((id) => {
+        out[id] = out[id] || { sent: 0, replied: 0 };
+        out[id].sent++;
+      });
+      const reply = repliedOn(c).find((d) => d >= String(sends[0].date || ""));
+      if (!reply) return;
+      const last = sends.filter((x) => String(x.date || "") <= reply).slice(-1)[0];
+      if (last) out[last.copyId].replied++;
+    })
+  );
+  return out;
+}
+const COPY_SORTS = [
+  ["best", "Best first"],
+  ["replies", "Most replies"],
+  ["used", "Most used"],
+  ["newest", "Newest"],
+];
+/* ---- AI edits to a Copy email ----
+   Shorten it, give it a new angle, or write a B version to test against it —
+   placeholders kept exactly, so it still works for everyone. */
+const COPY_EDIT_SYSTEM = "You edit reusable sales email templates. Keep every [Placeholder] exactly as written. Never invent facts, numbers, clients or claims.";
+function copyEditPrompt(mode, f, st) {
+  const how =
+    mode === "shorten"
+      ? "Make it shorter and tighter — about half the words, the same ask, the same voice. Cut the throat-clearing first."
+      : mode === "angle"
+      ? "Rewrite it from a different angle — a new reason to reply and a different opening — with the same purpose, a similar length and the same voice."
+      : "Write a B version to A/B test against it: the same purpose and placeholders, a clearly different subject line and opening, a similar length.";
+  return `PURPOSE: ${copyPurposeLabel(f.purpose)}
+ABOUT THE SENDER: ${st?.settings?.aiPitch || "A designer offering design and creative services."}
+${how}
+- Keep every placeholder exactly as written where it belongs — [Company], [First name], [Position], [Hook], [Me], and any other [Bracketed] token in it.
+- No "I hope this finds you well", no buzzwords, no flattery.
+
+THE EMAIL:
+Subject: ${f.subject || "(none yet — write one)"}
+
+${f.body}
+
+Return exactly:
+Subject: <subject line>
+
+<body>`;
+}
+const splitSubjectBody = (raw) => {
+  const text = String(raw || "").trim();
+  const m = text.match(/^\s*Subject:\s*(.+)\n+/i);
+  return { subject: m ? m[1].trim() : "", body: (m ? text.slice(m[0].length) : text).trim() };
+};
+/* n weekdays from t, t first if it is one — how a big batch joining a
+   sequence is spread, a day's worth at a time */
+function weekdaysFrom(t, n) {
+  const out = [];
+  let d = t;
+  for (let guard = 0; out.length < Math.max(1, n) && guard < 400; guard++, d = addDays(d, 1)) {
+    const wd = new Date(`${d}T12:00:00Z`).getUTCDay();
+    if (wd !== 0 && wd !== 6) out.push(d);
+  }
+  return out;
+}
+
+/* one Copy email: its name, subject, a line of it, its grade, and what it's
+   done — sent from Flight Deck and replied to, and copied */
+function CopyDraftCard({ draft, res, onGrade, onEdit, onDelete, onUsed, onVariant, variantBusy }) {
   const [copied, setCopied] = useState(false);
   const [open, setOpen] = useState(false);
+  const [sure, setSure] = useState(false);
   const copy = () => {
     (navigator.clipboard?.writeText(draft.body) || Promise.reject()).then(
       () => {
@@ -40358,62 +42584,535 @@ function CopyDraftCard({ draft, onGrade, onEdit, onDelete, onUsed }) {
       () => {}
     );
   };
+  const sent = res?.sent || 0;
+  const replied = res?.replied || 0;
+  const icon = { background: "transparent", border: `1px solid ${C.panelEdge}`, color: C.muted, borderRadius: 7, minWidth: 30, height: 28, padding: "0 7px", cursor: "pointer", fontSize: 12, fontFamily: sans, fontWeight: 700, flexShrink: 0 };
   return (
-    <div style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "10px 12px", marginBottom: 6 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ fontSize: 13, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {draft.title || "Untitled"}
-            {draft.source === "ai" && <span style={{ fontFamily: mono, fontSize: 9, color: C.blue, marginLeft: 6 }}>AI</span>}
-          </div>
-          <div style={{ display: "flex", gap: 2, marginTop: 3 }}>
-            {[1, 2, 3, 4, 5].map((n) => (
-              <button
-                key={n}
-                onClick={() => onGrade(draft.id, n)}
-                title={`Grade ${n}/5`}
-                style={{ background: "transparent", border: "none", padding: "0 1px", cursor: "pointer", fontSize: 13, lineHeight: 1, color: n <= draft.grade ? C.amber : C.panelEdge }}
-              >
-                ★
-              </button>
-            ))}
-            <span style={{ fontFamily: mono, fontSize: 9, color: C.muted, marginLeft: 6, alignSelf: "center" }}>
-              {draft.timesUsed ? `used ${draft.timesUsed}×` : "unused"}
-            </span>
-          </div>
+    <div data-copy-card={draft.id} style={{ background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 10, padding: "8px 11px", minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+        <div style={{ flex: 1, minWidth: 0, fontSize: 13, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {draft.title || "Untitled"}
+          {draft.variantOf && <span style={{ fontFamily: mono, fontSize: 9, color: C.amber, marginLeft: 6 }}>A/B</span>}
+          {draft.source === "ai" && <span style={{ fontFamily: mono, fontSize: 9, color: C.blue, marginLeft: 6 }}>AI</span>}
         </div>
-        <button
-          onClick={copy}
-          title="Copy to clipboard"
-          style={{ background: "transparent", border: `1px solid ${copied ? C.green : C.panelEdge}`, color: copied ? C.green : C.muted, borderRadius: 8, width: 34, height: 34, cursor: "pointer", fontSize: 13, flexShrink: 0 }}
-        >
-          {copied ? "✓" : "⧉"}
-        </button>
+        <div style={{ display: "flex", gap: 1, flexShrink: 0 }}>
+          {[1, 2, 3, 4, 5].map((n) => (
+            <button key={n} type="button" onClick={() => onGrade(draft.id, n)} title={`Grade ${n}/5`} aria-label={`Grade ${n} of 5`} style={{ background: "transparent", border: "none", padding: "0 1px", cursor: "pointer", fontSize: 12, lineHeight: 1, color: n <= draft.grade ? C.amber : C.panelEdge }}>
+              ★
+            </button>
+          ))}
+        </div>
       </div>
-
+      <div data-copy-subject-line style={{ fontSize: 12, color: draft.subject ? C.ink : C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        ✉ {draft.subject || <em style={{ fontStyle: "normal" }}>No subject line — add one to start a sequence with it</em>}
+      </div>
       <div
         onClick={() => setOpen((v) => !v)}
-        style={{
-          fontSize: 12,
-          color: C.muted,
-          lineHeight: 1.55,
-          marginTop: 6,
-          cursor: "pointer",
-          whiteSpace: "pre-wrap",
-          ...(open ? {} : { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }),
-        }}
+        title={open ? "Fold it" : "Read it all"}
+        style={{ fontSize: 12, color: C.muted, lineHeight: 1.5, cursor: "pointer", whiteSpace: open ? "pre-wrap" : "normal", ...(open ? {} : { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }) }}
       >
         {draft.body || "Empty"}
       </div>
-
-      <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-        <Btn ghost onClick={onEdit} style={{ padding: "5px 10px", fontSize: 11 }}>
-          Edit
-        </Btn>
-        <Btn ghost onClick={onDelete} style={{ padding: "5px 10px", fontSize: 11 }}>
-          Delete
-        </Btn>
+      <div style={{ display: "flex", alignItems: "center", gap: 5, marginTop: 3 }}>
+        <span data-copy-stats style={{ flex: 1, minWidth: 0, fontFamily: mono, fontSize: 10, color: C.muted, lineHeight: 1.35 }}>
+          {sent ? (
+            <>
+              {sent} sent · <span style={{ color: replied ? C.green : C.muted }}>{replied} {replied === 1 ? "reply" : "replies"} ({Math.round((replied / sent) * 100)}%)</span>
+            </>
+          ) : (
+            "not sent from here yet"
+          )}
+          {draft.timesUsed ? ` · copied ${draft.timesUsed}×` : ""}
+        </span>
+        <button type="button" data-copy-copy onClick={copy} title="Copy the email" aria-label="Copy the email" style={{ ...icon, color: copied ? C.green : C.muted, borderColor: copied ? C.green : C.panelEdge }}>
+          {copied ? "✓" : "⧉"}
+        </button>
+        <button type="button" data-copy-edit onClick={onEdit} title="Edit — and shorten it or try a new angle with AI" aria-label="Edit" style={icon}>
+          ✎
+        </button>
+        <button type="button" data-copy-variant onClick={onVariant} disabled={variantBusy} title="Write a B version to test against it (AI)" aria-label="A/B variant" style={{ ...icon, opacity: variantBusy ? 0.5 : 1 }}>
+          {variantBusy ? "…" : "A/B"}
+        </button>
+        <button
+          type="button"
+          data-copy-del
+          onClick={() => {
+            if (!sure) {
+              setSure(true);
+              setTimeout(() => setSure(false), 2500);
+              return;
+            }
+            onDelete();
+          }}
+          title="Delete"
+          aria-label="Delete"
+          style={{ ...icon, color: sure ? C.red : C.muted, borderColor: sure ? C.red : C.panelEdge }}
+        >
+          {sure ? "Sure?" : "✕"}
+        </button>
       </div>
+    </div>
+  );
+}
+
+/* ============================================================
+   SEQUENCES — the tab in Copy
+   Today's emails and the brief for an AI in Chrome on top, then each
+   sequence: its steps (Copy emails and waits) and its people.
+   ============================================================ */
+const SEQ_BTN = { fontFamily: sans, fontSize: 12, fontWeight: 700, padding: "6px 11px", borderRadius: 8, border: `1px solid ${C.panelEdge}`, background: "transparent", color: C.ink, cursor: "pointer", whiteSpace: "nowrap", lineHeight: 1.3 };
+const SEQ_CARD = { background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 12, padding: "10px 12px", marginBottom: 10, minWidth: 0 };
+const SEQ_HEAD = { fontFamily: mono, fontSize: 10, letterSpacing: "0.22em", color: C.amber };
+const seqNextWords = (s, t = today()) => (!s?.next ? "" : s.next < t ? `${Math.round((new Date(t) - new Date(s.next)) / 86400000)}d late` : s.next === t ? "due today" : `next ${flowWhen(s.next, t)}`);
+const seqDays = (q) => q.steps.reduce((n, x, i) => n + (i ? x.wait : 0), 0);
+
+/* one email in today's batch: who, which email — open to read it all, change
+   it for them, or write their personal line */
+function SeqDayItem({ x, isDesktop, open, onToggle, onEditEmail, onSetHook, onOpenCard }) {
+  const [subject, setSubject] = useState(x.subject);
+  const [body, setBody] = useState(x.body);
+  const tplHook = x.tplHook;
+  useEffect(() => {
+    if (!open) {
+      setSubject(x.subject);
+      setBody(x.body);
+    }
+  }, [open, x.subject, x.body]);
+  const fixing = x.problems.length > 0;
+  return (
+    <div data-seq-item={x.code} data-seq-fix={fixing ? x.code : undefined} data-seq-ready={fixing ? undefined : x.code} style={{ border: `1px solid ${fixing ? C.red : open ? C.amber : C.panelEdge}`, borderRadius: 9, padding: "6px 9px", marginBottom: 5, background: C.bg, minWidth: 0 }}>
+      <div onClick={onToggle} style={{ cursor: "pointer", minWidth: 0, WebkitTapHighlightColor: "transparent" }}>
+        <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0, whiteSpace: "nowrap" }}>
+          <span style={{ fontFamily: mono, fontSize: 9, color: C.muted, flexShrink: 0 }}>{x.code}</span>
+          <span style={{ fontSize: 13, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", flexShrink: 0, maxWidth: "55%" }}>{x.name}</span>
+          <span style={{ fontSize: 11, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", minWidth: 0, flex: "1 1 auto" }}>{[x.company, isDesktop ? x.email : ""].filter(Boolean).join(" · ")}</span>
+          <span style={{ fontSize: 11, color: C.muted, flexShrink: 0 }}>{open ? "⌃" : "⌄"}</span>
+        </div>
+        <div style={{ fontSize: 11, color: fixing ? C.red : C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", marginTop: 1 }}>
+          {fixing ? `⚠ ${x.problems.join(" · ")}` : x.reply ? `↩ email ${x.k + 1} · reply to “${x.thread}”` : `✉ email ${x.k + 1} · ${x.subject}`}
+          <span style={{ color: C.muted }}>
+            {" "}
+            · {x.q.name}
+            {x.edited ? " · changed for them" : ""}
+            {x.skip ? ` · skipped ${x.skip.date === today() ? "today" : x.skip.date}: ${x.skip.why}` : ""}
+          </span>
+        </div>
+      </div>
+      {open && (
+        <div data-seq-item-editor style={{ marginTop: 7, display: "flex", flexDirection: "column", gap: 5 }}>
+          {tplHook && (
+            <label style={{ fontSize: 11, color: C.muted, display: "flex", flexDirection: "column", gap: 3 }}>
+              Their personal line — [Hook]
+              <input data-seq-hook defaultValue={x.c.hook || ""} key={`h-${x.c.id}-${x.c.hook || ""}`} onBlur={(e) => e.target.value.trim() !== String(x.c.hook || "").trim() && onSetHook(x.c.id, e.target.value)} placeholder="One sentence, written for them" style={{ ...inputStyle, fontSize: isDesktop ? 13 : 16, padding: "6px 9px" }} />
+            </label>
+          )}
+          {!x.reply && <input data-seq-item-subject value={subject} onChange={(e) => setSubject(e.target.value)} placeholder="Subject" style={{ ...inputStyle, fontSize: isDesktop ? 13 : 16, padding: "6px 9px", fontWeight: 700 }} />}
+          <textarea data-seq-item-body value={body} onChange={(e) => setBody(e.target.value)} rows={Math.min(12, Math.max(5, body.split("\n").length + 1))} style={{ ...inputStyle, fontSize: isDesktop ? 13 : 16, padding: "7px 9px", lineHeight: 1.5, resize: "vertical" }} />
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <button type="button" data-seq-item-save disabled={subject === x.subject && body === x.body} onClick={() => onEditEmail(x.c.id, x.step.sid, x.reply ? { body } : { subject, body })} style={{ ...SEQ_BTN, color: C.green, borderColor: C.green, opacity: subject === x.subject && body === x.body ? 0.5 : 1 }}>
+              ✓ Save for them
+            </button>
+            {x.edited && (
+              <button type="button" data-seq-item-reset onClick={() => onEditEmail(x.c.id, x.step.sid, null)} style={SEQ_BTN}>
+                ↩ Back to the sequence&apos;s
+              </button>
+            )}
+            <button type="button" onClick={() => onOpenCard(x.c, x.acc)} style={{ ...SEQ_BTN, color: C.blue }}>
+              Their card
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SequencesPanel({ st, isDesktop, openId, onOpenSeq, onCreate, onSave, onDelete, onEnrol, onStop, onEditEmail, onSetHook, onWriteHooks, hookBusy, when, onWhen, onReport, onOpenCard, onEditCopy, onCopy }) {
+  const t = today();
+  const seqs = liveSequences(st);
+  const lib = (st.copyDrafts || []).slice().sort(rankCopy);
+  const batch = useMemo(() => seqBatch(st, t), [st, t]);
+  const [itemOpen, setItemOpen] = useState("");
+  const [brief, setBrief] = useState(null);
+  const [report, setReport] = useState("");
+  const [results, setResults] = useState(null);
+  const [pick, setPick] = useState(null); /* { seqId, list, who, q, off: {} } */
+  const [sure, setSure] = useState("");
+  const [peopleN, setPeopleN] = useState(30);
+  /* the ones only missing a personal line — the AI can write those */
+  const needHook = batch.fix.filter((x) => x.body && x.missing.length && x.missing.every((m) => /^\[hook\]$/i.test(m)) && (x.reply || x.subject));
+  const makeBrief = () => {
+    const now = new Date();
+    const w = {};
+    batch.ready.forEach((x) => (w[x.code] = seqWhen(x, when, now)));
+    return seqBrief(batch.ready, { t, when: w, now, me: st.settings?.aiSenderName || "" });
+  };
+  const small = { fontSize: isDesktop ? 13 : 16, padding: "6px 9px" };
+
+  /* who could join, for the picker */
+  const candidates = (p) => {
+    const s = String(p.q || "").trim().toLowerCase();
+    const ids = [];
+    (st.accounts || []).forEach((acc) => {
+      if (!acc || acc.archivedAt || acc.tombstoned) return;
+      if (p.list && !(acc.listIds || []).includes(p.list)) return;
+      (acc.contacts || []).forEach((c) => {
+        if (!c || c.archivedAt || c.tombstoned) return;
+        if (p.who === "new" && c.status) return;
+        if (p.who === "outreach" && c.status !== "outreach") return;
+        if (s && !`${c.name || ""} ${c.position || ""} ${acc.company || ""} ${c.email || ""}`.toLowerCase().includes(s)) return;
+        ids.push(c.id);
+      });
+    });
+    return seqEnrolPlan(st, p.seqId, ids);
+  };
+
+  return (
+    <div data-seqs>
+      <div style={{ fontSize: 12, color: C.muted, lineHeight: 1.55, marginBottom: 10 }}>
+        A sequence is a set of emails with waits between them. Add people, and each day their emails are ready here for <b style={{ color: C.ink }}>Claude or ChatGPT in Chrome</b> to send from your Gmail. It checks for a reply before every follow-up. Paste its report back and each send is logged on the contact. A reply, a call that connects, closed or nurture ends it.
+      </div>
+
+      {seqs.length > 0 && (
+        <div data-seq-today style={{ ...SEQ_CARD, borderColor: batch.ready.length ? C.amber : C.panelEdge }}>
+          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <span style={SEQ_HEAD}>TODAY&apos;S EMAILS</span>
+            <span data-seq-today-count style={{ fontSize: 12, color: C.muted }}>
+              {batch.due.length ? (
+                <>
+                  <b style={{ color: batch.ready.length ? C.amber : C.muted }}>{batch.ready.length} ready</b>
+                  {batch.fix.length ? <span style={{ color: C.red }}> · {batch.fix.length} to fix</span> : ""}
+                  {batch.later.length ? ` · ${batch.later.length} past the day's limit` : ""}
+                </>
+              ) : (
+                "nothing due today"
+              )}
+            </span>
+          </div>
+
+          {needHook.length > 0 && (
+            <button type="button" data-seq-hooks disabled={hookBusy} onClick={() => onWriteHooks(needHook)} style={{ ...SEQ_BTN, marginTop: 8, color: C.blue, borderColor: C.blue, opacity: hookBusy ? 0.6 : 1 }}>
+              {hookBusy ? "✍ Writing their lines…" : `✍ Write ${needHook.length} personal ${needHook.length === 1 ? "line" : "lines"} ([Hook]) with AI`}
+            </button>
+          )}
+
+          {(batch.fix.length > 0 || batch.ready.length > 0) && (
+            <div style={{ marginTop: 8 }}>
+              {[...batch.fix, ...batch.ready].map((x) => (
+                <SeqDayItem key={x.code} x={x} isDesktop={isDesktop} open={itemOpen === x.code} onToggle={() => setItemOpen(itemOpen === x.code ? "" : x.code)} onEditEmail={onEditEmail} onSetHook={onSetHook} onOpenCard={onOpenCard} />
+              ))}
+            </div>
+          )}
+
+          {batch.ready.length > 0 && (
+            <>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 8, fontSize: 12, color: C.muted }}>
+                Send:
+                {[
+                  ["now", "Now"],
+                  ["morning", "Their morning (9 AM their time)"],
+                ].map(([k, label]) => (
+                  <button key={k} type="button" data-seq-when={k} aria-pressed={when === k} onClick={() => onWhen(k)} style={{ ...SEQ_BTN, padding: "4px 9px", fontSize: 11, color: when === k ? C.amber : C.muted, borderColor: when === k ? C.amber : C.panelEdge }}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                <button
+                  type="button"
+                  data-seq-copy-brief
+                  onClick={() => {
+                    const b = makeBrief();
+                    setBrief(b);
+                    onCopy(b.text, `⧉ Brief copied — ${batch.ready.length} ${batch.ready.length === 1 ? "email" : "emails"}. Paste it into Claude or ChatGPT in Chrome`);
+                  }}
+                  style={{ ...SEQ_BTN, color: C.bg, background: C.amber, borderColor: C.amber }}
+                >
+                  ⧉ Copy the brief for Claude / ChatGPT
+                </button>
+                <button type="button" data-seq-show-brief aria-expanded={!!brief} onClick={() => setBrief(brief ? null : makeBrief())} style={SEQ_BTN}>
+                  {brief ? "Hide the brief" : "Show it on this page"}
+                </button>
+              </div>
+              <ol style={{ fontSize: 11, color: C.muted, lineHeight: 1.6, margin: "8px 0 0", paddingLeft: 18 }}>
+                <li>Open Gmail in Chrome, then Claude or ChatGPT in its side panel.</li>
+                <li>Paste the brief. Or, with it shown on this page, ask it to follow the Flight Deck brief here.</li>
+                <li>When it&apos;s done, paste its report below — it starts {SEQ_REPORT_HEAD}.</li>
+              </ol>
+              {brief && (
+                <pre data-seq-brief style={{ marginTop: 8, padding: "9px 10px", background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 9, fontFamily: mono, fontSize: 11, lineHeight: 1.5, color: C.ink, whiteSpace: "pre-wrap", wordBreak: "break-word", maxHeight: 420, overflow: "auto" }}>
+                  {brief.text}
+                </pre>
+              )}
+            </>
+          )}
+
+          <div style={{ marginTop: 10 }}>
+            <textarea data-seq-report value={report} onChange={(e) => setReport(e.target.value)} placeholder={`Paste the AI's report here — ${SEQ_REPORT_HEAD} … ${SEQ_REPORT_END}`} rows={3} style={{ ...inputStyle, ...small, lineHeight: 1.45, resize: "vertical", fontFamily: mono }} />
+            <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                data-seq-log
+                disabled={!report.trim()}
+                onClick={() => {
+                  const r = onReport(report);
+                  if (r) {
+                    setResults(r);
+                    setReport("");
+                    setBrief(null);
+                  }
+                }}
+                style={{ ...SEQ_BTN, color: C.green, borderColor: C.green, opacity: report.trim() ? 1 : 0.5 }}
+              >
+                ✓ Log the report
+              </button>
+              {results && (
+                <button type="button" onClick={() => setResults(null)} style={{ ...SEQ_BTN, color: C.muted }}>
+                  Clear
+                </button>
+              )}
+            </div>
+            {results && (
+              <div data-seq-results style={{ marginTop: 6 }}>
+                {results.map((r) => (
+                  <div key={r.code} data-seq-result={r.code} data-seq-result-ok={r.ok ? "1" : "0"} style={{ fontSize: 12, color: r.ok ? (r.status === "skipped" ? C.amber : C.green) : C.muted, lineHeight: 1.5 }}>
+                    {r.ok ? (r.status === "skipped" ? "↷" : "✓") : "·"} <span style={{ fontFamily: mono, fontSize: 10 }}>{r.code}</span> {r.name ? `${r.name} — ` : ""}
+                    {r.msg}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <button type="button" data-seq-new onClick={onCreate} style={{ ...SEQ_BTN, color: C.amber, borderColor: C.amber, marginBottom: 10 }}>
+        ＋ New sequence
+      </button>
+
+      {seqs.length === 0 && <div style={{ fontSize: 12, color: C.muted, padding: "4px 2px 12px" }}>No sequences yet — a new one starts with your best first email and follow-ups from the Copy library.</div>}
+
+      {seqs.map((q) => {
+        const n = seqStats(st, q.id, t);
+        const open = openId === q.id;
+        const save = (patch) => onSave({ ...q, ...patch });
+        const setStep = (i, patch) => save({ steps: q.steps.map((x, k) => (k === i ? { ...x, ...patch } : x)) });
+        const ppl = open ? seqPeople(st, q.id) : [];
+        const p = pick && pick.seqId === q.id ? pick : null;
+        const plan = p ? candidates(p) : null;
+        const chosen = plan ? plan.add.filter((r) => !p.off[r.c.id]) : [];
+        return (
+          <div key={q.id} data-seq={q.id} style={{ ...SEQ_CARD, borderColor: open ? C.amber : C.panelEdge }}>
+            <div onClick={() => onOpenSeq(open ? null : q.id)} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", minWidth: 0, WebkitTapHighlightColor: "transparent" }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 14, fontWeight: 800, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>⧉ {q.name}</div>
+                <div data-seq-summary style={{ fontSize: 11, color: C.muted, marginTop: 1 }}>
+                  {q.steps.length} {q.steps.length === 1 ? "email" : "emails"} over {seqDays(q)} days · {n.active} in it{n.due ? <span style={{ color: C.amber }}> · {n.due} due</span> : ""} · {n.sent} sent · <span style={{ color: n.replied ? C.green : C.muted }}>{n.replied} replied</span>
+                  {n.done ? ` · ${n.done} finished` : ""}
+                </div>
+              </div>
+              <span data-seq-open style={{ ...SEQ_BTN, padding: "4px 9px", fontSize: 11 }}>{open ? "Close" : "Open"}</span>
+            </div>
+
+            {open && (
+              <div style={{ marginTop: 10 }}>
+                <input data-seq-name key={`n-${q.id}-${q.name}`} defaultValue={q.name} onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== q.name && save({ name: e.target.value.trim() })} placeholder="Name it" style={{ ...inputStyle, ...small, fontWeight: 700, marginBottom: 8 }} />
+
+                <div style={SEQ_HEAD}>THE EMAILS</div>
+                {q.steps.map((x, i) => {
+                  const txt = seqStepText(st, x);
+                  const copy = txt.copy;
+                  const isNew = i === 0 || x.thread === "new";
+                  return (
+                    <div key={x.sid} data-seq-step={i} style={{ border: `1px solid ${C.panelEdge}`, borderRadius: 9, padding: "7px 9px", marginTop: 6, background: C.bg, minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontFamily: mono, fontSize: 11, color: C.amber, width: 16, flexShrink: 0 }}>{i + 1}</span>
+                        {i === 0 ? (
+                          <span style={{ fontSize: 12, color: C.muted }}>✉ New email · day 0</span>
+                        ) : (
+                          <>
+                            <select data-seq-step-thread value={x.thread} onChange={(e) => setStep(i, { thread: e.target.value })} style={{ ...selectStyle, ...small, width: "auto", padding: "4px 8px" }}>
+                              <option value="reply">↩ Reply in the thread</option>
+                              <option value="new">✉ New email</option>
+                            </select>
+                            <label style={{ fontSize: 12, color: C.muted, display: "inline-flex", alignItems: "center", gap: 4 }}>
+                              after
+                              <input data-seq-step-wait type="number" min={1} max={60} key={`w-${x.sid}-${x.wait}`} defaultValue={x.wait} onBlur={(e) => +e.target.value !== x.wait && setStep(i, { wait: +e.target.value })} style={{ ...inputStyle, ...small, width: 58, padding: "4px 6px" }} />
+                              days
+                            </label>
+                          </>
+                        )}
+                        {q.steps.length > 1 && (
+                          <button type="button" data-seq-step-del aria-label={`Remove email ${i + 1}`} onClick={() => save({ steps: q.steps.filter((_, k) => k !== i) })} style={{ ...SEQ_BTN, marginLeft: "auto", padding: "2px 8px", color: C.muted }}>
+                            ×
+                          </button>
+                        )}
+                      </div>
+                      <select data-seq-step-copy value={x.copyId} onChange={(e) => setStep(i, { copyId: e.target.value })} style={{ ...selectStyle, ...small, marginTop: 6 }}>
+                        <option value="">✎ Its own words (write it below)</option>
+                        {COPY_PURPOSES.map((pp) => {
+                          const items = lib.filter((d) => d.purpose === pp.key);
+                          return items.length ? (
+                            <optgroup key={pp.key} label={pp.label}>
+                              {items.map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  {d.title || "Untitled"}
+                                  {d.grade ? ` ${"★".repeat(d.grade)}` : ""}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ) : null;
+                        })}
+                      </select>
+                      {isNew && (
+                        <input
+                          data-seq-step-subject
+                          key={`s-${x.sid}-${x.subject}`}
+                          defaultValue={x.subject}
+                          onBlur={(e) => e.target.value !== x.subject && setStep(i, { subject: e.target.value })}
+                          placeholder={copy?.subject ? `Subject: ${copy.subject} (the email's own)` : "Subject line — a new email needs one"}
+                          style={{ ...inputStyle, ...small, marginTop: 6, borderColor: !txt.subject ? C.red : C.panelEdge }}
+                        />
+                      )}
+                      {x.copyId ? (
+                        copy ? (
+                          <div style={{ display: "flex", gap: 6, alignItems: "flex-start", marginTop: 6 }}>
+                            <div style={{ flex: 1, minWidth: 0, fontSize: 12, color: C.muted, lineHeight: 1.5, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{copy.body}</div>
+                            <button type="button" data-seq-step-edit-copy onClick={() => onEditCopy(copy)} style={{ ...SEQ_BTN, padding: "2px 8px", fontSize: 11, color: C.blue }}>
+                              ✎ Edit
+                            </button>
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: 12, color: C.red, marginTop: 6 }}>That Copy email is gone — pick another.</div>
+                        )
+                      ) : (
+                        <textarea data-seq-step-body key={`b-${x.sid}`} defaultValue={x.body} onBlur={(e) => e.target.value !== x.body && setStep(i, { body: e.target.value })} placeholder={"Hi [First name], …"} rows={4} style={{ ...inputStyle, ...small, marginTop: 6, lineHeight: 1.5, resize: "vertical" }} />
+                      )}
+                    </div>
+                  );
+                })}
+                {q.steps.length < SEQ_MAX_STEPS && (
+                  <button
+                    type="button"
+                    data-seq-step-add
+                    onClick={() => save({ steps: [...q.steps, { sid: uid(), copyId: bestCopyFor(lib, purposeForFollowUp(q.steps.length - 1))?.id || "", wait: 5, thread: "reply" }] })}
+                    style={{ ...SEQ_BTN, marginTop: 6, color: C.amber }}
+                  >
+                    ＋ Add an email
+                  </button>
+                )}
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 14 }}>
+                  <span style={SEQ_HEAD}>PEOPLE · {ppl.length}</span>
+                  <button type="button" data-seq-add-open aria-expanded={!!p} onClick={() => setPick(p ? null : { seqId: q.id, list: "", who: "new", q: "", off: {} })} style={{ ...SEQ_BTN, color: C.amber, borderColor: p ? C.amber : C.panelEdge }}>
+                    ＋ Add people
+                  </button>
+                </div>
+                {p && (
+                  <div data-seq-picker style={{ border: `1px solid ${C.amber}`, borderRadius: 9, padding: "8px 9px", marginTop: 6, background: C.bg }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <select data-seq-pick-list value={p.list} onChange={(e) => setPick({ ...p, list: e.target.value, off: {} })} style={{ ...selectStyle, ...small, flex: "1 1 150px", width: "auto" }}>
+                        <option value="">All accounts</option>
+                        {(st.accountLists || [])
+                          .filter((l) => l && !l.archivedAt)
+                          .map((l) => (
+                            <option key={l.id} value={l.id}>
+                              {listName(l)}
+                            </option>
+                          ))}
+                      </select>
+                      <select data-seq-pick-who value={p.who} onChange={(e) => setPick({ ...p, who: e.target.value, off: {} })} style={{ ...selectStyle, ...small, flex: "1 1 150px", width: "auto" }}>
+                        <option value="new">Not contacted yet</option>
+                        <option value="outreach">In outreach</option>
+                        <option value="any">Anyone who can join</option>
+                      </select>
+                      <input data-seq-pick-q value={p.q} onChange={(e) => setPick({ ...p, q: e.target.value, off: {} })} placeholder="Search names, companies" style={{ ...inputStyle, ...small, flex: "2 1 180px", width: "auto" }} />
+                    </div>
+                    <div style={{ fontSize: 11, color: C.muted, margin: "6px 0 4px" }}>
+                      {plan.add.length} can join
+                      {plan.other.length ? ` · ${plan.other.length} in another sequence` : ""}
+                      {plan.noEmail.length ? ` · ${plan.noEmail.length} no email` : ""}
+                      {plan.no.length ? ` · ${plan.no.length} closed, nurture, replied or do-not-email` : ""}
+                      {plan.already.length ? ` · ${plan.already.length} in it already` : ""}
+                    </div>
+                    <div style={{ maxHeight: 240, overflow: "auto" }}>
+                      {plan.add.slice(0, 80).map((r) => (
+                        <label key={r.c.id} data-seq-pick={r.c.id} style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: C.ink, padding: "3px 0", cursor: "pointer", minWidth: 0 }}>
+                          <input type="checkbox" checked={!p.off[r.c.id]} onChange={(e) => setPick({ ...p, off: { ...p.off, [r.c.id]: !e.target.checked } })} />
+                          <span style={{ fontWeight: 700, flexShrink: 0 }}>{r.c.name || "Unnamed"}</span>
+                          <span style={{ color: C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{[r.c.position, r.acc.company].filter(Boolean).join(" · ")}</span>
+                        </label>
+                      ))}
+                      {plan.add.length > 80 && <div style={{ fontSize: 11, color: C.muted, padding: "3px 0" }}>…and {plan.add.length - 80} more — all of them go in unless you narrow it</div>}
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        data-seq-pick-go
+                        disabled={!chosen.length}
+                        onClick={() => {
+                          onEnrol(q.id, chosen.map((r) => r.c.id));
+                          setPick(null);
+                        }}
+                        style={{ ...SEQ_BTN, color: C.bg, background: chosen.length ? C.amber : C.panelEdge, borderColor: chosen.length ? C.amber : C.panelEdge }}
+                      >
+                        Add {chosen.length}
+                      </button>
+                      <span style={{ fontSize: 11, color: C.muted }}>{chosen.length > q.cap ? `${q.cap} a day start their first email, from today` : "their first email is due today"}</span>
+                    </div>
+                  </div>
+                )}
+                <div data-seq-people style={{ marginTop: 6 }}>
+                  {ppl.length === 0 && !p && <div style={{ fontSize: 12, color: C.muted, padding: "4px 2px" }}>Nobody in it yet.</div>}
+                  {ppl.slice(0, peopleN).map(({ c, acc, s }) => (
+                    <div key={c.id} data-seq-person={c.id} data-seq-person-state={s.live ? "live" : s.end} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 2px", borderBottom: `1px solid ${C.panelEdge}`, minWidth: 0 }}>
+                      <div style={{ flex: 1, minWidth: 0, cursor: "pointer" }} onClick={() => onOpenCard(c, acc)}>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {c.name || "Unnamed"} <span style={{ fontSize: 11, fontWeight: 400, color: C.muted }}>· {acc.company || ""}</span>
+                        </div>
+                        <div style={{ fontSize: 11, color: s.live ? (s.next && s.next <= t ? C.amber : C.muted) : s.end === "replied" ? C.green : C.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {s.live ? `email ${s.step + 1} of ${q.steps.length} · ${seqNextWords(s, t)}${s.skip ? ` · skipped: ${s.skip.why}` : ""}` : `${s.end === "replied" ? "✓ " : ""}${SEQ_END_WORDS[s.end] || s.end}${s.sent.length ? ` · ${s.sent.length} sent` : ""}`}
+                        </div>
+                      </div>
+                      {s.live && (
+                        <button type="button" data-seq-stop onClick={() => onStop(c.id)} style={{ ...SEQ_BTN, padding: "3px 8px", fontSize: 11, color: C.muted }}>
+                          Take out
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {ppl.length > peopleN && (
+                    <button type="button" onClick={() => setPeopleN(peopleN + 50)} style={{ ...SEQ_BTN, marginTop: 6, color: C.muted }}>
+                      Show {Math.min(50, ppl.length - peopleN)} more
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 12, fontSize: 11, color: C.muted }}>
+                  Up to
+                  <input data-seq-cap type="number" min={1} max={100} key={`c-${q.id}-${q.cap}`} defaultValue={q.cap} onBlur={(e) => +e.target.value !== q.cap && save({ cap: +e.target.value })} style={{ ...inputStyle, ...small, width: 64, padding: "3px 6px" }} />
+                  emails a day from this one
+                  <button
+                    type="button"
+                    data-seq-delete
+                    onClick={() => {
+                      if (sure !== q.id) {
+                        setSure(q.id);
+                        setTimeout(() => setSure(""), 2500);
+                        return;
+                      }
+                      onDelete(q.id);
+                    }}
+                    style={{ ...SEQ_BTN, marginLeft: "auto", padding: "3px 9px", fontSize: 11, color: sure === q.id ? C.red : C.muted, borderColor: sure === q.id ? C.red : C.panelEdge }}
+                  >
+                    {sure === q.id ? "Delete it — sure?" : "Delete sequence"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
