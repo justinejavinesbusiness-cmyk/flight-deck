@@ -5125,6 +5125,19 @@ function emailSentState(st, id, { subject = "", t = today(), at = new Date().toI
 /* a Gmail compose window with it all filled in */
 const gmailComposeUrl = ({ to = "", subject = "", body = "" } = {}) =>
   `https://mail.google.com/mail/?view=cm&fs=1&tf=1${to ? `&to=${encodeURIComponent(to)}` : ""}${subject ? `&su=${encodeURIComponent(subject)}` : ""}${body ? `&body=${encodeURIComponent(body)}` : ""}`;
+/* the Gmail app's own compose link — on an iPhone or iPad it opens the app
+   with the email filled in, not Gmail in the browser */
+const gmailAppUrl = ({ to = "", subject = "", body = "" } = {}) =>
+  `googlegmail:///co?to=${encodeURIComponent(to)}${subject ? `&subject=${encodeURIComponent(subject)}` : ""}${body ? `&body=${encodeURIComponent(body)}` : ""}`;
+/* an iPhone or iPad (iPadOS says it's a Mac, but it has touch) */
+const isAppleTouch = () => {
+  if (typeof navigator === "undefined") return false;
+  const ua = String(navigator.userAgent || "");
+  return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints || 0) > 1);
+};
+/* what a "Gmail" link points at: the Gmail app on an iPhone or iPad, Gmail
+   in a new tab everywhere else */
+const gmailLinkProps = (msg, apple = isAppleTouch()) => (apple ? { href: gmailAppUrl(msg), "data-gmail-app": "" } : { href: gmailComposeUrl(msg), target: "_blank", rel: "noopener noreferrer" });
 /* which Copy library email to model a draft on: "best" picks per purpose —
    follow-up 2 → a "follow-up 2" email — and nothing for an email they asked
    for, which is written from the call */
@@ -35457,7 +35470,7 @@ function DraftCard({ d, state, onApply, onOpen, style, channel = "email" }) {
         >
           {copied ? "✓ Copied" : "⧉ Copy"}
         </Btn>
-        <a href={gmailComposeUrl({ to, subject, body })} target="_blank" rel="noopener noreferrer" data-draft-gmail data-no-copy style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
+        <a {...gmailLinkProps({ to, subject, body })} data-draft-gmail data-no-copy style={{ fontSize: 11, color: C.blue, alignSelf: "center", textDecoration: "none", border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "4px 10px" }}>
           ✉ Open in Gmail ↗
         </a>
         <Btn
@@ -38974,6 +38987,9 @@ function EmailRunPanel({ st, run, isDesktop, work, onDraft, onDraftAll, onStop, 
     if (!r.draft || e.subject !== r.draft.subject || e.body !== r.draft.body) onSaveDraft(r.id, { subject: e.subject || "", body: e.body || "", basedOn: e.basedOn || r.draft?.basedOn || "", purpose: r.draft?.purpose || emailPurposeOf(r) });
   };
   const allBusy = !!work.all;
+  /* on a computer the actions line up in a column: room kept for the × when anyone has one */
+  const anyRemovable = rows.some((r) => r.added && !r.top);
+  const apple = isAppleTouch();
   return (
     <div data-email-run>
       {/* the run bar: what's left, what's gone, draft everyone, add someone */}
@@ -39008,7 +39024,7 @@ function EmailRunPanel({ st, run, isDesktop, work, onDraft, onDraftAll, onStop, 
           ) : left > 0 ? (
             <span style={{ fontSize: 12, color: C.green }}>✓ All drafted</span>
           ) : null}
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11, color: C.muted, flex: isDesktop ? "0 1 auto" : "1 1 100%", minWidth: 0 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11, color: C.muted, flex: isDesktop ? "0 1 auto" : "1 1 100%", minWidth: 0, order: isDesktop ? 0 : 2 }}>
             <span style={{ flexShrink: 0 }}>Base drafts on</span>
             <select data-email-ref value={refVal} onChange={(e) => onRef(e.target.value)} style={{ ...selectStyleOf(inputStyle), fontSize: isDesktop ? 12 : 16, padding: "5px 8px", width: isDesktop ? 250 : "100%", minWidth: 0 }}>
               <option value="best">Best Copy library match</option>
@@ -39020,7 +39036,8 @@ function EmailRunPanel({ st, run, isDesktop, work, onDraft, onDraftAll, onStop, 
               ))}
             </select>
           </label>
-          <button type="button" data-email-add-open aria-expanded={adding} onClick={() => setAdding((v) => !v)} style={{ ...EMAIL_BTN, marginLeft: isDesktop ? "auto" : 0, color: C.amber, borderColor: adding ? C.amber : C.panelEdge }}>
+          {/* on a phone: Draft all and Add people share a row, the picker under them */}
+          <button type="button" data-email-add-open aria-expanded={adding} onClick={() => setAdding((v) => !v)} style={{ ...EMAIL_BTN, marginLeft: "auto", order: isDesktop ? 0 : 1, color: C.amber, borderColor: adding ? C.amber : C.panelEdge }}>
             {adding ? "✕ Done adding" : "＋ Add people"}
           </button>
         </div>
@@ -39085,131 +39102,162 @@ function EmailRunPanel({ st, run, isDesktop, work, onDraft, onDraftAll, onStop, 
         const hasDraft = !!(r.draft || edits[r.id]);
         const expanded = open === r.id;
         const tone = C[EMAIL_REASON_TONE[r.top?.key] || "amber"];
-        const href = gmailComposeUrl({ to: r.email, subject: d.subject || "", body: d.body || "" });
+        const msg = { to: r.email, subject: d.subject || "", body: d.body || "" };
+        const snippet = String(d.body || "").replace(/\s+/g, " ").trim();
+        const fold = () => (keep(r), setOpen(null));
+        /* one compact card: who and why on two lines, the draft folded to a
+           line, the four actions in one row — beside it all on a computer,
+           under it on a phone */
+        const btn = { ...EMAIL_BTN, fontSize: isDesktop ? 11.5 : 12, padding: isDesktop ? "5px 9px" : "6px 3px", borderRadius: 8 };
+        const actions = (
+          <div data-email-actions style={isDesktop ? { display: "flex", gap: 5, alignItems: "center", flexShrink: 0 } : { display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 5, marginTop: 7 }}>
+            <button
+              type="button"
+              data-email-draft-btn
+              disabled={busy}
+              onClick={() => {
+                if (hasDraft && !expanded) return setOpen(r.id);
+                setOpen(r.id);
+                setEdits((e) => {
+                  const n = { ...e };
+                  delete n[r.id];
+                  return n;
+                });
+                onDraft(r);
+              }}
+              style={{ ...btn, minWidth: isDesktop ? 98 : 0, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1, cursor: busy ? "default" : "pointer" }}
+            >
+              {busy ? "✍ Drafting…" : hasDraft && !expanded ? (isDesktop ? "✏ Open draft" : "✏ Edit") : hasDraft ? "↻ Redraft" : "✍ Draft"}
+            </button>
+            <a
+              data-email-gmail
+              {...gmailLinkProps(msg, apple)}
+              onClick={() => {
+                keep(r);
+                setOpened((o) => ({ ...o, [r.id]: true }));
+              }}
+              style={{ ...btn, color: C.ink, borderColor: C.panelEdge }}
+            >
+              Gmail ↗
+            </a>
+            <button
+              type="button"
+              data-email-sent-btn
+              onClick={() => {
+                onSent(r.id, d.subject || "");
+                setOpen(null);
+                setEdits((e) => {
+                  const n = { ...e };
+                  delete n[r.id];
+                  return n;
+                });
+              }}
+              title="Sent it? Log it — a Cold email touch point, and the follow-ups it covered ticked"
+              style={{ ...btn, color: opened[r.id] ? C.bg : C.green, background: opened[r.id] ? C.green : "transparent", borderColor: C.green }}
+            >
+              ✓ Sent
+            </button>
+            <button type="button" data-email-skip onClick={() => onSkip(r.id)} title="Not today — they're back tomorrow if still due" style={btn}>
+              {isDesktop ? "Skip today" : "Skip"}
+            </button>
+          </div>
+        );
+        const peek = hasDraft && !expanded && (
+          <button
+            type="button"
+            data-email-draft-peek
+            onClick={() => setOpen(r.id)}
+            title="Open the draft"
+            style={{ display: "block", width: "100%", boxSizing: "border-box", textAlign: "left", background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 7, padding: "4px 8px", marginTop: isDesktop ? 0 : 6, cursor: "pointer", color: C.ink, fontFamily: sans, fontSize: 12, lineHeight: 1.35, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+          >
+            ✍ <strong>{d.subject || "(no subject)"}</strong>
+            {snippet && <span style={{ color: C.muted }}> — {snippet.slice(0, 160)}</span>}
+          </button>
+        );
+        const working = busy && <div style={{ fontSize: 11, color: allBusy ? C.muted : C.blue, marginTop: isDesktop ? 0 : 5 }}>{allBusy ? "✍ Waiting to be drafted…" : "✍ Drafting…"}</div>;
         return (
-          <div key={r.id} data-email-row={r.id} data-email-reason={r.top?.key || "added"} data-email-pos={i + 1} style={{ background: C.panel, border: `1px solid ${opened[r.id] ? C.green : r.top?.key === "asked" ? C.amber : C.panelEdge}`, borderRadius: 10, padding: "9px 10px", marginBottom: 6 }}>
-            <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
-              <div style={{ minWidth: 0, flex: 1, cursor: "pointer" }} onClick={() => onOpen(r)}>
-                <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0 }}>
-                  <span style={{ fontSize: 14, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
-                    <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, marginRight: 6 }}>{i + 1}</span>
-                    {r.name}
-                  </span>
+          <div key={r.id} data-email-row={r.id} data-email-reason={r.top?.key || "added"} data-email-pos={i + 1} style={{ background: C.panel, border: `1px solid ${opened[r.id] ? C.green : r.top?.key === "asked" ? C.amber : C.panelEdge}`, borderRadius: 10, padding: isDesktop ? "6px 10px" : "7px 9px", marginBottom: 5 }}>
+            <div style={{ display: "flex", gap: isDesktop ? 12 : 8, alignItems: "center" }}>
+              {/* who and why — tap for their card */}
+              <div title={[r.name, r.position, r.company, r.email].filter(Boolean).join(" · ")} style={{ minWidth: 0, flex: isDesktop ? "0 1 360px" : "1 1 auto", cursor: "pointer" }} onClick={() => onOpen(r)}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 6, minWidth: 0, whiteSpace: "nowrap" }}>
+                  <span style={{ fontFamily: mono, fontSize: 10, color: C.muted, flexShrink: 0 }}>{i + 1}</span>
+                  <span style={{ fontSize: 13.5, fontWeight: 700, color: C.ink, overflow: "hidden", textOverflow: "ellipsis", minWidth: 0, flexShrink: 0, maxWidth: "64%" }}>{r.name}</span>
                   {r.kind === "lead" && <span style={{ fontFamily: mono, fontSize: 9, color: C.muted, border: `1px solid ${C.panelEdge}`, borderRadius: 6, padding: "0 5px", flexShrink: 0 }}>lead</span>}
+                  <span style={{ fontSize: 11, color: C.muted, overflow: "hidden", textOverflow: "ellipsis", minWidth: 0, flex: "1 1 auto" }}>{[r.company, isDesktop ? r.email : ""].filter(Boolean).join(" · ")}</span>
                 </div>
-                <div style={{ fontSize: 11, color: C.muted, marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{[r.position, r.company].filter(Boolean).join(" · ")}</div>
-                <div style={{ fontFamily: mono, fontSize: 10, color: C.muted, marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{r.email}</div>
-                <div data-email-why style={{ fontSize: 11, color: tone, marginTop: 3, lineHeight: 1.4, overflowWrap: "anywhere" }}>
+                <div data-email-why style={{ fontSize: 11, color: tone, marginTop: 1, lineHeight: 1.35, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {EMAIL_REASON_ICON[r.top?.key] || "＋"} {r.top ? emailReasonWords(r.top) : !r.rec.status ? "first email — added by you" : "added by you"}
                   {r.reasons.length > 1 && <span style={{ color: C.muted }}> · +{r.reasons.length - 1} more due</span>}
                   {r.top && r.added && <span style={{ color: C.muted }}> · added by you too</span>}
                 </div>
               </div>
-              {r.added && !r.top && (
-                <button type="button" data-email-remove={r.id} aria-label={`Take ${r.name} out of the email run`} title="Take them out of the email run" onClick={() => onRemove(r.id)} style={{ ...EMAIL_BTN, padding: "2px 8px", fontSize: 14, flexShrink: 0 }}>
+              {isDesktop && <div style={{ flex: "1 1 0", minWidth: 0 }}>{peek || working}</div>}
+              {isDesktop && actions}
+              {r.added && !r.top ? (
+                <button type="button" data-email-remove={r.id} aria-label={`Take ${r.name} out of the email run`} title="Take them out of the email run" onClick={() => onRemove(r.id)} style={{ ...EMAIL_BTN, width: 28, padding: "2px 0", fontSize: 14, flexShrink: 0 }}>
                   ×
                 </button>
+              ) : (
+                isDesktop && anyRemovable && <span aria-hidden="true" style={{ width: 28, flexShrink: 0 }} />
               )}
             </div>
 
-            {/* the draft: a line while folded, the editor when open */}
-            {hasDraft && !expanded && (
-              <button type="button" data-email-draft-peek onClick={() => setOpen(r.id)} style={{ display: "block", width: "100%", textAlign: "left", background: C.bg, border: `1px solid ${C.panelEdge}`, borderRadius: 8, padding: "6px 8px", marginTop: 7, cursor: "pointer", color: C.ink, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", boxSizing: "border-box" }}>
-                ✍ <strong>{d.subject || "(no subject)"}</strong> <span style={{ color: C.muted }}>— {String(d.body || "").replace(/\s+/g, " ").slice(0, 90)}</span>
-              </button>
-            )}
+            {!isDesktop && (peek || working)}
             {expanded && (
               <div data-email-editor style={{ marginTop: 7 }}>
                 <input data-email-subject value={d.subject || ""} onChange={(e) => setEdit(r, { subject: e.target.value })} onBlur={() => keep(r)} placeholder="Subject" style={{ ...inputStyle, fontSize: 16, padding: "7px 9px", fontWeight: 700, marginBottom: 5 }} />
                 <textarea data-email-body value={d.body || ""} onChange={(e) => setEdit(r, { body: e.target.value })} onBlur={() => keep(r)} placeholder="Write it here, or tap ✍ Draft" rows={Math.min(14, Math.max(6, String(d.body || "").split("\n").length + 2))} style={{ ...inputStyle, fontSize: 16, lineHeight: 1.5, padding: "7px 9px", resize: "vertical", fontFamily: sans }} />
-                {(d.basedOn || r.draft?.basedOn) && (
-                  <div data-email-based style={{ fontSize: 10, color: C.muted, marginTop: 3, lineHeight: 1.4 }}>
-                    From: {d.basedOn || r.draft?.basedOn}
-                  </div>
-                )}
-                {/* Gmail's web compose can be awkward on a phone — the mail
-                    app (Gmail too, if it's your default) is a tap away */}
-                {!isDesktop && (
-                  <a
-                    data-email-mailto
-                    href={`mailto:${encodeURIComponent(r.email)}?subject=${encodeURIComponent(d.subject || "")}&body=${encodeURIComponent(d.body || "")}`}
-                    onClick={() => {
-                      keep(r);
-                      setOpened((o) => ({ ...o, [r.id]: true }));
-                    }}
-                    style={{ display: "inline-block", fontSize: 11, color: C.blue, marginTop: 6, textDecoration: "none" }}
-                  >
-                    ✉ Or open it in your phone&apos;s mail app
-                  </a>
-                )}
+                <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
+                  {(d.basedOn || r.draft?.basedOn) && (
+                    <span data-email-based style={{ fontSize: 10, color: C.muted, lineHeight: 1.4, flex: "1 1 0", minWidth: 0 }}>
+                      From: {d.basedOn || r.draft?.basedOn}
+                    </span>
+                  )}
+                  {/* on a phone, other ways to send it: the phone's mail app,
+                      and Gmail on the web when the button opens the Gmail app */}
+                  {!isDesktop && (
+                    <a
+                      data-email-mailto
+                      href={`mailto:${encodeURIComponent(r.email)}?subject=${encodeURIComponent(d.subject || "")}&body=${encodeURIComponent(d.body || "")}`}
+                      onClick={() => {
+                        keep(r);
+                        setOpened((o) => ({ ...o, [r.id]: true }));
+                      }}
+                      title="Open it in your phone's mail app instead"
+                      style={{ fontSize: 11, color: C.blue, textDecoration: "none", whiteSpace: "nowrap", marginLeft: "auto" }}
+                    >
+                      ✉ Mail app
+                    </a>
+                  )}
+                  {!isDesktop && apple && (
+                    <a
+                      data-email-gmail-web
+                      href={gmailComposeUrl(msg)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => {
+                        keep(r);
+                        setOpened((o) => ({ ...o, [r.id]: true }));
+                      }}
+                      title="Open it in Gmail in the browser instead"
+                      style={{ fontSize: 11, color: C.blue, textDecoration: "none", whiteSpace: "nowrap" }}
+                    >
+                      Gmail web ↗
+                    </a>
+                  )}
+                  <button type="button" data-email-fold onClick={fold} style={{ ...EMAIL_BTN, padding: "3px 9px", fontSize: 11, marginLeft: isDesktop ? "auto" : 0 }}>
+                    ⌃ Fold
+                  </button>
+                </div>
               </div>
             )}
-            {busy && !allBusy && <div style={{ fontSize: 11, color: C.blue, marginTop: 6 }}>✍ Drafting…</div>}
-            {busy && allBusy && <div style={{ fontSize: 11, color: C.muted, marginTop: 6 }}>✍ Waiting to be drafted…</div>}
             {err && !busy && (
-              <div data-email-err style={{ fontSize: 11, color: C.red, marginTop: 6, lineHeight: 1.4 }}>
+              <div data-email-err style={{ fontSize: 11, color: C.red, marginTop: 5, lineHeight: 1.4 }}>
                 ⚠ {err}
               </div>
             )}
-
-            <div style={{ display: isDesktop ? "flex" : "grid", gridTemplateColumns: isDesktop ? undefined : "repeat(2, minmax(0, 1fr))", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                data-email-draft-btn
-                disabled={busy}
-                onClick={() => {
-                  if (hasDraft && !expanded) return setOpen(r.id);
-                  setOpen(r.id);
-                  setEdits((e) => {
-                    const n = { ...e };
-                    delete n[r.id];
-                    return n;
-                  });
-                  onDraft(r);
-                }}
-                style={{ ...EMAIL_BTN, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1, cursor: busy ? "default" : "pointer" }}
-              >
-                {busy ? "✍ Drafting…" : hasDraft && !expanded ? "✏ Open draft" : hasDraft ? "↻ Redraft" : "✍ Draft"}
-              </button>
-              <a
-                data-email-gmail
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => {
-                  keep(r);
-                  setOpened((o) => ({ ...o, [r.id]: true }));
-                }}
-                style={{ ...EMAIL_BTN, color: C.ink, borderColor: C.panelEdge }}
-              >
-                Gmail ↗
-              </a>
-              <button
-                type="button"
-                data-email-sent-btn
-                onClick={() => {
-                  onSent(r.id, d.subject || "");
-                  setOpen(null);
-                  setEdits((e) => {
-                    const n = { ...e };
-                    delete n[r.id];
-                    return n;
-                  });
-                }}
-                title="Sent it? Log it — a Cold email touch point, and the follow-ups it covered ticked"
-                style={{ ...EMAIL_BTN, color: opened[r.id] ? C.bg : C.green, background: opened[r.id] ? C.green : "transparent", borderColor: C.green }}
-              >
-                ✓ Sent
-              </button>
-              <button type="button" data-email-skip onClick={() => onSkip(r.id)} title="Not today — they're back tomorrow if still due" style={{ ...EMAIL_BTN }}>
-                Skip today
-              </button>
-              {expanded && (
-                <button type="button" data-email-fold onClick={() => (keep(r), setOpen(null))} style={{ ...EMAIL_BTN, gridColumn: isDesktop ? undefined : "1 / -1" }}>
-                  Fold draft
-                </button>
-              )}
-            </div>
+            {!isDesktop && actions}
           </div>
         );
       })}
@@ -39529,7 +39577,7 @@ function FlowsPanel({ st, leads, isDesktop, onOpenCard, onLogCall, onUseSmart, o
                       <button type="button" data-flow-act="emails" onClick={onGoEmails} style={{ ...FLOW_BTN, color: C.blue, borderColor: C.blue }}>
                         ✉ Write it in Emails
                       </button>
-                      <a data-flow-act="gmail" href={gmailComposeUrl({ to: l.c.email || "" })} target="_blank" rel="noopener noreferrer" style={{ ...FLOW_BTN, color: C.ink }}>
+                      <a data-flow-act="gmail" {...gmailLinkProps({ to: l.c.email || "" })} style={{ ...FLOW_BTN, color: C.ink }}>
                         Gmail ↗
                       </a>
                     </>
