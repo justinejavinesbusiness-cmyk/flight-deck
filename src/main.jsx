@@ -13004,11 +13004,15 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
 
     const totalContacts = (state.accounts || []).reduce((s, a) => s + (a.contacts || []).length, 0);
     const realApplicationsCount = apps.filter((a) => !a.fromAccountContact && !a.archivedAt).length;
+    /* a call run playing in Calls: just the run — the counts, the archived
+       note and the add / parse / tidy buttons step aside until it ends */
+    const runFocus = crmView === "calls" && callRunPlaying(state);
 
     return (
       <>
         {/* quick-glance counts — applications, contacts, due, accounts at a glance */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginBottom: 14 }}>
+        {!runFocus && (
+        <div data-crm-counts style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginBottom: 14 }}>
           {[
             ["APPLICATIONS", realApplicationsCount, C.ink],
             ["CONTACTS", totalContacts, C.ink],
@@ -13021,12 +13025,13 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
             </div>
           ))}
         </div>
+        )}
         {/* the other half of the same caption: this row is the WORKING view, so
             it hides archived. Naming the gap here means neither number can
             quietly look wrong when they disagree. */}
         {(() => {
           const archivedCount = apps.filter((a) => a.archivedAt).length;
-          if (!archivedCount) return null;
+          if (!archivedCount || runFocus) return null;
           return (
             <div style={{ fontSize: 11, color: C.muted, marginTop: -8, marginBottom: 12, lineHeight: 1.5 }}>
               Excludes {archivedCount} archived {archivedCount === 1 ? "entry" : "entries"} — still counted in your funnel and goal, which is why those read higher.
@@ -13039,7 +13044,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
             application, log an account — are pinned to the top so they stay
             reachable while scrolling a long list, and everything secondary
             collapses to an icon. Desktop keeps the roomier labelled row. */}
-        {!isDesktop && (
+        {!isDesktop && !runFocus && (
           <div
             style={{
               /* floats just above the bottom tab bar (~49px + safe area), so
@@ -13098,7 +13103,8 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
             { key: "flows", icon: "⇢", label: "Flows", short: "Flows", count: flowDueCount, alert: true },
           ]}
         />
-        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+        {!runFocus && (
+        <div data-crm-tools style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
           {/* on mobile this claims its own full-width line so the inline search
               has room to stretch beside the icons */}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", ...(isDesktop ? {} : { flex: "1 1 100%" }) }}>
@@ -13215,6 +13221,7 @@ Structure the arc: (1) a brief settling opening — one slow breath together; (2
             )}
           </div>
         </div>
+        )}
 
         {crmView === "calls" ? (
           renderCalls()
@@ -16085,6 +16092,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
     ? liveRun(state, runSummary)
     : null;
   const runSession = state.callRunSession || null;
+  /* the break timer hidden for this break (by when it began); the next break shows it again */
+  const [breakHidden, setBreakHidden] = useState("");
   const startCallRun = () =>
     mutate((st) => ({ ...st, callRunSession: { id: uid(), startedAt: new Date().toISOString(), status: "running", pausedAt: null, pausedMs: 0, pausedCount: 0, plannedCount: (st.callSession || []).length } }), "▶ Run started — calls you log now count toward it");
   const pauseCallRun = () =>
@@ -17463,9 +17472,9 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                       return (
                         <div data-run-status={runSession.breakUntil ? "break" : runSession.status} style={{ fontSize: 11, color: runSession.status === "paused" ? C.amber : C.green, lineHeight: 1.45, marginTop: 1, fontWeight: 700 }}>
                           {runSession.breakUntil ? (
-                            <>
+                            <span data-break-show role="button" tabIndex={0} title="Show the break timer" onClick={() => setBreakHidden("")} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && setBreakHidden("")} style={{ cursor: "pointer" }}>
                               ☕ Break · <BreakCountdown until={runSession.breakUntil} />
-                            </>
+                            </span>
                           ) : runSession.status === "paused" ? (
                             "⏸ Paused"
                           ) : (
@@ -18154,12 +18163,13 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
                 <DrawNow render={SECTIONS[MODES[mode]]} />
               </Boundary>
             );
-            return isDesktop ? <Panel title={`◈ ${TITLES[MODES[mode]].toUpperCase()}`}>{page}</Panel> : page;
+            const runFocusPage = MODES[mode] === "PIPELINE" && crmView === "calls" && callRunPlaying(state);
+            return isDesktop ? <Panel title={runFocusPage ? null : `◈ ${TITLES[MODES[mode]].toUpperCase()}`}>{page}</Panel> : page;
           })()}
         </div>
 
         {/* footer */}
-        <div style={{ display: "flex", justifyContent: "center", gap: 16, alignItems: "center", marginTop: 16, paddingBottom: isDesktop ? 0 : MODES[mode] === "PIPELINE" ? 142 : 74 }}>
+        <div style={{ display: "flex", justifyContent: "center", gap: 16, alignItems: "center", marginTop: 16, paddingBottom: isDesktop ? 0 : MODES[mode] === "PIPELINE" && !(crmView === "calls" && callRunPlaying(state)) ? 142 : 74 }}>
           <SyncBadge sig={syncStatusSig} />
         </div>
       </div>
@@ -18438,8 +18448,22 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
           )}
         </div>
       )}
+      {/* ☕ a call run's break: the timer in front of the screen */}
+      {runSession?.breakUntil && runSession.status === "paused" && breakHidden !== String(runSession.pausedAt || runSession.breakUntil) && (
+        <BreakOverlay
+          until={runSession.breakUntil}
+          from={runSession.pausedAt}
+          next={runPlan.current}
+          count={runPlan.count}
+          size={runPlan.leftInSession}
+          onSkip={resumeCallRun}
+          onMore={() => extendBreak(1)}
+          onHide={() => setBreakHidden(String(runSession.pausedAt || runSession.breakUntil))}
+          isDesktop={isDesktop}
+        />
+      )}
       {massGuard && <MassDeleteDialog guard={massGuard} onKeep={() => resolveMassGuard("keep")} onSave={() => resolveMassGuard("save")} />}
-      <ToastView sig={toastSig} bottom={`calc(env(safe-area-inset-bottom, 0px) + ${isDesktop ? 24 : MODES[mode] === "PIPELINE" ? 132 : 84}px)`} />
+      <ToastView sig={toastSig} bottom={`calc(env(safe-area-inset-bottom, 0px) + ${isDesktop ? 24 : MODES[mode] === "PIPELINE" && !(crmView === "calls" && callRunPlaying(state)) ? 132 : 84}px)`} />
 
       {modal && modal.kind !== "parseJobPost" && (
         <Modal
@@ -24573,6 +24597,8 @@ function runSessionPlan(split, { planned = 0, made = 0, left = 0, breaks = 0 } =
   const leftInSession = last ? left : Math.max(0, Math.min(left, size * current - made));
   return { count, size, sizes, current, leftInSession, breakDue: !last && made >= size * current && left > 0, last };
 }
+/* a call run that's started and not ended — playing, paused, or on its break */
+const callRunPlaying = (st) => !!st?.callRunSession && st.callRunSession.status !== "ended" && !st.callRunSession.endedAt;
 /* the break: a pause the app takes for you, with its end time */
 function startRunBreak(st, breakMin, now = Date.now()) {
   const s = st?.callRunSession;
@@ -24594,6 +24620,92 @@ function BreakCountdown({ until }) {
   }, []);
   const left = (Date.parse(until) || 0) - now;
   return <span data-break-left={left > 0 ? Math.ceil(left / 1000) : 0}>{left > 0 ? `${fmtClock(left)} left` : "over — start when you're ready"}</span>;
+}
+/* ☕ the break, in front of everything: a ring that drains as the minutes
+   count down, which session is next and how many calls it has — and the
+   ways out: skip the break and start the next session now, a minute more,
+   or hide the timer and let the break run on (the run bar still counts it
+   down; tap it to bring the timer back). Ticks on its own, once a second. */
+function BreakOverlay({ until, from, next, count, size, onSkip, onMore, onHide, isDesktop }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const iv = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(iv);
+  }, []);
+  const go = useRef(null);
+  useEffect(() => {
+    go.current?.focus();
+  }, []);
+  const hide = useRef(onHide);
+  hide.current = onHide;
+  useEffect(() => {
+    const key = (e) => {
+      if (e.key === "Escape") hide.current();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  const end = Date.parse(until) || 0;
+  const total = Math.max(1000, end - (Date.parse(from) || end));
+  const left = Math.max(0, end - now);
+  const over = left <= 0;
+  const D = isDesktop ? 232 : 208;
+  const sw = 14;
+  const r = (D - sw) / 2;
+  const round = 2 * Math.PI * r;
+  const mins = Math.max(1, Math.round(total / 60000));
+  const btn = { width: "100%", boxSizing: "border-box", borderRadius: 12, fontFamily: sans, fontWeight: 800, letterSpacing: "0.04em", lineHeight: 1.1, cursor: "pointer", whiteSpace: "nowrap" };
+  return (
+    <div data-break-overlay role="dialog" aria-modal="true" aria-label="Break between sessions" style={{ position: "fixed", inset: 0, zIndex: 75, background: "rgba(6,10,18,0.88)", backdropFilter: "blur(6px)", WebkitBackdropFilter: "blur(6px)", display: "flex", alignItems: "center", justifyContent: "center", padding: "16px 20px", boxSizing: "border-box", overflowY: "auto" }}>
+      <div style={{ width: "100%", maxWidth: 340, display: "flex", flexDirection: "column", alignItems: "center", gap: 14, textAlign: "center" }}>
+        <div style={{ fontFamily: mono, fontSize: 11, letterSpacing: "0.28em", color: C.amber }}>☕ BREAK</div>
+        <div style={{ fontSize: 14, color: C.muted, lineHeight: 1.45, marginTop: -6 }}>
+          Session {Math.max(1, next - 1)} of {count} done
+        </div>
+        <div style={{ position: "relative", width: D, height: D, flexShrink: 0 }}>
+          <svg width={D} height={D} viewBox={`0 0 ${D} ${D}`} aria-hidden="true" style={{ display: "block" }}>
+            <circle cx={D / 2} cy={D / 2} r={r} fill="none" stroke={C.panelEdge} strokeWidth={sw} />
+            <circle
+              data-break-ring={over ? "over" : (left / total).toFixed(3)}
+              cx={D / 2}
+              cy={D / 2}
+              r={r}
+              fill="none"
+              stroke={over ? C.green : C.amber}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              strokeDasharray={round}
+              strokeDashoffset={over ? 0 : round * (1 - Math.min(1, left / total))}
+              transform={`rotate(-90 ${D / 2} ${D / 2})`}
+              style={{ transition: "stroke-dashoffset 1s linear, stroke 0.4s" }}
+            />
+          </svg>
+          <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: sw * 2 }}>
+            <div data-break-left={Math.ceil(left / 1000)} aria-live="off" style={{ fontFamily: mono, fontSize: over ? 20 : isDesktop ? 50 : 44, fontWeight: 800, color: over ? C.green : C.ink, lineHeight: 1.05 }}>
+              {over ? "Break's over" : fmtClock(left)}
+            </div>
+            <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>{over ? "start when you're ready" : `of a ${mins}-min break`}</div>
+          </div>
+        </div>
+        <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.45 }}>
+          Next: session {next} of {count}
+          {next >= count ? ", the last" : ""}
+          {size > 0 ? ` · ${size} ${size === 1 ? "call" : "calls"}` : ""}
+        </div>
+        <button ref={go} type="button" data-break-skip onClick={onSkip} style={{ ...btn, padding: "14px 16px", fontSize: 15, border: `2px solid ${C.amber}`, background: C.amber, color: "#141a12", boxShadow: "0 0 0 3px rgba(245,185,66,0.2), 0 6px 20px rgba(245,185,66,0.28)" }}>
+          {over ? `▶ Start session ${next}` : `⏭ Skip break — start session ${next}`}
+        </button>
+        <div style={{ display: "flex", gap: 8, width: "100%" }}>
+          <button type="button" data-break-more onClick={onMore} style={{ ...btn, flex: 1, padding: "11px 10px", fontSize: 13, border: `1px solid ${C.amber}`, background: "transparent", color: C.amber }}>
+            +1 min
+          </button>
+          <button type="button" data-break-hide onClick={onHide} style={{ ...btn, flex: 1, padding: "11px 10px", fontSize: 13, border: `1px solid ${C.panelEdge}`, background: "transparent", color: C.muted, fontWeight: 700 }}>
+            Hide timer
+          </button>
+        </div>
+      </div>
+    </div>
+  );
 }
 /* ⏱ how many sessions, how long the break — and where the run is */
 function RunSessionsControl({ split, plan, session, onChange, isDesktop }) {
