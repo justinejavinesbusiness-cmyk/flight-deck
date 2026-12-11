@@ -9128,25 +9128,50 @@ function PastRunsBar({ runs, onOpen, isDesktop = true, style }) {
     </button>
   );
 }
-/* the first popup: every day you called, grouped by week, then by month */
-function PastRunsModal({ runs, onClose, onPickDay }) {
+/* "2026-12" moved by n months */
+const shiftMonth = (ym, n) => {
+  const [y, m] = String(ym).split("-").map(Number);
+  const d = new Date(y, m - 1 + n, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+};
+/* how busy a day was, in four steps of the busiest day's calls — one hue, darker is more */
+const RUN_HEAT = [0.12, 0.2, 0.3, 0.4];
+const runHeatOf = (calls, max) => RUN_HEAT[Math.min(3, Math.max(0, Math.ceil((4 * calls) / Math.max(1, max)) - 1))];
+/* a day you called, said in full: for its tooltip and screen readers */
+function runDayLabel(d) {
+  const added = d.runs.reduce((n, r) => n + (r.addedCalls || 0), 0);
+  return `${actDayName(d.day)}: ${d.runs.length === 1 ? `1 run at ${runTime(d.runs[0].startedAt)}` : `${d.runs.length} runs — ${d.runs.map((r) => runTime(r.startedAt)).join(", ")}`} · ${d.calls} ${d.calls === 1 ? "call" : "calls"} · ${d.connected} reached${d.booked ? ` · ${d.booked} booked` : ""}${added ? ` · ${added} added from outside a run` : ""}`;
+}
+/* the first popup: the days you called, on a calendar — a month at a time,
+   Monday first. Each day you called is tinted by how many calls (darker is
+   more), with its calls and who you reached; tap it for what happened that
+   day. ‹ › go back through the months you have runs in. */
+function PastRunsModal({ runs, onClose, onPickDay, focus = "", isDesktop = true }) {
   const days = useMemo(() => runsByDay(runs), [runs]);
+  const byDay = useMemo(() => new Map(days.map((d) => [d.day, d])), [days]);
   const t = today();
-  const mon = addDays(t, -((new Date(`${t}T12:00:00`).getDay() + 6) % 7));
-  const bucket = (d) => (d >= mon ? "This week" : d >= addDays(mon, -7) ? "Last week" : new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "long", year: d.slice(0, 4) === t.slice(0, 4) ? undefined : "numeric" }));
-  const groups = [];
-  days.forEach((d) => {
-    const b = bucket(d.day);
-    const g = groups.find((x) => x.label === b);
-    if (g) g.days.push(d);
-    else groups.push({ label: b, days: [d] });
-  });
+  const now = t.slice(0, 7);
+  const newest = days[0] ? days[0].day.slice(0, 7) : now;
+  const oldest = days.length ? days[days.length - 1].day.slice(0, 7) : now;
+  const latest = newest > now ? newest : now;
+  const [month, setMonth] = useState(() => (focus && byDay.has(focus) ? focus.slice(0, 7) : newest));
   const max = Math.max(1, ...days.map((d) => d.calls));
   const runsN = days.reduce((x, d) => x + d.runs.length, 0);
   const calls = days.reduce((x, d) => x + d.calls, 0);
+  /* the month's grid: blanks before the 1st, the days, blanks to the week's end */
+  const [y, m] = month.split("-").map(Number);
+  const lead = (new Date(y, m - 1, 1).getDay() + 6) % 7;
+  const count = new Date(y, m, 0).getDate();
+  const cells = [...Array(lead).fill(null), ...Array.from({ length: count }, (_, i) => `${month}-${String(i + 1).padStart(2, "0")}`)];
+  while (cells.length % 7) cells.push(null);
+  const inMonth = days.filter((d) => d.day.slice(0, 7) === month);
+  const sum = (k) => inMonth.reduce((x, d) => x + (k === "runs" ? d.runs.length : d[k]), 0);
+  const monthName = new Date(y, m - 1, 15).toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  const navBtn = (on) => ({ width: 34, height: 34, borderRadius: 9, border: `1px solid ${on ? C.panelEdge : "transparent"}`, background: "transparent", color: on ? C.ink : C.panelEdge, fontSize: 18, lineHeight: 1, cursor: on ? "pointer" : "default", flexShrink: 0 });
+  const gap = isDesktop ? 5 : 3;
   return (
-    <div data-runs-modal onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 62, padding: 16 }}>
-      <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 520, maxHeight: "88vh", overflowY: "auto", background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: 18, boxSizing: "border-box" }}>
+    <div data-runs-modal onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(6,10,18,0.78)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 62, padding: isDesktop ? 16 : 10 }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ width: "100%", maxWidth: 540, maxHeight: "92vh", overflowY: "auto", background: C.panel, border: `1px solid ${C.panelEdge}`, borderRadius: 16, padding: isDesktop ? 18 : 12, boxSizing: "border-box" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 16, fontWeight: 800, color: C.ink }}>☎ Past call runs</div>
@@ -9158,47 +9183,79 @@ function PastRunsModal({ runs, onClose, onPickDay }) {
             ×
           </button>
         </div>
-        {groups.map((g) => (
-          <div key={g.label} data-runs-group={g.label} style={{ marginTop: 12 }}>
-            <div style={{ fontFamily: mono, fontSize: 9, letterSpacing: "0.12em", color: C.muted, marginBottom: 3 }}>
-              {g.label.toUpperCase()} · {g.days.reduce((x, d) => x + d.calls, 0)} CALLS
+        {/* the month, and back / on through the months with runs */}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, margin: "14px 0 8px" }}>
+          <button type="button" data-runs-prev aria-label="Previous month" disabled={month <= oldest} onClick={() => setMonth((x) => shiftMonth(x, -1))} style={navBtn(month > oldest)}>
+            ‹
+          </button>
+          <div style={{ textAlign: "center", minWidth: 0 }}>
+            <div data-runs-month={month} style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>
+              {monthName}
             </div>
-            {g.days.map((d) => (
-              <button
-                key={d.day}
-                type="button"
-                data-runs-day={d.day}
-                onClick={() => onPickDay(d.day)}
-                style={{ display: "block", width: "100%", background: "transparent", border: "none", borderTop: `1px solid ${C.panelEdge}`, padding: "8px 2px", cursor: "pointer", textAlign: "left", fontFamily: sans, opacity: d.calls < 3 ? 0.7 : 1 }}
-              >
-                <span style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    <span style={{ display: "block", fontSize: 13, fontWeight: 700, color: C.ink }}>{actDayName(d.day)}</span>
-                    <span style={{ display: "block", fontSize: 11, color: C.muted, overflowWrap: "anywhere" }}>
-                      {d.runs.length === 1 ? `1 run at ${runTime(d.runs[0].startedAt)}` : `${d.runs.length} runs — ${d.runs.map((r) => runTime(r.startedAt)).join(", ")}`}
-                      {(() => {
-                        const added = d.runs.reduce((n, r) => n + (r.addedCalls || 0), 0);
-                        return added ? ` · ${added} added from outside a run` : "";
-                      })()}
-                    </span>
-                  </span>
-                  <span style={{ fontFamily: mono, fontSize: 11, color: C.ink, flexShrink: 0, textAlign: "right" }}>
-                    {d.calls} calls
-                    <span style={{ display: "block", color: d.connected ? C.green : C.muted }}>
-                      {d.connected} reached{d.booked ? ` · ${d.booked} 📅` : ""}
-                    </span>
-                  </span>
-                  <span aria-hidden="true" style={{ color: C.muted, fontSize: 11, flexShrink: 0 }}>
-                    ▸
-                  </span>
+            <div data-runs-month-total style={{ fontSize: 11, color: C.muted, marginTop: 1 }}>
+              {inMonth.length ? `${sum("runs")} ${sum("runs") === 1 ? "run" : "runs"} on ${inMonth.length} ${inMonth.length === 1 ? "day" : "days"} · ${sum("calls")} calls · ${sum("connected")} reached${sum("booked") ? ` · ${sum("booked")} booked` : ""}` : "No call runs this month"}
+            </div>
+          </div>
+          <button type="button" data-runs-next aria-label="Next month" disabled={month >= latest} onClick={() => setMonth((x) => shiftMonth(x, 1))} style={navBtn(month < latest)}>
+            ›
+          </button>
+        </div>
+        <div role="grid" aria-label={`Call runs in ${monthName}`} style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap }}>
+          {(isDesktop ? ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] : ["M", "T", "W", "T", "F", "S", "S"]).map((w, i) => (
+            <div key={i} role="columnheader" style={{ fontFamily: mono, fontSize: 9.5, letterSpacing: "0.08em", color: C.muted, textAlign: "center", padding: "2px 0 4px" }}>
+              {w.toUpperCase()}
+            </div>
+          ))}
+          {cells.map((day, i) => {
+            if (!day) return <div key={`b${i}`} aria-hidden="true" />;
+            const d = byDay.get(day);
+            const isToday = day === t;
+            const picked = day === focus;
+            const num = (
+              <span style={{ fontFamily: mono, fontSize: isDesktop ? 11 : 10, fontWeight: d ? 800 : 500, color: d ? C.ink : day > t ? C.panelEdge : C.muted, lineHeight: 1 }}>
+                {Number(day.slice(8))}
+              </span>
+            );
+            const box = { minHeight: isDesktop ? 60 : 48, borderRadius: isDesktop ? 9 : 7, padding: isDesktop ? "6px 6px 5px" : "4px 3px 4px 4px", boxSizing: "border-box", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, minWidth: 0, textAlign: "left", border: picked ? `2px solid ${C.amber}` : isToday ? `1px solid ${C.blue}` : `1px solid ${d ? "transparent" : "rgba(255,255,255,0.03)"}` };
+            if (!d) return (
+              <div key={day} role="gridcell" aria-label={`${actDayName(day)}: no call run`} style={{ ...box, background: "transparent" }}>
+                {num}
+              </div>
+            );
+            const label = runDayLabel(d);
+            return (
+              <button key={day} type="button" role="gridcell" data-runs-day={day} data-runs-picked={picked ? "1" : undefined} aria-label={label} title={label} onClick={() => onPickDay(day)} style={{ ...box, background: `rgba(245,185,66,${runHeatOf(d.calls, max)})`, cursor: "pointer", fontFamily: sans, overflow: "hidden" }}>
+                {num}
+                <span style={{ fontFamily: mono, fontSize: isDesktop ? 15 : 13, fontWeight: 800, color: C.ink, lineHeight: 1.1, marginTop: isDesktop ? 3 : 1 }}>
+                  {d.calls}
+                  {isDesktop && <span style={{ fontSize: 9, fontWeight: 600, color: C.ink, opacity: 0.75 }}> calls</span>}
                 </span>
-                <span style={{ display: "block", height: 3, background: C.bg, borderRadius: 2, marginTop: 5, overflow: "hidden" }}>
-                  <span style={{ display: "block", height: "100%", width: `${Math.max(4, Math.round((100 * d.calls) / max))}%`, background: d.connected ? C.green : C.muted, opacity: 0.7 }} />
+                <span style={{ fontSize: isDesktop ? 10 : 9, color: d.connected ? C.ink : C.muted, fontWeight: 700, whiteSpace: "nowrap", lineHeight: 1.15 }}>
+                  <span style={{ color: d.connected ? C.green : C.muted }}>✓</span>
+                  {d.connected}
+                  {d.booked ? " 📅" : ""}
                 </span>
               </button>
+            );
+          })}
+        </div>
+        {/* how to read it */}
+        <div data-runs-legend style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px 10px", marginTop: 10, fontSize: 10.5, color: C.muted }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+            fewer
+            {RUN_HEAT.map((a) => (
+              <span key={a} style={{ display: "inline-block", width: 12, height: 12, borderRadius: 3, background: `rgba(245,185,66,${a})` }} />
             ))}
-          </div>
-        ))}
+            more calls
+          </span>
+          <span>
+            <span style={{ color: C.green, fontWeight: 700 }}>✓</span> reached
+          </span>
+          <span>📅 booked</span>
+          <span>
+            <span style={{ display: "inline-block", width: 10, height: 10, borderRadius: 3, border: `1px solid ${C.blue}`, verticalAlign: -1 }} /> today
+          </span>
+        </div>
       </div>
     </div>
   );
@@ -16074,6 +16131,8 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
   const [runSummary, setRunSummary] = useState(null);
   /* past runs: the days popup, and the day picked from it ({ day, pick }) */
   const [runsOpen, setRunsOpen] = useState(false);
+  /* the day last opened from the calendar: back from it, the calendar shows its month */
+  const [runsFocus, setRunsFocus] = useState("");
   const [runDay, setRunDay] = useState(null);
   const closeRun = () => {
     setRunSummary(null);
@@ -17656,7 +17715,14 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
             <div data-calls-bars style={{ display: "flex", gap: 8, marginBottom: 10, alignItems: "stretch" }}>
               {!runSession && runsByDay(state.callRuns).length > 0 && (
                 <div style={{ flex: "1 1 0", minWidth: 0, display: "flex" }}>
-                  <PastRunsBar runs={state.callRuns} onOpen={() => setRunsOpen(true)} isDesktop={isDesktop} />
+                  <PastRunsBar
+                    runs={state.callRuns}
+                    onOpen={() => {
+                      setRunsFocus("");
+                      setRunsOpen(true);
+                    }}
+                    isDesktop={isDesktop}
+                  />
                 </div>
               )}
               <div style={{ flex: "1 1 0", minWidth: 0, display: "flex" }}>
@@ -18202,9 +18268,12 @@ ${purpose === "reconnect" ? "This lead went quiet months ago. Treat it as a fres
       {runsOpen && (
         <PastRunsModal
           runs={state.callRuns}
+          focus={runsFocus}
+          isDesktop={isDesktop}
           onClose={() => setRunsOpen(false)}
           onPickDay={(day) => {
             setRunsOpen(false);
+            setRunsFocus(day);
             setRunDay({ day, pick: "all" });
           }}
         />
