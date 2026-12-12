@@ -30447,14 +30447,17 @@ function loLookupText(job) {
     .join("; ");
   const more = (a, k = 3) => (a.length > k ? ` +${a.length - k} more` : "");
   const missing = `${(job.notFound || []).slice(0, 3).join(", ")}${more(job.notFound || [])}`;
+  /* what it had of a mobile — said, so a missing one isn't taken for a find */
+  const withMob = (job.leads || []).filter((l) => l.mobile).length;
+  const mob = !n ? "" : n === 1 ? (withMob ? " It has a mobile for them." : " It has no mobile for them.") : ` ${withMob ? `${withMob} of ${n}` : "None"} with a mobile.`;
   switch (job.status) {
     case "new":
     case "running":
       return `🌊 Looking up ${one ? job.people[0].label : `${total} people`} in LeadOcean…`;
     case "done":
-      return `🌊 Found ${one ? "them" : `all ${total}`} in LeadOcean — ${who}${more(job.leads)}.`;
+      return `🌊 Found ${one ? "them" : `all ${total}`} in LeadOcean — ${who}${more(job.leads)}.${mob}`;
     case "short":
-      return `🌊 Found ${n} of ${total} in LeadOcean — ${who}${more(job.leads)}. Not in LeadOcean: ${missing}.`;
+      return `🌊 Found ${n} of ${total} in LeadOcean — ${who}${more(job.leads)}. Not in LeadOcean: ${missing}.${mob}`;
     case "exhausted":
       return `🌊 LeadOcean has no record for ${missing}. Check the link or email — or give me their name and company and I'll search for them.`;
     case "stopped":
@@ -30844,10 +30847,10 @@ const loCsvRow = (l) => ({ Name: l.name, Title: l.title, Company: l.company, Web
    ============================================================ */
 const LO_PHONES_MAX = 100;
 const LO_PHONES_RECHECK = 30;
-const LO_PHONE_GAP = { none: "no number", bad: "a number that doesn't work", office: "only an office line" };
+const LO_PHONE_GAP = { none: "no number", bad: "a number that doesn't work", office: "only an office line", has: "a number already", any: "any number or none" };
 const loGapKey = (v) => {
   const s = String(v ?? "").trim().toLowerCase();
-  return /^(none|no|nonumber|no number|no phone|missing|blank)$/.test(s) ? "none" : /^(bad|wrong|broken|not in service|disconnected|bad data|baddata|invalid)/.test(s) ? "bad" : /^(office|landline|switchboard|main|work|no mobile)/.test(s) ? "office" : "";
+  return /^(any|all|every|everyone|anyone|regardless|whatever)$/.test(s) ? "any" : /^(none|no|nonumber|no number|no phone|missing|blank)$/.test(s) ? "none" : /^(bad|wrong|broken|not in service|disconnected|bad data|baddata|invalid)/.test(s) ? "bad" : /^(office|landline|switchboard|main|work|no mobile)/.test(s) ? "office" : "";
 };
 /* who to look up: contacts with no number — and, when asked, a number that
    doesn't work or only an office line — not closed or do-not-call, each with
@@ -30873,8 +30876,9 @@ function loPhoneTargets(st, { ids = [], criteria = null, gaps = ["none"], force 
     (acc.contacts || []).forEach((c) => {
       if (!c || c.archivedAt || c.tombstoned || c.status === "closed") return;
       if (pool && !pool.has(c.id)) return;
-      const gap = !hasPhone(c) ? "none" : cantReachOf(c)?.kind === "bad" ? "bad" : phoneKindOf(c, acc) === "office" ? "office" : "";
-      if (!gap || !want.has(gap)) return;
+      /* "any": the people asked about by name or link, whatever number they have */
+      const gap = !hasPhone(c) ? "none" : cantReachOf(c)?.kind === "bad" ? "bad" : phoneKindOf(c, acc) === "office" ? "office" : "has";
+      if (!want.has(gap) && !want.has("any")) return;
       if (isDnc(c, acc)) return void out.dnc++;
       const linkedin = loProfileUrl(c.linkedin);
       const email = linkedin ? "" : loEmailOf(c.email);
@@ -30971,13 +30975,21 @@ async function loRunPhones(job, { call = loCall, signal, tell = () => {} } = {})
   return job;
 }
 const loGapWords = (gaps) => (gaps || ["none"]).map((k) => LO_PHONE_GAP[k] || k).join(" or ");
+/* who a mobile lookup was for, in words: "People with no number", or the ones asked about */
+const loGapWho = (gaps) => ((gaps || []).includes("any") ? "The people you asked about" : `People with ${loGapWords(gaps)}`);
 /* the card's one line — and what the assistant reads back of it */
 function loPhonesText(job) {
   const n = (k) => (job.results || []).filter((r) => r.found === k).length;
   const who = (k) => `${k} ${k === 1 ? "person" : "people"}`;
   const total = (job.people || []).length;
-  if (job.status === "empty") return `📱 Nobody to look up — no one with ${loGapWords(job.gaps)} who can be found by a LinkedIn profile or an email${job.recent ? ` (${job.recent} looked up in the last ${LO_PHONES_RECHECK} days, left out)` : ""}`;
-  if (job.status === "off") return `📱 ${who(total)} with ${loGapWords(job.gaps)} to look up for a mobile — one LeadOcean record each. LeadOcean is off: switch it on below to look them up.`;
+  if (job.status === "empty") {
+    if ((job.gaps || []).includes("any")) {
+      const why = [(job.noKey || []).length ? `${job.noKey.join(", ")} — no LinkedIn profile or email on ${job.noKey.length === 1 ? "their record" : "their records"} to find ${job.noKey.length === 1 ? "them" : "them"} by` : "", job.dnc ? `${job.dnc} marked do-not-call` : ""].filter(Boolean);
+      return `📱 Nothing to look up${why.length ? `: ${why.join("; ")}` : " — they're closed, or not in Flight Deck"}.`;
+    }
+    return `📱 Nobody to look up — no one with ${loGapWords(job.gaps)} who can be found by a LinkedIn profile or an email${job.recent ? ` (${job.recent} looked up in the last ${LO_PHONES_RECHECK} days, left out)` : ""}`;
+  }
+  if (job.status === "off") return `📱 ${(job.gaps || []).includes("any") ? who(total) : `${who(total)} with ${loGapWords(job.gaps)}`} to look up for a mobile — one LeadOcean record each. LeadOcean is off: switch it on below to look them up.`;
   if (job.status === "new" || job.status === "running") return `📱 Looking up mobiles in LeadOcean — ${(job.looked || []).length} of ${total}…`;
   if (job.status === "error") return `📱 ${job.error || "The LeadOcean lookup failed."}${(job.looked || []).length ? ` (${job.looked.length} looked up before it stopped)` : ""}`;
   const m = n("mobile");
@@ -31848,6 +31860,44 @@ function tregLikeIn(text) {
     .join(" ");
   return name && !/^(?:my|our|your|these|those|them|it|this|that|the|a|an|any|some|what|which|who|how|ones?|us|me|him|her)\b/i.test(name) ? { like: name } : null;
 }
+/* a mobile asked for, for people named by their LinkedIn link or email who
+   are already in Flight Deck: LeadOcean's mobile lookup for them — it saves
+   the number to their record, and says plainly when there's none — never a
+   lookup of people to add, which has nothing to save for someone already
+   there. Anyone named who isn't in Flight Deck is still looked up to add. */
+const LO_MOBILE_ASK = /\b(?:mobiles?|cell(?:phone)?s?|phones?|(?:phone |contact |direct |mobile )?numbers?|digits|direct (?:line|dial))\b/i;
+function loRoutePhones(out, text, st, loOn = true) {
+  if (!out || !st || !LO_MOBILE_ASK.test(String(text || ""))) return out;
+  const lo = out.leadocean;
+  const lookup = !!lo && Array.isArray(lo.people) && lo.people.length > 0;
+  /* a filter search for one person is the same mistake; a search for many isn't touched */
+  const onePerson = !!lo && !lookup && Math.round(+lo.count || 0) <= 1;
+  if (lo && !lookup && !onePerson) return out;
+  const named = loPeopleSpec([...loPeopleIn(text).map((p) => p.linkedin || p.email), ...(lookup ? lo.people : [])]);
+  if (!named.length) return out;
+  const idx = crmPeopleIndexCached(st);
+  const known = [];
+  const fresh = [];
+  named.forEach((p) => {
+    const hit = crmMatch(idx, { name: "", linkedin: p.linkedin || "", email: p.email || "" }).person;
+    if (hit?.kind === "contact") {
+      if (!known.some((k) => k.id === hit.id)) known.push({ id: hit.id, label: hit.label });
+    } else fresh.push(p);
+  });
+  if (!known.length) return out;
+  const ids = known.map((k) => k.id);
+  const asked = out.loPhones && Array.isArray(out.loPhones.ids) ? out.loPhones.ids.map(String) : [];
+  const loPhones = { type: "leadocean_phones", ids: [...new Set([...asked, ...ids])], include: ["any"], force: true, label: known.length === 1 ? "the mobile you asked for" : `${known.length} people you asked about` };
+  const rest = lookup ? fresh.map((p) => p.linkedin || p.email) : [];
+  const name = (k) => String(k.label || "").replace(/\s*\(.*$/, "").trim() || "them";
+  const who = known.length === 1 ? `${name(known[0])}'s mobile` : `mobiles for ${known.length} people already in Flight Deck`;
+  return {
+    ...out,
+    leadocean: rest.length ? { ...lo, people: rest } : null,
+    loPhones,
+    reply: `${loOn ? `Looking up ${who} in LeadOcean — one record each, and you save what it finds from the card` : `${who.charAt(0).toUpperCase()}${who.slice(1)}: LeadOcean is off — switch it on from the card to look ${known.length === 1 ? "it" : "them"} up (one record each)`}${rest.length ? `. ${rest.length === 1 ? "The other one isn't" : `The other ${rest.length} aren't`} in Flight Deck yet, so they're looked up to add` : ""}.`,
+  };
+}
 /* the assistant's answer, set right for a website: the site filled in when
    the request left it out, a LeadOcean search for it turned into Treg's, and
    a message that's just a website answered with the search it asks for */
@@ -32208,15 +32258,15 @@ const LO_DOC = `LEADOCEAN IS ON — you can find NEW people who aren't in the CR
   A PRODUCT SOLD ONLINE ("skincare ecommerce", "online pet stores", "D2C supplement brands", "Shopify fashion brands") — selling online is HOW they sell, not what they are, and LeadOcean files a brand under what it makes (skincare → "Personal Care Product Manufacturing" or "Cosmetics"), almost never under Retail. So: companyKeywords = the product in their own words (["skincare","skin care"]) · technologyCategories ["Ecommerce"] = an online store on their website · NO industry. "Shopify" named → technologies ["Shopify"] instead of the category. "Retail" only when the user says retail.
   PLACE — a company "based in" / "from" somewhere → hqState / hqCountry / hqCity (its headquarters); people who live or work somewhere → state / country / city. When it's unclear, use the company's (hq…). Countries are ISO codes ["AU","US","GB","NZ","CA","PH","SG"]; states by name or code ["California","VIC","NSW"] — with a state add its country.
   keywords (words in the person's own profile) · companyName · domain / excludeDomain ["acme.com"] · minMonthsInRole / maxMonthsInRole · technologies ["Shopify"] / technologyCategories ["Ecommerce"] (found on the company's website)
-- A PARTICULAR PERSON — a LinkedIn profile link (linkedin.com/in/…, with or without ?utm_… on the end) or a work email the user gives: look them up directly with {"type":"leadocean_search","people":["https://www.linkedin.com/in/…","jane@acme.com"],"list":"<list>"} — no filters and no count; one record each, up to ${LO_LOOKUP_MAX}. Never filter-search for someone you have a link or email for: filters can't name a person. A name with no link: filters {"q":"<their name>","companyName":["<their company>"]} with count 1 (q is free text over name, headline, job title and company).
+- A PARTICULAR PERSON — a LinkedIn profile link (linkedin.com/in/…, with or without ?utm_… on the end) or a work email the user gives: look them up directly with {"type":"leadocean_search","people":["https://www.linkedin.com/in/…","jane@acme.com"],"list":"<list>"} — no filters and no count; one record each, up to ${LO_LOOKUP_MAX}. That's for people to ADD: someone already in the CRM (their link or email is on a contact) whose mobile or number the user wants is leadocean_phones with their contact id — see MOBILE NUMBERS — never this lookup, which has nothing to save for someone already there. Never filter-search for someone you have a link or email for: filters can't name a person. A name with no link: filters {"q":"<their name>","companyName":["<their company>"]} with count 1 (q is free text over name, headline, job title and company).
 - lookalike — more companies like ones in the CRM: {"list":"<list name>"} | {"accountIds":["<account id>"]} | {"tag":"<tag>"} | {"industry":"<CRM industry>"}. Lookalikes of ONE company by its website or name ("lookalikes of acme.com", "companies like Gymshark") are treg_lookalike (see TREG), unless the user says LeadOcean. The app reads their industries, countries, sizes and the roles of their contacts, searches for similar companies and leaves the originals out. Filters you give override what it reads.
 - list: where the leads go when the user adds them (created if it doesn't exist) — the list the user named; for a look-alike of a list, that same list; otherwise leave it out.
 - maxPerCompany: 1 when the user wants one person per company.
 - The app leaves out anyone already in Flight Deck (same LinkedIn, email, mobile, or name at the same company) and companies marked bad fit, closed or DNC, and checks each person's headcount, industry, email verification and phone type in LeadOcean before counting them. The results show as a list with an Add button — nothing is added until the user presses it.
 - Each search shows [LeadOcean filters used: …] in the conversation. For a follow-up ("same but in Texas", "5 more", "bigger companies"), start from those filters and change only what the user changed.
 - {"type":"leadocean_add","list":"<list>"} — adds the people from the latest LeadOcean results to the CRM (the user approves it like any change). Use it for "add them", "put those in my AU list". The app files each one like the CRM's own records — the industry label the list's (or the CRM's) companies of that kind carry, the tags its people under that label carry, the place tag for where they are, and the time zone on the company — so don't spell those out. Add "tags":[…] or "industry":"…" (on leadocean_add or leadocean_search) only when the user says how to tag or file them ("tag them texas-msp"). When one message asks to find AND add ("Add 1 MSP company with…"), send the leadocean_search (with "list" if they named one) together with leadocean_add — the app searches first, then offers the people it found to add.
-- MOBILE NUMBERS FOR PEOPLE ALREADY IN THE CRM — "find mobiles for my contacts with no number", "get numbers for the people without a phone in my US list", "their numbers don't work, find new ones": {"type":"leadocean_phones","include":["none"],"criteria":{ …find's criteria, to narrow who — a list, a status, an industry… },"ids":["<contact id>"],"count":50,"label":"a few words"}. include: "none" (no number — the default), "bad" (a number that doesn't work, from their last call), "office" (only an office line — "no mobile"). Leave criteria and ids out for everyone. People looked up in the last ${LO_PHONES_RECHECK} days are left out — add "force":true only when the user asks to look them up again. The app picks who has that gap, looks each up by their LinkedIn profile (or email), one record each, and shows a card of the mobiles found — the user saves them there. Never update_contact a number for this; never make one up.`;
-const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. Finding MOBILE numbers for people already in the CRM who have none ("find mobiles for my contacts with no number"): still propose {"type":"leadocean_phones","include":["none"],"criteria":{ …find's criteria, to narrow who }} (include also "bad" for numbers that don't work, "office" for only an office line) — its card says how many it would look up and asks before spending anything. The people at a company's WEBSITE ("decision makers at acme.com", or just a website) are found with treg_search, companies of a kind with treg_companies, and lookalikes of one company with treg_lookalike (see TREG) — none of them need LeadOcean. If the user asks for NEW leads from outside the CRM (LeadOcean), or to look someone up there (a LinkedIn link, an email, a name), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
+- MOBILE NUMBERS FOR PEOPLE ALREADY IN THE CRM — "find mobiles for my contacts with no number", "get numbers for the people without a phone in my US list", "their numbers don't work, find new ones": {"type":"leadocean_phones","include":["none"],"criteria":{ …find's criteria, to narrow who — a list, a status, an industry… },"ids":["<contact id>"],"count":50,"label":"a few words"}. include: "none" (no number — the default), "bad" (a number that doesn't work, from their last call), "office" (only an office line — "no mobile"). Leave criteria and ids out for everyone. People looked up in the last ${LO_PHONES_RECHECK} days are left out — add "force":true only when the user asks to look them up again. ONE PERSON, OR A FEW, ASKED ABOUT BY NAME OR BY THEIR LINKEDIN LINK OR EMAIL ("get the mobile for Andrew Wilson", "find the number for linkedin.com/in/…"): "ids":["<their contact id>"],"include":["any"],"force":true — "any" looks them up whatever number they have now. The app picks who has that gap, looks each up by their LinkedIn profile (or email), one record each, and shows a card of the mobiles found — the user saves them there. Never update_contact a number for this; never make one up.`;
+const LO_OFF_DOC = `LEADOCEAN: off. Don't search LeadOcean or propose leadocean_search. Finding MOBILE numbers for people already in the CRM who have none ("find mobiles for my contacts with no number"): still propose {"type":"leadocean_phones","include":["none"],"criteria":{ …find's criteria, to narrow who }} (include also "bad" for numbers that don't work, "office" for only an office line) — its card says how many it would look up and asks before spending anything. One person, or a few, asked about by name, LinkedIn link or email: {"type":"leadocean_phones","ids":["<their contact id>"],"include":["any"],"force":true}. The people at a company's WEBSITE ("decision makers at acme.com", or just a website) are found with treg_search, companies of a kind with treg_companies, and lookalikes of one company with treg_lookalike (see TREG) — none of them need LeadOcean. If the user asks for NEW leads from outside the CRM (LeadOcean), or to look someone up there (a LinkedIn link, an email, a name), say it's switched off — they turn it on with the 🌊 LeadOcean switch just above the message box — then ask again.`;
 
 const TREG_DOC = `TREG — more lookups, paid per hit from the user's Treg balance (dollars). Every Treg request shows the most it can cost and waits for the user's OK on its own card, so propose it when asked; never say anything was spent or found.
 - MOBILES through Treg ("try Treg for the ones LeadOcean didn't have", "find mobiles with Treg"): {"type":"treg_phones","include":["none"],"criteria":{ …find's criteria… },"ids":["<contact id>"],"count":50,"label":"a few words"} — include as for leadocean_phones.
@@ -38642,6 +38692,8 @@ ${batch.map((id) => companyBrief(state, id)).join("\n")}`,
       else if (out.tools.length && !out.reply && !out.actions.length) out = { ...out, reply: shownIds.size ? `That's what I could confirm — ${shownIds.size} so far.` : "I looked through the records but couldn't settle on an answer — try asking more specifically." };
       /* a website and who works there: Treg's people search, however it was asked */
       out = tregRouteSite(out, history.filter((x) => x.role === "user").pop()?.text || "");
+      /* a mobile for someone already in Flight Deck: the mobile lookup that saves it */
+      out = loRoutePhones(out, history.filter((x) => x.role === "user").pop()?.text || "", stateRef.current, loOnRef.current);
       /* "add them": the people from the latest LeadOcean results, as one change
          to approve. Asked for in the same message as a search, it's for the
          people that search finds — offered once it has run. */
@@ -43269,7 +43321,7 @@ function LoPhonesCard({ m, state, busy, h, loOn }) {
         {job.label ? ` · ${job.label.toUpperCase()}` : ""}
       </div>
       <div style={{ fontSize: 11, color: C.muted, lineHeight: 1.45 }}>
-        People with {loGapWords(job.gaps)}, found by their LinkedIn profile or email — one record each{job.records ? ` · ${job.records} used` : ""}.
+        {loGapWho(job.gaps)}, found by their LinkedIn profile or email — one record each{job.records ? ` · ${job.records} used` : ""}.
         {job.noKey?.length ? ` ${job.noKey.length} with neither, left out: ${job.noKey.slice(0, 4).join(", ")}${job.noKey.length > 4 ? "…" : ""}.` : ""}
         {job.recent ? ` ${job.recent} looked up in the last ${LO_PHONES_RECHECK} days, left out.` : ""}
         {job.dnc ? ` ${job.dnc} marked do-not-call, left out.` : ""}
@@ -43304,7 +43356,7 @@ function LoPhonesCard({ m, state, busy, h, loOn }) {
                 )}
                 {r.found === "dnc" && <span style={{ color: C.amber }}>its mobile is flagged do-not-call — not offered</span>}
                 {r.found === "known" && <span style={{ color: C.muted }}>LeadOcean only has the number you already have{x.old ? ` (${x.old})` : ""}</span>}
-                {x.gap !== "none" && x.old && num && <span style={{ color: C.muted }}> · instead of {x.old}{x.gap === "bad" ? " (didn't work)" : " (office)"}</span>}
+                {x.gap !== "none" && x.old && num && <span style={{ color: C.muted }}> · instead of {x.old}{x.gap === "bad" ? " (didn't work)" : x.gap === "office" ? " (office)" : " (the one you have)"}</span>}
                 {has && <span style={{ color: C.green }}> · saved</span>}
                 {!has && num && saved.has(r.id) && <span style={{ color: C.muted }}> · not saved</span>}
               </div>
@@ -43386,6 +43438,54 @@ function LoPhonesCard({ m, state, busy, h, loOn }) {
     </div>
   );
 }
+/* someone a LeadOcean lookup found who's already in Flight Deck: the
+   mobile it has, saved to their record with a tap — or, when it has none,
+   said so, with Treg's other providers to try */
+function LoKnownMobile({ l, id, state, busy, h, asked, onAsked }) {
+  const live = locateRecord(state, id);
+  if (live?.kind !== "contact") return null;
+  const c = live.c;
+  const small = AGENT_SMALL_BTN;
+  const first = String(c.name || l.name || "them").split(/\s+/)[0];
+  if (l.mobileDnc && !l.mobile) return <div data-lo-known="dnc" style={{ fontSize: 10.5, color: C.amber }}>LeadOcean&apos;s mobile for {first} is flagged do-not-call — not offered</div>;
+  if (l.mobile && samePhone(c.phone, l.mobile)) return <div data-lo-known="same" style={{ fontSize: 10.5, color: C.muted }}>📱 That&apos;s the mobile on their record</div>;
+  if (l.mobile) {
+    const gap = !hasPhone(c) ? "none" : cantReachOf(c)?.kind === "bad" ? "bad" : phoneKindOf(c, live.acc) === "office" ? "office" : "has";
+    return (
+      <div data-lo-known="mobile" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 3 }}>
+        <span style={{ fontSize: 10.5, color: C.muted }}>{hasPhone(c) ? `Their record has ${String(c.phone).trim()}` : "No number on their record"}</span>
+        <button
+          data-lo-save-mobile={id}
+          onClick={() => h.onApply([{ type: "save_phones", phones: [{ id, phone: l.mobile, kind: "mobile", gap }], looked: [] }], `📱 ${first}'s mobile saved from LeadOcean`)}
+          disabled={!!busy}
+          style={{ ...small, color: C.bg, background: C.green, borderColor: C.green, fontWeight: 700, opacity: busy ? 0.5 : 1 }}
+        >
+          ✓ Save this mobile to {first}
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div data-lo-known="none" style={{ marginTop: 3 }}>
+      <div style={{ fontSize: 10.5, color: C.amber }}>No mobile in LeadOcean for {first}{hasPhone(c) ? " — their record keeps the number it has" : ""}.</div>
+      {asked ? (
+        <div style={{ fontSize: 10.5, color: C.muted }}>Asked Treg — see the card below.</div>
+      ) : (
+        <button
+          data-lo-try-treg={id}
+          onClick={() => {
+            onAsked();
+            h.tregAsk({ kind: "phones", ids: [id], include: ["any"], force: true, label: "LeadOcean had nothing", from: "leadocean" });
+          }}
+          disabled={!!busy}
+          style={{ ...small, marginTop: 4, color: C.blue, borderColor: C.blue, opacity: busy ? 0.5 : 1 }}
+        >
+          🔎 Try Treg for {first}&apos;s mobile (up to {tregUsd(tregMicro(tregCaps(state).phone))})
+        </button>
+      )}
+    </div>
+  );
+}
 function LeadOceanCard({ m, state, busy, h, loOn }) {
   const job = m.lo || {};
   const leads = job.leads || [];
@@ -43410,8 +43510,10 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
   const canMore = !running && short > 0 && (lookup ? ["stopped", "error"] : ["short", "stopped", "error"]).includes(job.status) && !["spec", "unsupported"].includes(job.errorCode);
   const canFindMore = !lookup && !running && job.status === "done" && !(job.exhausted && !(job.buffer || []).length);
   const small = AGENT_SMALL_BTN;
-  const need = loRequireText(job.require);
+  /* a lookup finds the people named, whatever they have — it doesn't claim "each with a mobile" */
+  const need = lookup ? "" : loRequireText(job.require);
   const terms = [need ? `each with ${need}` : "", job.maxPerCompany ? `at most ${job.maxPerCompany} per company` : "", ...(job.notes || [])].filter(Boolean);
+  const [mobAsked, setMobAsked] = useState(() => new Set());
   const facts = [job.total != null ? `${job.total.toLocaleString()} match in LeadOcean` : "", job.checked ? `${job.checked} checked` : "", job.records ? `${job.records} ${job.records === 1 ? "record" : "records"} used` : ""].filter(Boolean);
   const who = [...(job.skippedWho?.crm || []).map((x) => `already in Flight Deck: ${x}`), ...(job.skippedWho?.company || []).map((x) => `ruled-out company: ${x}`), ...(job.skippedWho?.size || []).map((x) => `outside the headcount: ${x}`), ...(job.skippedWho?.industry || []).map((x) => `other industry: ${x}`)];
   const searched = loFilterText(job.filters);
@@ -43495,7 +43597,9 @@ function LeadOceanCard({ m, state, busy, h, loOn }) {
               </div>
               {hit.person ? (
                 <div style={{ fontSize: 10.5, color: C.green }}>✓ In Flight Deck</div>
-              ) : hit.company ? (
+              ) : null}
+              {hit.person?.kind === "contact" && <LoKnownMobile l={l} id={hit.person.id} state={state} busy={busy} h={h} asked={mobAsked.has(hit.person.id)} onAsked={() => setMobAsked((s0) => new Set([...s0, hit.person.id]))} />}
+              {hit.person ? null : hit.company ? (
                 <div style={{ fontSize: 10.5, color: C.amber }}>🏢 {hit.company.company} is already in Flight Deck — they&apos;ll be added to it</div>
               ) : null}
             </div>
