@@ -5,10 +5,11 @@ import type { Context, Config } from "@netlify/functions";
    Treg (https://treg.to) doesn't take calls straight from a web page, so the
    CRM assistant's Treg calls come through here. It holds no key of its own:
    each request carries the user's Treg key (kept in their browser) in
-   x-treg-key. Only the three lookups Flight Deck uses are passed on — a
-   person's phone, their work email, people by title and company — and every
-   call goes to Treg with a spending cap (X-Treg-Route-Max-Cost), so Treg
-   itself refuses anything over what the user approved in the app.
+   x-treg-key. Only the lookups Flight Deck uses are passed on — a person's
+   phone, their work email, people by title and company, companies by what
+   they are, and companies like one — and every call goes to Treg with a
+   spending cap (X-Treg-Route-Max-Cost), so Treg itself refuses anything
+   over what the user approved in the app.
    It also reads the balance for the app's credits bar. Treg answers that
    with the account's email too; the email never leaves this relay.
    Every answer carries x-fd-relay, which is how the app knows the relay is
@@ -19,6 +20,8 @@ const ENDPOINTS: Record<string, string[]> = {
   "treg.people.phone.find": ["linkedin_url", "email", "domain", "full_name", "first_name", "last_name"],
   "treg.people.email.find": ["linkedin_url", "domain", "full_name", "first_name", "last_name"],
   "treg.people.search": ["q", "company_domain", "title", "full_name", "country", "location", "limit", "keywords", "cursor"],
+  "treg.companies.search": ["q", "name", "industry", "technology", "domain", "country", "limit", "cursor"],
+  "treg.companies.similar": ["domain"],
 };
 const MAX_COST_USD = 2; /* the most one call may reserve, whatever is asked */
 const MAX_BODY = 20_000;
@@ -49,6 +52,10 @@ function clean(endpoint: string, body: unknown): Json {
         const a = v.map((x) => String(x ?? "").trim().slice(0, 80)).filter(Boolean).slice(0, 10);
         if (a.length) out.keywords = a;
       }
+    } else if (k === "title" && Array.isArray(v)) {
+      /* several titles, any of which matches */
+      const a = v.map((x) => String(x ?? "").trim().slice(0, 120)).filter(Boolean).slice(0, 8);
+      if (a.length) out.title = a.length === 1 ? a[0] : a;
     } else if (typeof v === "string" && v.trim()) out[k] = v.trim().slice(0, 500);
   }
   return out;
@@ -128,6 +135,8 @@ async function call(key: string, spec: Json): Promise<Response> {
     servedBy: h("x-treg-served-by").slice(0, 80),
     outcome: h("x-treg-route-outcome").slice(0, 40),
     replay: !!h("x-treg-idempotent-replay"),
+    /* the filters the provider that answered couldn't apply (an industry's keywords, a country) */
+    ...(h("x-treg-ignored-filters") ? { ignored: h("x-treg-ignored-filters").slice(0, 200) } : {}),
   };
   let j: any = null;
   try {
